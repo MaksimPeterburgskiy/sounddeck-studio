@@ -190,7 +190,7 @@
     "cue-sdk": "^4.0.84",
     "electron-updater": "^6.8.11",
     "uiohook-napi": "^1.5.5",
-    "ws": "^8.23.0"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
@@ -201,7 +201,7 @@
     "concurrently": "^10.0.7",
     "electron": "^45.5.0",
     "electron-builder": "^26.18.0",
-    "lucide-react": "^1.81.0",
+    "lucide-react": "^1.82.0",
     "onnxruntime-web": "1.31.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
