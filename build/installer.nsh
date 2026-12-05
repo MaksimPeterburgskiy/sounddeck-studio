@@ -1,4 +1,5 @@
 !include "LogicLib.nsh"
+!include "WordFunc.nsh"
 !include "x64.nsh"
 
 !define SOUNDDECK_RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
@@ -6,6 +7,11 @@
 !define SOUNDDECK_DIRECTORY_LOCK_ACCESS 0x000C0080
 !define SOUNDDECK_DIRECTORY_OPEN_FLAGS 0x02200000
 !define SOUNDDECK_PROTECTED_SECURITY_INFORMATION 0x80000007
+; PnP records each installed device's INF DriverVer under the MEDIA class key.
+!define SOUNDDECK_MEDIA_CLASS_KEY "SYSTEM\CurrentControlSet\Control\Class\{4d36e96c-e325-11ce-bfc1-08002be10318}"
+!define SOUNDDECK_VBCABLE_HARDWARE_ID "VBAudioVACWDM"
+; Must match driverVersion in build/vbcable-provenance.json (enforced by tests).
+!define SOUNDDECK_VBCABLE_DRIVER_VERSION "3.5.2.0"
 
 !macro DeleteSoundDeckStartupValues ROOT_KEY RUN_KEY
   DeleteRegValue ${ROOT_KEY} "${RUN_KEY}" "SoundDeck Studio"
@@ -31,6 +37,12 @@
     System::Call 'kernel32::LocalFree(p r2)'
     StrCpy $2 0
   ${EndIf}
+  ; A failed update leaves the existing driver working, so finish normally
+  ; instead of failing the application install or update.
+  ${If} $R8 == "upgrade"
+    DetailPrint "The installed VB-CABLE driver ($R7) was left unchanged. Run setup again to retry the driver update."
+    Goto soundDeckVbCableDone
+  ${EndIf}
   ${EnableX64FSRedirection}
   DetailPrint "SoundDeck Studio remains installed. Run setup again to retry the missing driver."
   SetErrorLevel 2
@@ -48,7 +60,8 @@
   !define MUI_INSTFILESPAGE_COLORS "C6F12E 0A0B0D"
 !macroend
 
-; Install the reviewed VB-Audio Virtual Cable driver whenever it is missing.
+; Install the reviewed VB-Audio Virtual Cable driver whenever it is missing or
+; older than the bundled version.
 ; electron-builder embeds the verified payload directly into NSIS. It is
 ; extracted to NSIS's restricted private directory, reverified there, and
 ; never copied to the user-selected application tree or portable build.
@@ -57,6 +70,10 @@
   SetDetailsPrint both
   DetailPrint "Checking bundled driver prerequisites..."
   ${DisableX64FSRedirection}
+  ; $R8: install (driver missing), upgrade (older than bundled), or skip.
+  ; $R7: oldest installed VB-CABLE driver version, or empty when unknown.
+  StrCpy $R8 "install"
+  StrCpy $R7 ""
   ; The driver service key exists whenever VB-Cable is installed, even when the
   ; .sys file lives only in the DriverStore rather than System32\drivers.
   ClearErrors
@@ -64,8 +81,54 @@
   ${IfNot} ${Errors}
   ${OrIf} ${FileExists} "$SYSDIR\drivers\vbaudio_cable64_win10.sys"
   ${OrIf} ${FileExists} "$SYSDIR\drivers\vbaudio_cable64_win7.sys"
-    DetailPrint "VB-Audio Virtual Cable already installed, skipping."
+    StrCpy $R8 "skip"
+    ; Compare the INF DriverVer that PnP recorded, not the .sys file version:
+    ; the 3.3.1.7 driver file reports 10.0.10011.16384, which would look newer.
+    StrCpy $0 0
+    ${Do}
+      ClearErrors
+      EnumRegKey $1 HKLM "${SOUNDDECK_MEDIA_CLASS_KEY}" $0
+      ${If} ${Errors}
+      ${OrIf} $1 == ""
+        ${Break}
+      ${EndIf}
+      ClearErrors
+      ReadRegStr $2 HKLM "${SOUNDDECK_MEDIA_CLASS_KEY}\$1" "MatchingDeviceId"
+      ${If} $2 == "${SOUNDDECK_VBCABLE_HARDWARE_ID}"
+        ReadRegStr $3 HKLM "${SOUNDDECK_MEDIA_CLASS_KEY}\$1" "DriverVersion"
+        ${If} $3 != ""
+          ${If} $R7 == ""
+            StrCpy $R7 $3
+          ${Else}
+            ${VersionCompare} $3 $R7 $4
+            ${If} $4 == 2
+              StrCpy $R7 $3
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+      IntOp $0 $0 + 1
+    ${Loop}
+    ${If} $R7 != ""
+      ${VersionCompare} $R7 "${SOUNDDECK_VBCABLE_DRIVER_VERSION}" $4
+      ${If} $4 == 2
+        StrCpy $R8 "upgrade"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+
+  ${If} $R8 == "skip"
+    ; Same or newer (including a user-installed newer pack), or a version that
+    ; could not be read: leave the user's driver alone.
+    ${If} $R7 == ""
+      DetailPrint "VB-Audio Virtual Cable already installed (version unknown), skipping."
+    ${Else}
+      DetailPrint "VB-Audio Virtual Cable $R7 already installed, skipping."
+    ${EndIf}
   ${Else}
+      ${If} $R8 == "upgrade"
+        DetailPrint "Updating VB-Audio Virtual Cable $R7 to ${SOUNDDECK_VBCABLE_DRIVER_VERSION}."
+      ${EndIf}
       StrCpy $2 0
       StrCpy $6 -1
       StrCpy $7 -1
@@ -208,7 +271,9 @@
       Pop $1
       ${If} $0 != 0
         DetailPrint "VB-CABLE verification failed (exit code $0): $1"
-        MessageBox MB_ICONSTOP|MB_OK "SoundDeck Studio was installed, but the bundled audio driver was not run because its integrity or publisher could not be verified. Run setup again to retry." /SD IDOK
+        ${If} $R8 != "upgrade"
+          MessageBox MB_ICONSTOP|MB_OK "SoundDeck Studio was installed, but the bundled audio driver was not run because its integrity or publisher could not be verified. Run setup again to retry." /SD IDOK
+        ${EndIf}
         !insertmacro AbortSoundDeckInstall
       ${EndIf}
 
@@ -227,12 +292,16 @@
       StrCpy $6 -1
       ${If} $1 == 1
         DetailPrint "VB-CABLE setup could not be started."
-        MessageBox MB_ICONSTOP|MB_OK "SoundDeck Studio was installed, but the verified VB-CABLE driver setup could not be started. Run setup again to retry." /SD IDOK
+        ${If} $R8 != "upgrade"
+          MessageBox MB_ICONSTOP|MB_OK "SoundDeck Studio was installed, but the verified VB-CABLE driver setup could not be started. Run setup again to retry." /SD IDOK
+        ${EndIf}
         !insertmacro AbortSoundDeckInstall
       ${ElseIf} $0 != 0
       ${AndIf} $0 != 3010
         DetailPrint "VB-CABLE setup failed with exit code $0."
-        MessageBox MB_ICONSTOP|MB_OK "SoundDeck Studio was installed, but the verified VB-CABLE driver setup failed with exit code $0. Run setup again to retry." /SD IDOK
+        ${If} $R8 != "upgrade"
+          MessageBox MB_ICONSTOP|MB_OK "SoundDeck Studio was installed, but the verified VB-CABLE driver setup failed with exit code $0. Run setup again to retry." /SD IDOK
+        ${EndIf}
         !insertmacro AbortSoundDeckInstall
       ${Else}
         ; The driver loads at boot, so a restart is needed even when the helper
@@ -242,6 +311,7 @@
         SetErrorLevel 3010
       ${EndIf}
   ${EndIf}
+  soundDeckVbCableDone:
   ${EnableX64FSRedirection}
   DetailPrint "Installer tasks finished."
 !macroend

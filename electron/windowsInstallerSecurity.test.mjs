@@ -209,6 +209,15 @@ describe("Windows installer trust boundary", () => {
     expect(execution).toBeGreaterThan(verification);
   });
 
+  // The installer upgrades older VB-CABLE drivers by comparing against this
+  // define, so a pack bump that misses it would silently stop upgrading.
+  it("keeps the installer's upgrade version in sync with the manifest", async () => {
+    const manifest = await loadManifest(manifestPath);
+    const installer = await readFile(path.join(repoRoot, "build", "installer.nsh"), "utf8");
+
+    expect(installer).toContain(`!define SOUNDDECK_VBCABLE_DRIVER_VERSION "${manifest.driverVersion}"`);
+  });
+
   // build/verify-vbcable.ps1 pins the manifest digest and signer identity by
   // hand so an edited manifest cannot redirect the elevated installer. Nothing
   // else keeps the two files in sync when the driver pack is updated.
