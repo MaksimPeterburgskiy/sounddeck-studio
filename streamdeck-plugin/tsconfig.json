@@ -5,6 +5,7 @@
     "moduleResolution": "Bundler",
     "customConditions": ["node"],
     "strict": true,
+    "isolatedModules": true,
     "noImplicitOverride": true,
     "esModuleInterop": true,
     "skipLibCheck": true,

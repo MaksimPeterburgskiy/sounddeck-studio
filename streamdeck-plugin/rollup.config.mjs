@@ -1,10 +1,10 @@
 import commonjs from "@rollup/plugin-commonjs";
 import nodeResolve from "@rollup/plugin-node-resolve";
 import replace from "@rollup/plugin-replace";
-import typescript from "@rollup/plugin-typescript";
 import { readFileSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { stampManifest } from "./scripts/version.mjs";
+import { transpileTypeScript } from "./typescriptTransform.mjs";
 
 const app = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const distribution = process.env.STREAMDECK_DISTRIBUTION ?? "github";
@@ -62,8 +62,19 @@ export default {
         return null;
       }
     },
-    typescript({ filterRoot: false, tsconfig: "./tsconfig.json", sourceMap: !!process.env.ROLLUP_WATCH }),
-    nodeResolve({ browser: false, exportConditions: ["node"], preferBuiltins: true }),
+    {
+      name: "streamdeck-typescript",
+      transform(source, id) {
+        if (!id.endsWith(".ts") || /[/\\]node_modules[/\\]/.test(id)) return null;
+        return transpileTypeScript(source, id, !!process.env.ROLLUP_WATCH);
+      }
+    },
+    nodeResolve({
+      browser: false,
+      exportConditions: ["node"],
+      preferBuiltins: true,
+      extensions: [".mjs", ".js", ".json", ".node", ".ts"],
+    }),
     commonjs(),
     {
       name: "emit-module-package-file",
