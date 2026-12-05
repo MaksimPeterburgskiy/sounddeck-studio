@@ -5,6 +5,7 @@ packages:
 allowBuilds:
   cue-sdk: true
   electron-winstaller: true
+  esbuild: false # Uses the binary shipped as a platform-specific optional dependency.
   protobufjs: false
   uiohook-napi: true
 overrides:
