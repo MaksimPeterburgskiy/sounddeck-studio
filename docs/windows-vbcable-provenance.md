@@ -2,7 +2,7 @@
 
 SoundDeck Studio's per-machine Windows installer can run the bundled VB-CABLE setup with administrator privileges. Treat every driver-pack update as a supply-chain change.
 
-The reviewed input is recorded in `build/vbcable-provenance.json`. The current package is `VBCABLE_Driver_Pack45.zip`, released in October 2024, with driver version 3.3.1.7. VB-Audio's public release materials identify the package and version but do not publish a checksum, so a new checksum must not be accepted from the download endpoint alone.
+The reviewed input is recorded in `build/vbcable-provenance.json`. The current package is `VBCABLE_Driver_Pack46.zip`, released in November 2026, with driver version 3.5.2.0. VB-Audio's public release materials identify the package and version but do not publish a checksum, so a new checksum must not be accepted from the download endpoint alone.
 
 ## Review procedure
 

@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$approvedManifestSha256 = "b9f2c0a55f8580933db455ce377c574a72e3f67a43c332b0437441af57b6ba07"
+$approvedManifestSha256 = "b5e9f6077dc469220ef8cfc7e9e3bd35446ae29891192562bf4425accae762b2"
 $approvedSimpleName = "BUREL VINCENT Entrepreneur individuel"
 $approvedBusinessId = "423 734 177"
 
@@ -33,7 +33,7 @@ if ($actualManifestSha256 -cne $approvedManifestSha256) {
 }
 
 $manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
-if ($manifest.schemaVersion -ne 1 -or $manifest.package -cne "VBCABLE_Driver_Pack45") {
+if ($manifest.schemaVersion -ne 1 -or $manifest.package -cne "VBCABLE_Driver_Pack46") {
   throw "The VB-CABLE provenance manifest is not approved."
 }
 if ($manifest.setup.file -cne "VBCABLE_Setup_x64.exe") {

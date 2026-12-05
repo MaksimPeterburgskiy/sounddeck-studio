@@ -30,12 +30,12 @@ function fakeResponse(bytes) {
 function fakeManifest(archiveBytes, setupBytes) {
   return {
     schemaVersion: 1,
-    package: "VBCABLE_Driver_Pack45",
-    driverVersion: "3.3.1.7",
-    released: "2024-10",
-    reviewedAt: "2026-07-23",
+    package: "VBCABLE_Driver_Pack46",
+    driverVersion: "3.5.2.0",
+    released: "2026-11",
+    reviewedAt: "2026-12-05",
     sourcePage: "https://vb-audio.com/Cable/",
-    url: "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip",
+    url: "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip",
     archiveSha256: sha256(archiveBytes),
     maximumArchiveBytes: 1024,
     setup: {
@@ -60,11 +60,11 @@ describe("VB-CABLE provenance", () => {
     const manifest = await loadManifest(manifestPath);
 
     expect(manifest).toMatchObject({
-      package: "VBCABLE_Driver_Pack45",
-      driverVersion: "3.3.1.7",
-      reviewedAt: "2026-07-23",
-      url: "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip",
-      archiveSha256: "b950e39f01af1d04ea623c8f6d8eb9b6ea5c477c637295fabf20631c85116bfb",
+      package: "VBCABLE_Driver_Pack46",
+      driverVersion: "3.5.2.0",
+      reviewedAt: "2026-12-05",
+      url: "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip",
+      archiveSha256: "bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90",
       setup: {
         file: "VBCABLE_Setup_x64.exe",
         sha256: "734c35dfa6d98f48782a451633ceb471166ec70d60482fd89a1123d0ee3c4f41",
