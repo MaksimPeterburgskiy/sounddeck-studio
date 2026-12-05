@@ -14,7 +14,7 @@ const noticeDest = path.join(blackholeDir, "NOTICE.txt");
 const metadataDest = path.join(blackholeDir, "BUILD-METADATA.json");
 
 const repoUrl = process.env.BLACKHOLE_REPO || "https://github.com/ExistentialAudio/BlackHole.git";
-const pinnedCommit = process.env.BLACKHOLE_COMMIT || "11efc147fef0ac537be1c24ea7e29e4b2a2d63c7";
+const pinnedCommit = process.env.BLACKHOLE_COMMIT || "e2b22aaaba4e507a097131704bf96dabc004d9cf";
 const suppliedDriver = process.env.BLACKHOLE_DRIVER_PATH ? path.resolve(process.env.BLACKHOLE_DRIVER_PATH) : "";
 const sourcePath = process.env.BLACKHOLE_SOURCE_PATH
   ? path.resolve(process.env.BLACKHOLE_SOURCE_PATH)

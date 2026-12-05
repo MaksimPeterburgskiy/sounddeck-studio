@@ -22,7 +22,7 @@ if (process.platform !== "darwin") {
 
 const defaults = {
   BLACKHOLE_REPO: "https://github.com/ExistentialAudio/BlackHole.git",
-  BLACKHOLE_COMMIT: "11efc147fef0ac537be1c24ea7e29e4b2a2d63c7"
+  BLACKHOLE_COMMIT: "e2b22aaaba4e507a097131704bf96dabc004d9cf"
 };
 
 const localEnv = readEnvFile(path.join(process.cwd(), ".env.macos.local"));
