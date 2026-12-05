@@ -241,7 +241,7 @@ jobs:
           CSC_INSTALLER_NAME: ${{ secrets.MACOS_INSTALLER_IDENTITY }}
           MACOS_INSTALLER_IDENTITY: ${{ secrets.MACOS_INSTALLER_IDENTITY }}
           BLACKHOLE_REPO: https://github.com/ExistentialAudio/BlackHole.git
-          BLACKHOLE_COMMIT: 11efc147fef0ac537be1c24ea7e29e4b2a2d63c7
+          BLACKHOLE_COMMIT: e2b22aaaba4e507a097131704bf96dabc004d9cf
         run: pnpm run dist:mac -- --channel beta
 
       - name: Verify macOS package
