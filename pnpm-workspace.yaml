@@ -16,6 +16,11 @@ overrides:
   "js-yaml@>=4.0.0 <4.3.2": 4.3.2
   "tar@<=7.5.20": 7.5.24
   "@xmldom/xmldom@>=0.7.0 <0.8.15": 0.8.15
+  # app-builder-lib only uses tar's file-based create/extract APIs, which tar 8
+  # keeps. node-gyp still streams into tar 7, so it stays on the range above.
+  "app-builder-lib@26.18.0>tar": 8.1.2
+  "@electron/universal@2.0.3>minimatch": 11.0.10
+  "app-builder-lib@26.18.0>minimatch": 11.0.10
 
 patchedDependencies:
   app-builder-lib@26.18.0: patches/app-builder-lib@26.18.0.patch
