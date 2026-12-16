@@ -194,19 +194,14 @@ describe("Windows installer trust boundary", () => {
     expect(extraResources.some((resource) => resource.from === "build/vbcable")).toBe(false);
   });
 
-  // NSIS cannot be executed from vitest, and CI already compiles the installer
-  // and exercises the runtime verifier against hostile inputs. So this asserts
-  // only the ordering invariant that neither of those can observe: the driver
-  // runs from protected NSIS-private storage, never from the installed app
-  // tree, and only after the runtime verifier has passed.
-  it("runs the driver from private storage only after runtime verification", async () => {
+  it("passes only NSIS-private paths to the elevated driver verifier", async () => {
     const installer = await readFile(path.join(repoRoot, "build", "installer.nsh"), "utf8");
-    const verification = installer.indexOf("verify-vbcable.ps1");
-    const execution = installer.indexOf('ExecWait \'"$PLUGINSDIR\\vbcable\\payload\\VBCABLE_Setup_x64.exe" -i -h\'');
-
+    const command = installer.split("\n").find((line) => line.includes("-FilePath") && line.includes("verify-vbcable.ps1"));
     expect(installer).not.toContain("$INSTDIR\\resources\\vbcable");
-    expect(verification).toBeGreaterThan(-1);
-    expect(execution).toBeGreaterThan(verification);
+    expect(command).toContain('-File "$PLUGINSDIR\\vbcable\\verify-vbcable.ps1"');
+    expect(command).toContain('-FilePath "$PLUGINSDIR\\vbcable\\payload\\VBCABLE_Setup_x64.exe"');
+    expect(command).toContain('-ManifestPath "$PLUGINSDIR\\vbcable\\vbcable-provenance.json"');
+    expect(installer).not.toMatch(/ExecWait.*VBCABLE_Setup/i);
   });
 
   // build/verify-vbcable.ps1 pins the manifest digest and signer identity by
