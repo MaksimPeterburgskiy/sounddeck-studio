@@ -60,7 +60,8 @@
 ; Keep the verified payload in NSIS-private storage, out of the user-selected
 ; application directory and the portable build. Hold both directory locks until
 ; the last elevated driver operation has completed.
-!macro PrepareVbCable InstallOption
+!macro customInstall
+  SetDetailsPrint both
   StrCpy $2 0
   StrCpy $6 -1
   StrCpy $7 -1
@@ -200,7 +201,7 @@
 
   ; NSIS is 32-bit. Use native Windows PowerShell for PnpDevice and PnPUtil.
   DetailPrint "Verifying VB-CABLE and checking the installed driver..."
-  nsExec::ExecToLog '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\vbcable\verify-vbcable.ps1" -FilePath "$PLUGINSDIR\vbcable\payload\VBCABLE_Setup_x64.exe" -ManifestPath "$PLUGINSDIR\vbcable\vbcable-provenance.json" ${InstallOption}'
+  nsExec::ExecToLog '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\vbcable\verify-vbcable.ps1" -FilePath "$PLUGINSDIR\vbcable\payload\VBCABLE_Setup_x64.exe" -ManifestPath "$PLUGINSDIR\vbcable\vbcable-provenance.json" -Install'
   Pop $0
   ${If} $0 != 0
   ${AndIf} $0 != 3010
@@ -215,12 +216,6 @@
     SetErrorLevel 3010
   ${EndIf}
   sounddeck_driver_done:
-!macroend
-
-; Both interactive installs and silent app updates use this same path.
-!macro customInstall
-  SetDetailsPrint both
-  !insertmacro PrepareVbCable "-Install"
   DetailPrint "Installer tasks finished."
 !macroend
 
