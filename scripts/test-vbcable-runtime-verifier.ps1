@@ -14,25 +14,27 @@ $testVerifier = Join-Path $testRoot "verify-vbcable.ps1"
 $hostileModule = Join-Path $testRoot "user-modules\Microsoft.PowerShell.Security"
 $originalModulePath = $env:PSModulePath
 
-function Invoke-ExpectedFailure {
+function Test-Verification {
   param(
     [Parameter(Mandatory = $true)]
     [string] $Scenario,
 
-    [string] $CandidateFile = "VBCABLE_Setup_x64.exe"
+    [string] $CandidateFile = "VBCABLE_Setup_x64.exe",
+    [switch] $ShouldInstall
   )
 
-  $failed = $false
   try {
-    & $testVerifier `
+    & $testVerifier -Install `
       -FilePath (Join-Path $testPayload $CandidateFile) `
       -ManifestPath $testManifest | Out-Null
   } catch {
-    $failed = $true
+    $attempted = $_.Exception.Message -eq "Driver setup attempted"
+    if ($attempted -ne $ShouldInstall.IsPresent) {
+      throw "Unexpected result for $Scenario. $($_.Exception.Message)"
+    }
+    return
   }
-  if (-not $failed) {
-    throw "Runtime verifier unexpectedly accepted $Scenario."
-  }
+  throw "The verifier neither rejected $Scenario nor called the test driver script."
 }
 
 try {
@@ -43,6 +45,9 @@ try {
     Copy-Item -Destination $testPayload -Recurse
   Copy-Item -LiteralPath $sourceManifest -Destination $testManifest
   Copy-Item -LiteralPath $sourceVerifier -Destination $testVerifier
+  # Loading the driver script must be unreachable with hostile input, even
+  # when verification is called with the installer's real -Install switch.
+  Set-Content -LiteralPath (Join-Path $testRoot "install-vbcable.ps1") -Value 'throw "Driver setup attempted"'
 
   @'
 function Get-AuthenticodeSignature {
@@ -56,23 +61,69 @@ Export-ModuleMember -Function Get-AuthenticodeSignature
     -FilePath (Join-Path $testPayload "VBCABLE_Setup_x64.exe") `
     -ManifestPath $testManifest | Out-Null
 
-  Invoke-ExpectedFailure -Scenario "an alternate execution target" -CandidateFile "readme.txt"
+  Test-Verification -Scenario "the approved package" -ShouldInstall
+  Test-Verification -Scenario "an alternate execution target" -CandidateFile "readme.txt"
 
   $tamperedManifest = Get-Content -LiteralPath $testManifest -Raw | ConvertFrom-Json
   $tamperedManifest.setup.authenticodeSimpleName = "Unapproved Publisher"
   $tamperedManifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $testManifest -Encoding UTF8
-  Invoke-ExpectedFailure -Scenario "a tampered provenance manifest"
+  Test-Verification -Scenario "a tampered provenance manifest"
 
   Copy-Item -LiteralPath $sourceManifest -Destination $testManifest -Force
   Set-Content -LiteralPath (Join-Path $testPayload "unexpected.dll") -Value "unreviewed companion"
-  Invoke-ExpectedFailure -Scenario "an unlisted package companion"
+  Test-Verification -Scenario "an unlisted package companion"
 
   Remove-Item -LiteralPath (Join-Path $testPayload "unexpected.dll") -Force
   Add-Content -LiteralPath (Join-Path $testPayload "readme.txt") -Value "tampered"
-  Invoke-ExpectedFailure -Scenario "a tampered package companion"
+  Test-Verification -Scenario "a tampered package companion"
 } finally {
   $env:PSModulePath = $originalModulePath
   Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Output "VB-CABLE runtime verifier rejected target, module, manifest, inventory, and payload tampering."
+
+# Exercise setup policy without touching the runner's devices. Provide only
+# simulated PnP results and record every request to start a native program.
+function Test-DriverSetup {
+  param(
+    [version] $Before,
+    [version] $After,
+    [int] $ExitCode,
+    [string] $ExpectedCommand,
+    [string] $ExpectedResult = "0"
+  )
+
+  . (Join-Path $repoRoot "build\install-vbcable.ps1")
+  $commands = [Collections.Generic.List[string]]::new()
+  function Get-InstalledVbCableVersion {
+    if ($commands.Count -eq 0) { return $Before }
+    return $After
+  }
+  function Start-Process {
+    param($FilePath, $ArgumentList, [switch] $NoNewWindow, [switch] $Wait, [switch] $PassThru)
+    $commands.Add("$FilePath $ArgumentList")
+    return [pscustomobject] @{ ExitCode = $ExitCode }
+  }
+
+  try {
+    $result = Install-VbCable -SetupPath "C:\Test only\VBCABLE_Setup_x64.exe" -DriverVersion "3.5.2.0"
+  } catch {
+    $result = $_.Exception.Message
+  }
+  if (($commands -join ",") -ne $ExpectedCommand -or [string] $result -notlike $ExpectedResult) {
+    throw "Unexpected VB-CABLE setup for installed version '$Before'. Ran '$commands' with result '$result'."
+  }
+}
+
+$fresh = 'C:\Test only\VBCABLE_Setup_x64.exe -i -h'
+$upgrade = [Environment]::SystemDirectory + '\pnputil.exe /add-driver "C:\Test only\vbMmeCable64_win10.inf" /install'
+Test-DriverSetup -ExpectedCommand $fresh -ExpectedResult 3010
+Test-DriverSetup -ExitCode 5 -ExpectedCommand $fresh -ExpectedResult "*failed*5*"
+Test-DriverSetup -Before "3.5.2.0"
+Test-DriverSetup -Before "3.10.0.0"
+Test-DriverSetup -Before "3.3.1.7" -After "3.5.2.0" -ExpectedCommand $upgrade
+Test-DriverSetup -Before "3.3.1.7" -ExitCode 3010 -ExpectedCommand $upgrade -ExpectedResult 3010
+Test-DriverSetup -Before "3.3.1.7" -ExitCode 259 -ExpectedCommand $upgrade -ExpectedResult "*259*"
+Test-DriverSetup -Before "3.3.1.7" -After "3.3.1.7" -ExpectedCommand $upgrade -ExpectedResult "*did not activate*"
+Write-Output "VB-CABLE setup handled missing, current, newer, outdated, pending-reboot and failed drivers."

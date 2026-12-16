@@ -3,10 +3,13 @@ param(
   [string] $FilePath,
 
   [Parameter(Mandatory = $true)]
-  [string] $ManifestPath
+  [string] $ManifestPath,
+
+  [switch] $Install
 )
 
 $ErrorActionPreference = "Stop"
+$env:PSModulePath = Join-Path $PSHOME "Modules"
 $approvedManifestSha256 = "b5e9f6077dc469220ef8cfc7e9e3bd35446ae29891192562bf4425accae762b2"
 $approvedSimpleName = "BUREL VINCENT Entrepreneur individuel"
 $approvedBusinessId = "423 734 177"
@@ -97,7 +100,6 @@ $systemSecurityModule = Join-Path $PSHOME "Modules\Microsoft.PowerShell.Security
 if (-not (Test-Path -LiteralPath $systemSecurityModule -PathType Leaf)) {
   throw "The system Authenticode verification module is missing."
 }
-$env:PSModulePath = Join-Path $PSHOME "Modules"
 $PSModuleAutoLoadingPreference = "None"
 Import-Module -Name $systemSecurityModule -Force -ErrorAction Stop
 $signature = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $FilePath
@@ -120,3 +122,10 @@ if ($signature.SignerCertificate.Subject -notmatch "(^|,\s*)SERIALNUMBER=$escape
 }
 
 Write-Output "VB-CABLE package hashes and Authenticode identity are valid."
+
+# Only the installer opts into changing devices. Keep the decision and the
+# exact version from the verified manifest in this same, restricted process.
+if ($Install) {
+  . "$PSScriptRoot\install-vbcable.ps1"
+  exit (Install-VbCable -SetupPath $FilePath -DriverVersion $manifest.driverVersion)
+}

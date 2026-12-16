@@ -23,7 +23,7 @@ Build boards from local audio files, trigger sounds with global hotkeys, and sen
 
 **[Download the latest release](https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases/latest)** and choose the installer for your platform.
 
-- **Windows:** download `SoundDeck-Studio-Setup-x.y.z.exe`. The installer sets up the [VB-CABLE](https://vb-audio.com/Cable/) virtual audio driver if you do not already have it. A portable `.exe` is also available, but portable builds do not auto-update.
+- **Windows** users can download `SoundDeck-Studio-Setup-x.y.z.exe`. Setup and automatic updates install [VB-CABLE](https://vb-audio.com/Cable/) if missing and upgrade older versions of the base driver. They leave current and newer drivers in place. Portable builds skip driver setup and automatic updates.
 - **macOS 13 Ventura or later:** download `SoundDeck.Studio-x.y.z.pkg`. The package is signed and notarized, installs SoundDeck Studio into `/Applications`, and includes the BlackHole 2ch audio driver for virtual microphone routing.
 
 Installed builds check for updates and apply them on restart.
@@ -76,11 +76,13 @@ A new beta is published every night whenever `main` has changed, as a prerelease
 
 ## Quick start: virtual mic in Discord/OBS
 
-1. Install SoundDeck Studio. Windows installs VB-CABLE if needed; macOS installs the bundled BlackHole 2ch driver.
-2. Open **Devices** and set **Virtual cable playback device** to `CABLE Input` on Windows or `BlackHole 2ch` on macOS.
+1. Install SoundDeck Studio. Restart Windows after a first VB-CABLE installation or when prompted. The macOS installer includes BlackHole 2ch.
+2. Open **Devices** and check that SoundDeck has selected the VB-Audio Virtual Cable on Windows or `BlackHole 2ch` on macOS.
 3. Enable **Microphone to virtual mic** to send your voice, **Soundboard to virtual mic** to send sounds, or both to mix them.
 4. In Discord/OBS/your game, set the input device to `CABLE Output` on Windows or `BlackHole 2ch` on macOS.
 5. Keep **Monitor soundboard** pointed at your real headphones so you hear what you play.
+
+If an app was using VB-CABLE during an automatic update, restart Windows to finish the driver upgrade. Windows can assign new audio device IDs during an upgrade. If another app stops receiving audio, reselect `CABLE Output` in that app. If the cable is missing in SoundDeck, click **Refresh devices** after restarting Windows. Run setup again if the driver still needs repair.
 
 On Windows, SoundDeck only turns your microphone on while an app is actively listening to the virtual mic (such as during a Discord call), and turns it off again once nothing is listening so Windows can still go to sleep. Turning on headphone mic monitoring, recording a clip in SoundDeck, or viewing the **Devices** page also activates your mic while in use. If an app cannot hear you (which can happen with some pro-audio apps that use ASIO or kernel streaming), enable **Keep microphone always on** in **Devices** — note that this keeps Windows from sleeping automatically while SoundDeck is running.
 

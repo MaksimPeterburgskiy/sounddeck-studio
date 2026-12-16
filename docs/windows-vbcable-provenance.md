@@ -27,10 +27,20 @@ The reviewed input is recorded in `build/vbcable-provenance.json`. The current p
    ```
 
 6. Update `build/vbcable-provenance.json`. Record the SHA-256 of every extracted file; package-time and installer-time re-verification require that exact inventory and reject extra files, directories, and reparse points before the setup helper runs. Update the approved manifest digest in `build/verify-vbcable.ps1`. Keep the signer name and business identifier pinned in the verifier rather than loading them from the adjacent manifest.
-7. On Windows, run `node scripts/fetch-vbcable.mjs`, `node scripts/verify-vbcable.mjs`, the test suite, and an unpublished NSIS build. These steps verify and package the driver but do not install it.
-8. Test actual driver installation only in a disposable Windows VM. Confirm the missing-driver, already-installed, helper-failure, signature-failure, custom-install-path, update, and reboot flows. Driver setup runs whenever the driver is missing, including during application updates, and executes from NSIS-private storage; the security boundary must remain independent of `$INSTDIR`.
+7. On Windows, run `node scripts/fetch-vbcable.mjs`, `node scripts/verify-vbcable.mjs`, the test suite, and an unpublished NSIS build. After the build, run `node scripts/test-vbcable-staging.mjs` from an elevated shell and `.\scripts\test-vbcable-runtime-verifier.ps1 -PayloadDirectory .\build\vbcable`. These checks exercise the real NSIS staging permissions, verification and simulated driver operations without installing a driver.
+8. Test actual driver installation only in a disposable Windows VM. Start from clean and older-driver snapshots. Check interactive setup, a custom path, silent updates on restart and quit, a repeat install, a newer installed driver, failures and reboot. Confirm the active device version and pass audio from CABLE Input to CABLE Output after restarting Windows.
 
 Do not commit the driver archive or extracted binaries. `build/vbcable/` remains ignored and is rebuilt from a fresh download every time; a pre-existing directory is deleted without being read. Confirm that the project's VB-Audio redistribution permission still covers the new release before publishing it.
+
+## How Windows setup chooses a driver
+
+The per-machine installer uses the same protected NSIS directory for fresh installs and automatic updates. It holds both directory locks through driver setup. Only the installer passes `-Install` to the verifier. After verification, `install-vbcable.ps1` compares the reviewed version with [the active Plug and Play driver version](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/devpkey-device-driverversion) for hardware ID `VBAudioVACWDM`. The control panel and the driver file can have their own version numbers.
+
+- If the base cable is absent, the vendor helper creates it with `-i -h`. Setup requests a restart even if the helper exits successfully.
+- For an older cable, [PnPUtil](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/pnputil-command-syntax) installs the single reviewed `vbMmeCable64_win10.inf` in place. Windows ranks the driver. Setup never removes the device or forces a downgrade. It checks the active version again on success and passes through [exit code 3010](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/pnputil-return-values) when Windows requires a restart, for example if a recording app has the cable open.
+- Current and newer drivers stay in place. If detection, verification or installation fails, SoundDeck remains installed and a later setup run can retry.
+
+Interactive setup offers a restart when needed. Silent updates return the same code without restarting Windows. To confirm an upgrade after restarting, check **Device Manager → Sound, video and game controllers → VB-Audio Virtual Cable → Properties → Driver**. The in-place update leaves the existing VB-Audio control panel installed.
 
 ## Residual risk
 

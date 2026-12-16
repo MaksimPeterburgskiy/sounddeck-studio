@@ -82,6 +82,10 @@ jobs:
         if: runner.os == 'Windows'
         run: pnpm run dist:win
 
+      - name: Exercise NSIS driver staging without installing the driver
+        if: runner.os == 'Windows'
+        run: node scripts/test-vbcable-staging.mjs
+
       # Reuses the verified payload the build above already fetched into
       # build/vbcable. Confirms the installer-time verifier rejects a hostile
       # PowerShell module, an unapproved execution target, a tampered manifest,
