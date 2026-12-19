@@ -183,11 +183,54 @@ describe("Direct microphone host", () => {
     vi.advanceTimersByTime(4001);
     expect(direct.getStatus().state).toBe("reconnecting");
     vi.advanceTimersByTime(250);
-    direct.stop(true);
+    const restore = direct.stop(true);
+    expect(children[3].stdin.end).not.toHaveBeenCalled();
+    children[3].stdout.emit("data", status(1));
+    await vi.advanceTimersByTimeAsync(0);
     expect(children[3].stdin.end).toHaveBeenCalledWith(packet(5, 1, 0, 0));
-    children[3].emit("close");
+    children[3].emit("close", 0);
+    expect(await restore).toBe(true);
     vi.advanceTimersByTime(5000);
     expect(children).toHaveLength(4);
+  });
+
+  it("reacquires the selected mic without opening any sends when quitting during reconnect backoff", async () => {
+    const { direct, children, spawnFn } = fixture();
+    const ready = direct.configure({ ...config, lease: true });
+    children[0].stdout.emit("data", status(1));
+    await ready;
+    children[0].emit("close", 1);
+    expect(direct.getStatus().state).toBe("reconnecting");
+
+    const restore = direct.stop(true);
+    expect(children).toHaveLength(2);
+    expect(spawnFn.mock.lastCall[1]).toEqual(["--stream", id]);
+    const { stdin, stdout } = children[1];
+    const request = stdin.write.mock.calls[0][0];
+    const revision = request.readUInt32LE(4);
+    expect(request.readUInt32LE(0)).toBe(3);
+    expect(request.subarray(8)).toEqual(Buffer.alloc(72));
+    expect(stdin.end).not.toHaveBeenCalled();
+    stdout.emit("data", packet(4, revision, 1, 0));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stdin.end).toHaveBeenCalledWith(packet(5, revision, 0, 0));
+    children[1].emit("close", 0);
+    expect(await restore).toBe(true);
+    expect(direct.getStatus().state).toBe("off");
+    vi.advanceTimersByTime(5000);
+    expect(children).toHaveLength(2);
+  });
+
+  it("stops retrying if the worker started for quit never responds", async () => {
+    const { direct, children } = fixture();
+    direct.configure(config);
+    children[0].emit("close", 1);
+    const restore = direct.stop(true);
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(await restore).toBe(false);
+    expect(children).toHaveLength(2);
+    expect(children[1].kill).toHaveBeenCalledOnce();
+    expect(direct.getStatus().state).toBe("off");
   });
 
   it.each([0, 1, null])("reports restoration only after an acknowledged host exit (%s)", async code => {

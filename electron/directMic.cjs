@@ -20,6 +20,13 @@ const problems = [
 ];
 const states = ["", "waiting", "active", "reconnecting", "unavailable"];
 const flags = ["capture", "voice", "clips", "echoCancellation", "lease"];
+function restoreConfig(endpointId) {
+  return {
+    active: true, endpointId, referenceId: "",
+    capture: false, voice: false, clips: false, echoCancellation: false, lease: false
+  };
+}
+
 function validConfig(value) {
   return value && typeof value.active === "boolean" && flags.every((key) => typeof value[key] === "boolean")
     && typeof value.endpointId === "string" && typeof value.referenceId === "string"
@@ -41,6 +48,7 @@ function createDirectMic({ onStatus, onAudio, spawnFn = spawn }) {
   let endpoint = "";
   let desired = null;
   let child = null;
+  let starting = false;
   let retry, watchdog;
   let revision = 0, generation = 0, epoch = 0, lastInput = -1;
   let captureFrom = 0, voiceFrom = 0, clipsFrom = 0;
@@ -71,6 +79,13 @@ function createDirectMic({ onStatus, onAudio, spawnFn = spawn }) {
     return status;
   }
 
+  function waitForStatus() {
+    // One pipe read can contain both the acknowledgement and a newer status.
+    const promise = new Promise(resolve => { acknowledgement = { resolve }; }).then(() => status);
+    acknowledgement.promise = promise;
+    return promise;
+  }
+
   function acknowledge() {
     acknowledgement?.resolve(status);
     acknowledgement = null;
@@ -84,6 +99,7 @@ function createDirectMic({ onStatus, onAudio, spawnFn = spawn }) {
     blocked = false;
     const old = child;
     child = null;
+    starting = false;
     if (!old || old.killed) return false;
     if (restore && old.stdin.writable) {
       // An unopened, disconnected or locked worker cannot release the latch.
@@ -132,6 +148,7 @@ function createDirectMic({ onStatus, onAudio, spawnFn = spawn }) {
       if (from !== revision) return;
       const state = states[word & 7];
       if (!state || seq >= problems.length) return fail();
+      starting = false;
       deadline();
       backoff = 250;
       update(state, problems[seq], word, seq);
@@ -189,6 +206,7 @@ function createDirectMic({ onStatus, onAudio, spawnFn = spawn }) {
       running = spawnFn(workerPath, ["--stream", endpoint], { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
     } catch { fail(); return; }
     child = running;
+    starting = true;
     let partial = Buffer.alloc(0);
     const lost = () => { if (child === running) fail(); };
     running.once("error", lost);
@@ -215,6 +233,23 @@ function createDirectMic({ onStatus, onAudio, spawnFn = spawn }) {
   }
 
   function stop(restore = false) {
+    if (restore && retry) {
+      // A crash left the mic armed. Reopen it once without any sends.
+      clearTimeout(retry);
+      desired = restoreConfig(endpoint);
+      start();
+    }
+    if (restore && starting) {
+      // CONFIGURE and RESTORE can arrive in one pipe read, before the host
+      // opens the transport. Its first status follows that open attempt.
+      const request = desired;
+      const ready = acknowledgement?.promise ?? waitForStatus();
+      return ready.then(() => desired === request && finishStop(true));
+    }
+    return finishStop(restore);
+  }
+
+  function finishStop(restore) {
     const outcome = retire(restore);
     desired = null;
     backoff = 250;
@@ -255,10 +290,7 @@ function createDirectMic({ onStatus, onAudio, spawnFn = spawn }) {
         if (desired.clips !== value.clips) clipsFrom = revision;
       }
       desired = { ...value };
-      // A single pipe read can contain both the waiting acknowledgement
-      // and a newer active status. Resolve with the latest parsed state.
-      const promise = new Promise((resolve) => { acknowledgement = { resolve }; }).then(() => status);
-      acknowledgement.promise = promise;
+      const promise = waitForStatus();
       clearTimeout(retry);
       if (child) sendConfiguration();
       else start();
@@ -282,4 +314,4 @@ function createDirectMic({ onStatus, onAudio, spawnFn = spawn }) {
   };
 }
 
-module.exports = { createDirectMic, captureEndpoint, renderEndpoint, validConfig };
+module.exports = { createDirectMic, captureEndpoint, renderEndpoint, validConfig, restoreConfig };

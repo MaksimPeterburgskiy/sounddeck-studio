@@ -1,7 +1,7 @@
 const path = require("node:path");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
-const { captureEndpoint, renderEndpoint, validConfig } = require("./directMic.cjs");
+const { captureEndpoint, renderEndpoint, validConfig, restoreConfig } = require("./directMic.cjs");
 const { createDirectReports } = require("./directReports.cjs");
 
 // Operation names are the entire setup API. No executable, file path, shell
@@ -238,10 +238,7 @@ function createWindowsAudio({ platform, arch, portable, development = false, exe
     if (state.backend !== "windows-apo" || !state.endpointId || !state.armed) return true;
     if (!state.setupAvailable) return false;
     // Reacquire the selected endpoint solely to release it on normal exit.
-    await direct.configure({
-      active: true, endpointId: state.endpointId, referenceId: "",
-      capture: false, voice: false, clips: false, echoCancellation: false, lease: false
-    });
+    await direct.configure(restoreConfig(state.endpointId));
     return direct.stop(true);
   }
 
