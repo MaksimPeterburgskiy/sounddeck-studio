@@ -49,6 +49,7 @@ function createDirectMic({ onStatus, onAudio, spawnFn = spawn }) {
   let desired = null;
   let child = null;
   let starting = false;
+  let restorePending = false;
   let retry, watchdog;
   let revision = 0, generation = 0, epoch = 0, lastInput = -1;
   let captureFrom = 0, voiceFrom = 0, clipsFrom = 0;
@@ -201,6 +202,8 @@ function createDirectMic({ onStatus, onAudio, spawnFn = spawn }) {
       acknowledge();
       return;
     }
+    // The native latch outlives the worker, even across renderer resets.
+    restorePending = true;
     let running;
     try {
       running = spawnFn(workerPath, ["--stream", endpoint], { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
@@ -233,8 +236,8 @@ function createDirectMic({ onStatus, onAudio, spawnFn = spawn }) {
   }
 
   function stop(restore = false) {
-    if (restore && retry) {
-      // A crash left the mic armed. Reopen it once without any sends.
+    if (restore && restorePending && !child) {
+      // Reacquire the mic once for Quit without reopening any sends.
       clearTimeout(retry);
       desired = restoreConfig(endpoint);
       start();
@@ -251,6 +254,7 @@ function createDirectMic({ onStatus, onAudio, spawnFn = spawn }) {
 
   function finishStop(restore) {
     const outcome = retire(restore);
+    if (restore) restorePending = false;
     desired = null;
     backoff = 250;
     update("off");
@@ -262,6 +266,7 @@ function createDirectMic({ onStatus, onAudio, spawnFn = spawn }) {
     select(path, id) {
       if (workerPath === path && endpoint === id) return;
       if (desired) stop();
+      restorePending = false;
       workerPath = path;
       endpoint = id;
     },

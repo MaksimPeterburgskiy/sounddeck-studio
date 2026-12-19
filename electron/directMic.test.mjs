@@ -194,13 +194,21 @@ describe("Direct microphone host", () => {
     expect(children).toHaveLength(4);
   });
 
-  it("reacquires the selected mic without opening any sends when quitting during reconnect backoff", async () => {
+  it.each(["worker", "renderer"])("reacquires the mic without sends on Quit after a %s crash", async crash => {
     const { direct, children, spawnFn } = fixture();
     const ready = direct.configure({ ...config, lease: true });
     children[0].stdout.emit("data", status(1));
     await ready;
-    children[0].emit("close", 1);
-    expect(direct.getStatus().state).toBe("reconnecting");
+    if (crash === "worker") {
+      children[0].emit("close", 1);
+      expect(direct.getStatus().state).toBe("reconnecting");
+    } else {
+      direct.stop(false);
+      vi.advanceTimersByTime(5000);
+      expect(children[0].kill).toHaveBeenCalledOnce();
+      expect(children[0].stdin.end).not.toHaveBeenCalled();
+      expect(children).toHaveLength(1);
+    }
 
     const restore = direct.stop(true);
     expect(children).toHaveLength(2);
@@ -219,6 +227,17 @@ describe("Direct microphone host", () => {
     expect(direct.getStatus().state).toBe("off");
     vi.advanceTimersByTime(5000);
     expect(children).toHaveLength(2);
+  });
+
+  it("does not reacquire a previous or unused microphone after the selection changes", async () => {
+    const { direct, children } = fixture();
+    const ready = direct.configure(config);
+    children[0].stdout.emit("data", status(1));
+    await ready;
+    direct.stop(false);
+    direct.select("SoundDeckHost.exe", id.replace("001}", "002}"));
+    expect(await direct.stop(true)).toBe(false);
+    expect(children).toHaveLength(1);
   });
 
   it("stops retrying if the worker started for quit never responds", async () => {
