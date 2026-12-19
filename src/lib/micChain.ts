@@ -18,6 +18,7 @@ interface FilterUnit {
   input: AudioNode;
   output: AudioNode;
   latencyMs: number;
+  reset?(): void;
   gainReductionDb?: number;
   update(entry: MicChainEntry, settings: ChainSettings): void;
   setMetering(enabled: boolean): void;
@@ -74,8 +75,9 @@ export class MicChain {
   private readonly inputAnalyser: AnalyserNode;
   private readonly outputAnalyser: AnalyserNode;
   private readonly meterBuffer: Float32Array<ArrayBuffer>;
-  private source?: MediaStreamAudioSourceNode;
-  private sourceStream?: MediaStream;
+  private source?: AudioNode;
+  private sourceInput?: MediaStream | AudioNode;
+  private rawDestination?: MediaStreamAudioDestinationNode;
   private slots = new Map<string, ChainSlot>();
   private wired: ChainSlot[] = [];
   private edges: Array<[AudioNode, AudioNode]> = [];
@@ -88,8 +90,11 @@ export class MicChain {
   private noiseSuppressionUnit?: FilterUnit;
   private applied = false;
 
-  static async create(onChange: () => void) {
-    const context = new AudioContext({ latencyHint: "interactive", sampleRate: 48000 });
+  static async create(onChange: () => void, direct = false) {
+    const context = new AudioContext({
+      latencyHint: "interactive", sampleRate: 48000,
+      ...(direct ? { sinkId: { type: "none" } } : {})
+    });
     try {
       await Promise.all([
         context.audioWorklet.addModule(new URL("./deepFilterWorklet.js", import.meta.url)),
@@ -129,14 +134,47 @@ export class MicChain {
     return total;
   }
 
-  setSource(stream: MediaStream | undefined) {
-    if (stream === this.sourceStream) return;
+  /** The native return taps the graph directly, before the recording stream. */
+  get output(): AudioNode {
+    return this.fade;
+  }
+
+  /** Only hold-to-bypass needs a local MediaStream of the unfiltered direct mic. */
+  get rawStream() {
+    if (!this.rawDestination) {
+      this.rawDestination = this.context.createMediaStreamDestination();
+      this.input.connect(this.rawDestination);
+    }
+    return this.rawDestination.stream;
+  }
+
+  setSource(input: MediaStream | AudioNode | undefined) {
+    if (input === this.sourceInput) return;
     this.source?.disconnect();
     this.source = undefined;
-    this.sourceStream = stream;
-    if (!stream) return;
-    this.source = this.context.createMediaStreamSource(stream);
+    this.sourceInput = input;
+    if (!input) return;
+    this.source = "getTracks" in input ? this.context.createMediaStreamSource(input) : input;
     this.source.connect(this.input);
+  }
+
+  /** Discard lookahead, inference queues and filter history without stopping a recorder. */
+  reset() {
+    if (this.rewireTimer !== undefined) clearTimeout(this.rewireTimer);
+    this.rewireTimer = undefined;
+    this.pending = undefined;
+    this.disconnect();
+    for (const [key, slot] of this.slots) {
+      if (slot.enabled && slot.unit?.reset) {
+        slot.unit.reset();
+      } else {
+        this.disposeSlot(slot);
+        this.slots.delete(key);
+      }
+    }
+    this.fade.gain.cancelScheduledValues(this.context.currentTime);
+    this.fade.gain.setValueAtTime(1, this.context.currentTime);
+    this.applied = false;
   }
 
   apply(settings: ChainSettings) {
@@ -187,15 +225,18 @@ export class MicChain {
     };
   }
 
+  get isDisposed() { return this.disposed || this.context.state === "closed"; }
+
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
     if (this.rewireTimer !== undefined) clearTimeout(this.rewireTimer);
-    this.source?.disconnect();
+    this.setSource(undefined);
     for (const slot of [...this.slots.values(), ...this.retired]) this.disposeSlot(slot);
     this.slots.clear();
     this.retired = [];
     this.destination.stream.getTracks().forEach((track) => track.stop());
+    this.rawDestination?.stream.getTracks().forEach((track) => track.stop());
     void this.context.close().catch(() => undefined);
   }
 
@@ -291,7 +332,7 @@ export class MicChain {
     }, REWIRE_FADE_SEC * 1000 + 2);
   }
 
-  private connect(slots: ChainSlot[]) {
+  private disconnect() {
     for (const [from, to] of this.edges) {
       try {
         from.disconnect(to);
@@ -300,6 +341,13 @@ export class MicChain {
       }
     }
     this.edges = [];
+    this.wired = [];
+    for (const slot of this.retired) this.disposeSlot(slot);
+    this.retired = [];
+  }
+
+  private connect(slots: ChainSlot[]) {
+    this.disconnect();
     let tail: AudioNode = this.input;
     for (const slot of slots) {
       tail.connect(slot.input);
@@ -309,8 +357,6 @@ export class MicChain {
     tail.connect(this.fade);
     this.edges.push([tail, this.fade]);
     this.wired = slots;
-    for (const slot of this.retired) this.disposeSlot(slot);
-    this.retired = [];
   }
 
   private createUnit(entry: MicChainEntry, settings: ChainSettings): FilterUnit {
@@ -479,6 +525,7 @@ export class MicChain {
       input: node,
       output: node,
       latencyMs: 0,
+      reset: () => node.port.postMessage({ type: "reset" }),
       update: (_entry, settings) => {
         if (modelId !== "dfn3" || settings.noiseSuppressionAttenuationDb === appliedAttenuation) return;
         appliedAttenuation = settings.noiseSuppressionAttenuationDb;

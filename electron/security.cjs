@@ -1,5 +1,6 @@
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
+const { captureEndpoint } = require("./directMic.cjs");
 
 function rendererPolicy({ isPackaged, builtIndex, devServerUrl }) {
   return {
@@ -49,6 +50,10 @@ function installNavigationGuards(webContents, policy) {
 }
 
 function isAllowedExternalUrl(value) {
+  const microphone = "ms-settings:sound-properties?endpointId=";
+  if (typeof value === "string" && value.startsWith(microphone)) {
+    return process.platform === "win32" && captureEndpoint.test(value.slice(microphone.length));
+  }
   const allowed = new Set([
     "https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases/latest",
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"

@@ -3,13 +3,11 @@ param(
   [string] $FilePath,
 
   [Parameter(Mandatory = $true)]
-  [string] $ManifestPath,
-
-  [switch] $Install
+  [string] $ManifestPath
 )
 
 $ErrorActionPreference = "Stop"
-$env:PSModulePath = Join-Path $PSHOME "Modules"
+$env:PSModulePath = "$PSHOME\Modules"
 $approvedManifestSha256 = "b5e9f6077dc469220ef8cfc7e9e3bd35446ae29891192562bf4425accae762b2"
 $approvedSimpleName = "BUREL VINCENT Entrepreneur individuel"
 $approvedBusinessId = "423 734 177"
@@ -46,6 +44,10 @@ if ([System.IO.Path]::GetFileName($FilePath) -cne $manifest.setup.file) {
   throw "The requested VB-CABLE setup helper does not match the approved manifest entry."
 }
 $payloadDirectory = Split-Path -Parent $FilePath
+if (([IO.File]::GetAttributes($payloadDirectory) -band [IO.FileAttributes]::ReparsePoint) -or
+    ([IO.File]::GetAttributes($ManifestPath) -band [IO.FileAttributes]::ReparsePoint)) {
+  throw "The VB-CABLE payload directory and manifest must not be links."
+}
 $expectedFileNames = @()
 
 foreach ($fileProperty in $manifest.files.PSObject.Properties) {
@@ -122,10 +124,3 @@ if ($signature.SignerCertificate.Subject -notmatch "(^|,\s*)SERIALNUMBER=$escape
 }
 
 Write-Output "VB-CABLE package hashes and Authenticode identity are valid."
-
-# Only the installer opts into changing devices. Keep the decision and the
-# exact version from the verified manifest in this same, restricted process.
-if ($Install) {
-  . "$PSScriptRoot\install-vbcable.ps1"
-  exit (Install-VbCable -SetupPath $FilePath -DriverVersion $manifest.driverVersion)
-}

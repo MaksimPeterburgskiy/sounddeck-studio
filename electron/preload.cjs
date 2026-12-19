@@ -30,7 +30,33 @@ function cancelPendingControlPlayback(soundId) {
   for (const [requestId, request] of earlier) cancelControlRequest(requestId, request);
 }
 
+function audioRequest(channel, ...args) {
+  return controlReadyToken.then(token => ipcRenderer.invoke(channel, ...args, token));
+}
+
+function audioSubscription(channel, callback) {
+  const listener = (_event, value) => callback(value);
+  ipcRenderer.on(channel, listener);
+  return () => ipcRenderer.removeListener(channel, listener);
+}
+
+// Receipt is independent of worklet replies. An unresponsive renderer may
+// have at most eight outstanding inputs, including while a graph restarts.
+ipcRenderer.on("audio:directInput", () => {
+  void controlReadyToken.then((token) => ipcRenderer.send("audio:directReceipt", token));
+});
+
 contextBridge.exposeInMainWorld("sounddeck", {
+  getWindowsAudio: () => audioRequest("audio:windowsState"),
+  changeWindowsAudio: (action, id = "") => audioRequest("audio:windowsSetup", action, id),
+  directReport: (id, send = false) => audioRequest("audio:directReport", id, send),
+  directReporting: (enabled) => audioRequest("audio:directReporting", enabled),
+  onEffectsChoice: (callback) => audioSubscription("audio:effectsChoice", callback),
+  cancelEffectsChoice: (id) => audioRequest("audio:cancelEffects", id),
+  configureDirectMic: (config) => audioRequest("audio:directConfigure", config),
+  onDirectMicStatus: (callback) => audioSubscription("audio:directStatus", callback),
+  onDirectMicAudio: (callback) => audioSubscription("audio:directInput", callback),
+  sendDirectMicAudio: (packet) => { void controlReadyToken.then((token) => ipcRenderer.send("audio:directMix", packet, token)); },
   loadLibrary: () => controlReadyToken.then((token) => ipcRenderer.invoke("library:load", token)),
   saveLibrary: (library) => controlReadyToken.then((token) => ipcRenderer.invoke("library:save", library, token)),
   exportBoard: (board) => ipcRenderer.invoke("board:export", board),
@@ -62,7 +88,6 @@ contextBridge.exposeInMainWorld("sounddeck", {
   setHotkeyCapture: (active) => controlReadyToken.then((token) => ipcRenderer.invoke("hotkeys:capture", active, token)),
   openExternal: (url) => ipcRenderer.invoke("app:openExternal", url),
   getVersion: () => ipcRenderer.invoke("app:getVersion"),
-  getPlatform: () => ipcRenderer.invoke("app:getPlatform"),
   getPlatformSync: () => (["win32", "darwin", "linux"].includes(process.platform) ? process.platform : "unknown"),
   minimizeWindow: () => ipcRenderer.invoke("window:minimize"),
   toggleMaximizeWindow: () => ipcRenderer.invoke("window:toggleMaximize"),

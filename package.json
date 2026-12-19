@@ -19,6 +19,7 @@
     "dist:mac:unsigned": "node scripts/dist-mac.mjs --unsigned",
     "fetch:native-tools": "node scripts/fetch-native-tools.mjs",
     "build:blackhole": "node scripts/build-blackhole.mjs",
+    "build:direct-mic": "node scripts/build-direct-mic.mjs",
     "build:audio-cable-demand": "node scripts/build-audio-cable-demand.mjs",
     "fix:macos-dev-signatures": "node scripts/codesign-macos-dev-deps.mjs",
     "test": "vitest run",
@@ -42,6 +43,9 @@
       "package.json"
     ],
     "win": {
+      "signtoolOptions": {
+        "signingHashAlgorithms": ["sha256"]
+      },
       "icon": "build/icon.ico",
       "extraResources": [
         {
@@ -68,8 +72,9 @@
           "to": "streamdeck/com.sounddeck.studio.streamDeckPlugin"
         },
         {
-          "from": "tmp/native-tools/win32-x64/audio-cable-capture-demand.exe",
-          "to": "native-tools/audio-cable-capture-demand.exe"
+          "from": "tmp/native-tools/win32-x64",
+          "to": "native-tools",
+          "filter": ["SoundDeckHost.exe", "audio-cable-capture-demand.exe", "WebRTC-NOTICES.txt"]
         }
       ],
       "target": [

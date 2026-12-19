@@ -12,7 +12,7 @@ export function connectNoiseFrames(port: MessagePort, options: {
   let generation = 0;
   let receivedSequence: number | undefined;
   let streamStart = 0;
-  let resetPending = false;
+  let resetPending: "gap" | "requested" | undefined;
   let disposed = false;
   let failed = false;
   let processing: Promise<void> | undefined;
@@ -23,12 +23,15 @@ export function connectNoiseFrames(port: MessagePort, options: {
 
   async function drain() {
     try {
-      while (queue.length && !disposed && !failed) {
-        const { frame, generation: frameGeneration } = queue.shift()!;
+      while ((resetPending || queue.length) && !disposed && !failed) {
         if (resetPending) {
-          resetPending = false;
+          const acknowledge = resetPending === "requested";
+          resetPending = undefined;
           options.reset();
+          if (acknowledge) port.postMessage({ type: "resetComplete" });
+          continue;
         }
+        const { frame, generation: frameGeneration } = queue.shift()!;
         const samples = new Float32Array(frame.buffer);
         const output = await options.process(samples);
         if (disposed) return;
@@ -47,20 +50,22 @@ export function connectNoiseFrames(port: MessagePort, options: {
     }
   }
 
-  port.onmessage = (event: MessageEvent<FrameMessage>) => {
+  port.onmessage = (event: MessageEvent<FrameMessage | { type: "reset" }>) => {
     const frame = event.data;
-    if (frame.type !== "process" || disposed || failed) return;
-    if (receivedSequence === undefined) streamStart = frame.sequence;
-    else if (frame.sequence !== receivedSequence + 1) {
+    if (disposed || failed || (frame.type !== "process" && frame.type !== "reset")) return;
+    if (frame.type === "reset" || (receivedSequence !== undefined && frame.sequence !== receivedSequence + 1)) {
       generation += 1;
-      streamStart = frame.sequence;
-      resetPending = true;
+      resetPending = frame.type === "reset" ? "requested" : "gap";
       queue.forEach(({ frame: obsolete }) => recycle(obsolete));
       queue = [];
-      port.postMessage({ type: "reset", sequence: streamStart });
+      receivedSequence = undefined;
+      if (frame.type === "process") port.postMessage({ type: "reset", sequence: frame.sequence });
     }
-    receivedSequence = frame.sequence;
-    queue.push({ frame, generation });
+    if (frame.type === "process") {
+      if (receivedSequence === undefined) streamStart = frame.sequence;
+      receivedSequence = frame.sequence;
+      queue.push({ frame, generation });
+    }
     processing ??= drain().finally(() => { processing = undefined; });
   };
   port.start();

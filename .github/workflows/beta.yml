@@ -152,34 +152,13 @@ jobs:
       - name: Set beta version
         run: npm version "${{ needs.version.outputs.version }}" --no-git-tag-version --allow-same-version
 
-      - name: Fetch verified native tools
-        run: node scripts/fetch-native-tools.mjs --platform win32 --arch x64
-
-      - name: Build Windows cable capture probe
-        run: node scripts/build-audio-cable-demand.mjs --required
-
-      - name: Fetch VB-CABLE driver pack
-        run: node scripts/fetch-vbcable.mjs
-
-      - name: Generate installer artwork
-        run: node scripts/make-installer-art.mjs
-
-      - name: Build renderer
-        run: pnpm run build
-
-      - name: Reverify VB-CABLE packaging input
-        run: node scripts/verify-vbcable.mjs
-
-      - name: Build and pack Stream Deck plugin
-        run: pnpm run pack:streamdeck
-
-      - name: Build Windows installers
-        run: pnpm exec electron-builder --win --publish never --config.publish.channel=beta
+      - name: Build and verify Windows installers
         env:
-          SOUNDDECK_NATIVE_TOOLS_OFFLINE: "1"
-
-      - name: Verify packaged Windows build
-        run: node scripts/verify-windows-package.mjs release/win-unpacked --channel beta
+          SOUNDDECK_REQUIRE_WINDOWS_SIGNING: ${{ vars.SOUNDDECK_REQUIRE_WINDOWS_SIGNING }}
+          SOUNDDECK_DIRECT_REPORT_URL: ${{ vars.SOUNDDECK_DIRECT_REPORT_URL }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: node scripts/dist-win.mjs --channel beta
 
       - name: Upload Windows and Stream Deck artifacts to the draft release
         env:

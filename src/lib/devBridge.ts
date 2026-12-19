@@ -7,6 +7,8 @@ const storageKey = "sounddeck-dev-library";
 export function installDevBridge() {
   if (window.sounddeck) return;
 
+  const preview = new URLSearchParams(window.location?.search ?? "").get("platform");
+  const platform = preview === "win32" || preview === "darwin" || preview === "linux" ? preview : "unknown";
   window.sounddeck = {
     async loadLibrary() {
       const stored = localStorage.getItem(storageKey);
@@ -38,7 +40,7 @@ export function installDevBridge() {
           monitorDeviceLabel: "",
           virtualOutputDeviceId: "",
           virtualOutputMode: "managed",
-          virtualBackend: "windows-vbcable",
+          virtualBackend: platform === "win32" ? "windows-apo" : "manual",
           microphoneDeviceId: "",
           microphoneDeviceLabel: "",
           stopAllHotkey: "Ctrl+Alt+Space",
@@ -76,6 +78,23 @@ export function installDevBridge() {
       callback(null);
       return () => {};
     },
+    async getWindowsAudio() {
+      return { backend: "windows-apo", endpointId: "", microphones: [], references: [], setupAvailable: false,
+        cableInstalled: false, armed: false, otherUser: false, message: "Open the installed Windows app to set up your microphone." };
+    },
+    async changeWindowsAudio() {
+      return { ok: false, message: "Audio setup requires the installed Windows app." };
+    },
+    async configureDirectMic(config) {
+      return { endpointId: config.endpointId, listening: false, state: config.active ? "unavailable" : "off", echoCancellation: "disabled" };
+    },
+    onEffectsChoice: () => () => {},
+    directReport: async () => null,
+    directReporting: async () => null,
+    cancelEffectsChoice: async () => false,
+    onDirectMicStatus: () => () => {},
+    onDirectMicAudio: () => () => {},
+    sendDirectMicAudio() {},
     async getNoiseSuppressionAssets() {
       throw new Error("Noise suppression requires the Electron app");
     },
@@ -101,14 +120,8 @@ export function installDevBridge() {
     async getVersion() {
       return "dev";
     },
-    async getPlatform() {
-      return "unknown";
-    },
     getPlatformSync() {
-      // Browser preview only: `?platform=win32` previews the custom window controls.
-      const forced = new URLSearchParams(window.location?.search ?? "").get("platform");
-      if (forced === "win32" || forced === "darwin" || forced === "linux") return forced;
-      return "unknown";
+      return platform;
     },
     async minimizeWindow() {
       // No window to control outside Electron.
@@ -127,7 +140,7 @@ export function installDevBridge() {
     },
     async getCapabilities() {
       return {
-        platform: "unknown",
+        platform,
         managedVirtualBackend: "manual",
         managedVirtualMicAvailable: false,
         hotkeys: {

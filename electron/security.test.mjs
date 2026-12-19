@@ -132,6 +132,24 @@ describe("navigation guards", () => {
 });
 
 describe("external URL policy", () => {
+  it("limits Windows Settings links to one canonical recording endpoint on Windows", () => {
+    const base = "ms-settings:sound-properties?endpointId=";
+    const mic = "{0.0.1.00000000}.{12345678-abcd-4567-bbbb-000000000001}";
+    const platform = vi.spyOn(process, "platform", "get");
+    try {
+      platform.mockReturnValue("win32");
+      expect(isAllowedExternalUrl(base + mic)).toBe(true);
+      for (const value of [base, base + mic.replace("0.0.1", "0.0.0"), base + mic + "&extra=1",
+        base + mic + "#fragment", "ms-settings:windowsupdate", base + "invalid"]) {
+        expect(isAllowedExternalUrl(value)).toBe(false);
+      }
+      platform.mockReturnValue("linux");
+      expect(isAllowedExternalUrl(base + mic)).toBe(false);
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
   it("allows only the app's known HTTPS and macOS settings destinations", () => {
     expect(isAllowedExternalUrl("https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases/latest")).toBe(true);
     expect(isAllowedExternalUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")).toBe(true);

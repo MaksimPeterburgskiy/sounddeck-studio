@@ -72,7 +72,7 @@ describe("model helpers", () => {
     expect(library.settings.soundboardMonitorVolume).toBe(1);
     expect(library.settings.virtualOutputDeviceId).toBe("");
     expect(library.settings.virtualOutputMode).toBe("managed");
-    expect(library.settings.virtualBackend).toBe("windows-vbcable");
+    expect(library.settings.virtualBackend).toBe("windows-apo");
     expect(library.settings.echoCancellationEnabled).toBe(false);
     expect(library.settings.noiseSuppressionEnabled).toBe(false);
     expect(library.settings.noiseSuppressionAttenuationDb).toBe(100);
