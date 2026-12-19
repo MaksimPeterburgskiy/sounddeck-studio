@@ -4,6 +4,8 @@ import { makeMicrophoneConstraints, normalizeSelectableDeviceId } from "./device
 import { normalizeSoundEffects } from "./model";
 import { MicChain, analyserPeakDb, type MicMeterReading } from "./micChain";
 import { activeMicChainCount } from "./micFilters";
+import { DirectMicBridge, directMicConfig } from "./directMic";
+import { isDirectMic } from "./windowsAudio";
 
 interface ActiveEffectChain {
   source: AudioBufferSourceNode;
@@ -112,6 +114,9 @@ export class AudioEngine {
   private monitorBus: GainNode;
   private previewBus: GainNode;
   private virtualBus: GainNode;
+  private direct?: DirectMicBridge;
+  private directClipsRunning = false;
+  private disarming?: "required" | Promise<void>;
   private cache = new Map<string, AudioBuffer>();
   private active = new Map<string, ActiveVoice[]>();
   private tails = new Map<string, ActiveVoice[]>();
@@ -161,7 +166,7 @@ export class AudioEngine {
     this.deviceStatus = {
       microphone: {
         state: "closed",
-        requestedDeviceId: normalizeSelectableDeviceId(settings.microphoneDeviceId),
+        requestedDeviceId: this.microphoneId(),
         activeDeviceId: ""
       },
       monitor: {
@@ -171,7 +176,15 @@ export class AudioEngine {
       }
     };
     this.monitorContext = new AudioContext({ latencyHint: "interactive" });
-    this.virtualContext = new AudioContext({ latencyHint: "interactive" });
+    const direct = isDirectMic(settings);
+    // Keep the same clip graph (including running voices and tails) when
+    // switching between the cable and the 48 kHz Windows capture effect.
+    const windows = direct || globalThis.window?.sounddeck?.getPlatformSync?.() === "win32";
+    this.virtualContext = new AudioContext({
+      latencyHint: "interactive",
+      ...(windows ? { sampleRate: 48000 } : {}),
+      ...(direct ? { sinkId: { type: "none" } } : {})
+    });
     this.decodeContext = new OfflineAudioContext(2, 1, this.monitorContext.sampleRate);
     this.suspendUnusedOutput(this.monitorContext);
     this.suspendUnusedOutput(this.virtualContext);
@@ -180,7 +193,7 @@ export class AudioEngine {
     this.previewBus = this.monitorContext.createGain();
     this.previewBus.connect(this.monitorContext.destination);
     this.virtualBus = this.virtualContext.createGain();
-    this.virtualBus.connect(this.virtualContext.destination);
+    if (!direct) this.virtualBus.connect(this.virtualContext.destination);
     this.applyBusVolumes();
   }
 
@@ -188,6 +201,18 @@ export class AudioEngine {
     if (this.disposed) return;
     const generation = this.configureGeneration + 1;
     this.configureGeneration = generation;
+    // Mutes and bus gains take effect even while asynchronous routes are opening.
+    const route = this.selectVirtualRoute(settings, virtualSinkId);
+    this.applyBusVolumes();
+    this.applyMicVolumes();
+    const monitor = this.applyMonitorSink(generation);
+    if (route) await Promise.all([route, monitor]);
+    else await monitor;
+    if (generation !== this.configureGeneration || this.disposed) {
+      await this.restoreLatestSinks();
+      return;
+    }
+    if (this.direct) return;
     const applied = this.micAppliedSettings;
     const echoCancellationChanged = applied?.echoCancellationEnabled !== settings.echoCancellationEnabled;
     const chainChanged =
@@ -196,17 +221,7 @@ export class AudioEngine {
       applied?.noiseSuppressionEnabled !== settings.noiseSuppressionEnabled ||
       applied?.noiseSuppressionAttenuationDb !== settings.noiseSuppressionAttenuationDb;
     const shouldConfigureMicForSettings = this.shouldConfigureMic(settings);
-    this.settings = settings;
-    this.virtualSinkId = virtualSinkId;
-    // Mute and bus gains take effect even while asynchronous routes are opening.
-    this.applyBusVolumes();
-    this.applyMicVolumes();
-    await this.applyMonitorSink(generation);
-    if (generation !== this.configureGeneration || this.disposed) {
-      await this.restoreLatestSinks();
-      return;
-    }
-    const virtualSinkResult = virtualSinkId ? await this.setSink(this.virtualContext, virtualSinkId, false) : "failed";
+    const virtualSinkResult = this.virtualSinkId ? await this.setSink(this.virtualContext, this.virtualSinkId, false) : "failed";
     if (generation !== this.configureGeneration || this.disposed) {
       await this.restoreLatestSinks();
       return;
@@ -214,7 +229,7 @@ export class AudioEngine {
     this.virtualSinkReady = virtualSinkResult === "selected";
     const shouldConfigureMic =
       shouldConfigureMicForSettings ||
-      this.micAppliedVirtualSinkId !== virtualSinkId ||
+      this.micAppliedVirtualSinkId !== this.virtualSinkId ||
       this.micAppliedVirtualSinkReady !== this.virtualSinkReady;
     this.applyBusVolumes();
     if (shouldConfigureMic) {
@@ -528,6 +543,8 @@ export class AudioEngine {
   async dispose() {
     this.disposed = true;
     this.configureGeneration += 1;
+    this.direct?.dispose();
+    this.direct = undefined;
     this.stopPreviewSources();
     this.stopAll();
     this.micConfigureGeneration += 1;
@@ -539,6 +556,7 @@ export class AudioEngine {
 
   async retryPreferredDevices(options: { recheckMonitor?: boolean } = {}): Promise<void> {
     if (this.disposed) return;
+    if (this.disarming === "required") return this.configure(this.settings, this.virtualSinkId);
     const generation = this.configureGeneration;
     const monitorState = this.deviceStatus.monitor.state;
     const shouldReapplyMonitor =
@@ -552,7 +570,8 @@ export class AudioEngine {
         return;
       }
     }
-    await this.retryPreferredMicrophone();
+    if (this.direct) await this.configureDirect();
+    else if (!this.disarming) await this.retryPreferredMicrophone();
   }
 
   getDeviceStatus(): AudioDeviceStatus {
@@ -598,7 +617,10 @@ export class AudioEngine {
     };
     try {
       await this.reconcileMicDemand();
-      const stream = this.micStream && this.micChain?.destination.stream;
+      if (this.direct && (!this.direct.micReady || !await this.direct.waitForCapture())) {
+        throw new Error("Direct microphone is unavailable. Check the selected microphone in Devices.");
+      }
+      const stream = (this.micStream || this.direct?.micReady) && this.micChain?.destination.stream;
       if (!stream) throw new Error("The microphone could not be opened.");
       return { stream, release };
     } catch (error) {
@@ -609,6 +631,8 @@ export class AudioEngine {
 
   private async reconcileMicDemand() {
     if (this.disposed) return;
+    if (this.direct) return this.configureDirect();
+    if (this.disarming || this.hasDirectEndpoint()) return;
     if (this.needsMicrophone() && !this.micStream && this.pendingMicConfiguration) {
       // A recorder, meter and cable client can all arrive during the same device open.
       await this.pendingMicConfiguration;
@@ -799,14 +823,21 @@ export class AudioEngine {
     const virtualEnabled =
       (target === "virtual" || target === "both") &&
       this.settings.soundboardToVirtualMic &&
-      this.virtualSinkReady;
+      this.sendReady();
     return monitorEnabled || virtualEnabled;
   }
 
   private applyBusVolumes() {
+    // Native configuration already closes the send gates and clears tickets.
+    // Keep an unrelated mic change from fading a playing sound down and back up.
+    const virtualReady = this.sendReady() || this.direct?.busy;
     this.setBusGain(this.monitorBus, this.settings.monitorToHeadphones && !this.settings.soundboardMonitorMuted ? this.settings.soundboardMonitorVolume : 0);
     this.setBusGain(this.previewBus, this.settings.soundboardMonitorMuted ? 0 : this.settings.soundboardMonitorVolume);
-    this.setBusGain(this.virtualBus, this.virtualSinkReady && this.settings.soundboardToVirtualMic && !this.settings.soundboardVirtualMuted ? this.settings.soundboardVirtualVolume : 0);
+    this.setBusGain(this.virtualBus, virtualReady && this.settings.soundboardToVirtualMic && !this.settings.soundboardVirtualMuted ? this.settings.soundboardVirtualVolume : 0);
+  }
+
+  private sendReady() {
+    return isDirectMic(this.settings) ? Boolean(this.direct?.ready) : this.virtualSinkReady;
   }
 
   /**
@@ -827,17 +858,21 @@ export class AudioEngine {
   }
 
   private wantsMicPassthrough(settings: AudioSettings = this.settings) {
-    return settings.micPassthrough && (settings.micPassthroughAlwaysOn || this.cableCaptureDemand !== false);
+    return !isDirectMic(settings) && settings.micPassthrough && (settings.micPassthroughAlwaysOn || this.cableCaptureDemand !== false);
   }
 
   async setCableCaptureDemand(demand: boolean | null) {
+    if (isDirectMic(this.settings)) return;
     const previouslyRouted = this.wantsMicPassthrough();
     this.cableCaptureDemand = demand;
     if (this.configureGeneration > 0 && this.wantsMicPassthrough() !== previouslyRouted) await this.reconcileMicDemand();
   }
 
   private needsMicrophone(settings: AudioSettings = this.settings) {
-    return this.wantsMicPassthrough(settings) || settings.monitorMicToHeadphones || this.recorderLeases > 0 || this.meterSubscribers.size > 0;
+    // Until the user chooses a Direct endpoint, meters alone must never
+    // open an unrelated browser mic. Explicit local recording still works.
+    return this.wantsMicPassthrough(settings) || settings.monitorMicToHeadphones || this.recorderLeases > 0 ||
+      (!isDirectMic(settings) && this.meterSubscribers.size > 0);
   }
 
   private shouldConfigureMic(nextSettings: AudioSettings) {
@@ -865,6 +900,9 @@ export class AudioEngine {
   }
 
   private applyMicVolumes() {
+    if (this.direct?.micGain) {
+      this.setBusGain(this.direct.micGain, this.settings.micPassthrough ? this.micVolumeFor(this.virtualContext) : 0);
+    }
     for (const node of this.micNodes) {
       const volume = this.micVolumeFor(node.context);
       if (!node.raw) {
@@ -926,12 +964,30 @@ export class AudioEngine {
     });
   }
 
+  private async selectSilentSink(audio = this.virtualContext) {
+    // AudioContext.setSinkId is Chromium-specific. The direct graph also has
+    // no edge to the destination, even if a driver rejects the silent sink.
+    const context = audio as AudioContext & { sinkId?: unknown; setSinkId?: (sink: { type: "none" }) => Promise<void> };
+    if (typeof context.sinkId === "object" && context.sinkId !== null) return;
+    try {
+      await context.setSinkId?.({ type: "none" });
+    } catch (error) {
+      console.warn("Could not select a silent audio context", error);
+    }
+  }
+
   private async restoreLatestSinks() {
     while (!this.disposed) {
       const generation = this.configureGeneration;
       await this.applyMonitorSink(generation);
       if (this.disposed) return;
       if (generation !== this.configureGeneration) continue;
+      if (isDirectMic(this.settings)) {
+        await this.selectSilentSink();
+        if (generation !== this.configureGeneration) continue;
+        return;
+      }
+      if (this.disarming) return;
       const virtualSinkResult = this.virtualSinkId ? await this.setSink(this.virtualContext, this.virtualSinkId, false) : "failed";
       if (this.disposed) return;
       if (generation !== this.configureGeneration) continue;
@@ -941,7 +997,160 @@ export class AudioEngine {
     }
   }
 
+  private hasDirectEndpoint() {
+    return isDirectMic(this.settings) && Boolean(this.settings.directMicEndpointId);
+  }
+
+  private microphoneId() {
+    return this.hasDirectEndpoint() ? this.settings.directMicEndpointId! : normalizeSelectableDeviceId(this.settings.microphoneDeviceId);
+  }
+
+  private selectVirtualRoute(settings: AudioSettings, virtualSinkId: string) {
+    const direct = isDirectMic(settings);
+    const changedBackend = direct !== isDirectMic(this.settings);
+    const endpointId = direct ? settings.directMicEndpointId || "" : "";
+    const changedEndpoint = endpointId !== (this.direct?.endpointId ?? "");
+    this.settings = settings;
+    this.virtualSinkId = direct ? "" : virtualSinkId;
+    if (changedBackend || changedEndpoint) {
+      this.virtualSinkReady = false;
+      this.micAppliedSettings = undefined;
+      this.micConfigureGeneration++;
+      this.pendingMicConfiguration = undefined;
+      const previous = this.direct;
+      this.direct = undefined;
+      previous?.dispose();
+      this.runDirectClips(false);
+      this.stopMic();
+      this.micChain?.reset();
+      if (changedBackend) {
+        if (direct) this.virtualBus.disconnect(this.virtualContext.destination);
+        else {
+          // The previous physical sink may still be selected if the driver
+          // refused the silent sink. Reconnect only at zero gain.
+          this.setBusGain(this.virtualBus, 0);
+          this.virtualBus.connect(this.virtualContext.destination);
+        }
+      }
+      if (previous && !endpointId) this.disarming = "required";
+      if (direct) this.cableCaptureDemand = null;
+    }
+    if (endpointId) {
+      if (changedEndpoint && this.micChain) void this.selectSilentSink(this.micChain.context);
+      this.disarming = undefined;
+      this.direct ??= new DirectMicBridge(endpointId, this.virtualBus,
+        () => { void this.syncDirectRoute(); }, () => this.resetDirectFilters(),
+        () => { void this.restartClipClock(); });
+    }
+    const work = this.direct ? this.configureDirect() : this.releaseDirectMic();
+    return direct && changedBackend ? Promise.all([work, this.selectSilentSink()]) : work;
+  }
+
+  private async configureDirect() {
+    const bridge = this.direct!;
+    // A new setting can arrive while the recorder's worklets are loading.
+    do {
+      await bridge.configure(directMicConfig(this.settings, this.recorderLeases > 0 || this.meterSubscribers.size > 0));
+      if (this.disposed || bridge !== this.direct) return;
+      await this.syncDirectRoute();
+    } while (bridge === this.direct && bridge.busy);
+  }
+
+  private releaseDirectMic() {
+    // Never open a browser capture of a still-replaced signal. Share the
+    // pending release, but allow a failed release to be retried.
+    if (this.disarming !== "required") return this.disarming;
+    const work: Promise<void> = window.sounddeck.configureDirectMic({
+      active: false, endpointId: "", referenceId: "", capture: false, lease: false,
+      echoCancellation: false, voice: false, clips: false
+    }).then((status) => {
+      if (status.state !== "off") throw new Error("Could not release the direct microphone.");
+      if (this.disarming === work) this.disarming = undefined;
+    }).catch((error) => {
+      if (this.disarming === work && !this.disposed) {
+        this.disarming = "required";
+        this.setMicrophoneDeviceStatus({ state: "unavailable", requestedDeviceId: this.microphoneId(), activeDeviceId: "" });
+      }
+      throw error;
+    });
+    this.disarming = work;
+    return work;
+  }
+
+  private runDirectClips(enabled: boolean) {
+    if (this.directClipsRunning === enabled) return;
+    this.directClipsRunning = enabled;
+    if (enabled) {
+      void this.retainOutput(this.virtualContext).catch((error) => {
+        if (!this.disposed) console.warn("Could not start the direct soundboard output", error);
+      });
+    } else {
+      this.releaseOutput(this.virtualContext);
+    }
+  }
+
+  private async restartClipClock() {
+    if (!this.directClipsRunning || this.disposed) return;
+    try {
+      // Keep the current voices and output references. A mute or route
+      // change during suspension may have released the last reference.
+      await this.virtualContext.suspend();
+      if (!this.disposed && this.outputUsers.has(this.virtualContext)) await this.virtualContext.resume();
+    } catch (error) {
+      if (!this.disposed) console.warn("Could not resume the direct soundboard output", error);
+    }
+  }
+
+  private resetDirectFilters() {
+    this.micChain?.reset();
+    this.micChain?.apply(this.settings);
+    this.refreshChainStatus();
+  }
+
+  private async syncDirectRoute() {
+    const bridge = this.direct;
+    if (!bridge || bridge.busy || this.disposed) return;
+    this.runDirectClips(bridge.wantsClips);
+    this.applyBusVolumes();
+    this.setProcessingStatus({ echoCancellation: bridge.echoCancellation });
+    if (!bridge.wantsCapture) {
+      bridge.detach();
+      this.disconnectMicRoutes();
+      if (this.recorderLeases === 0) this.disposeMicChain();
+      else this.micChain?.reset();
+    } else {
+      await this.ensureMicChain();
+      if (this.disposed || bridge !== this.direct || !bridge.wantsCapture) return;
+      const chain = this.micChain;
+      if (chain) {
+        try {
+          chain.apply(this.settings);
+          await bridge.attach(chain, this.settings.micVirtualVolume);
+        } catch (error) {
+          if (chain !== this.micChain) return;
+          console.warn("Direct microphone processing could not be started", error);
+          bridge.detach();
+        }
+        if (chain !== this.micChain || bridge !== this.direct || !bridge.wantsCapture) return;
+        this.micChainFailed = !bridge.micReady;
+      }
+      this.connectMicRoutes();
+      this.applyMicVolumes();
+    }
+    const open = bridge.micReady && bridge.live;
+    this.setMicrophoneDeviceStatus({
+      state: open ? "selected" : !bridge.available || (bridge.wantsCapture && !bridge.micReady) ? "unavailable" : "closed",
+      requestedDeviceId: bridge.endpointId,
+      activeDeviceId: open ? bridge.endpointId : ""
+    });
+    this.refreshChainStatus();
+  }
+
   private async configureMic(configureGeneration: number, preacquired?: MediaStream) {
+    if (this.hasDirectEndpoint() || this.disarming || this.disposed) {
+      preacquired?.getTracks().forEach((track) => track.stop());
+      return;
+    }
     const work = this.applyMicConfiguration(configureGeneration, preacquired);
     this.pendingMicConfiguration = work;
     try {
@@ -1072,20 +1281,22 @@ export class AudioEngine {
     if (generation === this.micConfigureGeneration) {
       this.setMicrophoneDeviceStatus({
         state: "closed",
-        requestedDeviceId: normalizeSelectableDeviceId(this.settings.microphoneDeviceId),
+        requestedDeviceId: this.microphoneId(),
         activeDeviceId: ""
       });
     }
   }
 
   private async applyEchoCancellationConstraint() {
-    const track = this.micStream?.getAudioTracks?.()[0] ?? this.micStream?.getTracks()[0];
+    const stream = this.micStream;
+    const track = stream?.getAudioTracks?.()[0] ?? stream?.getTracks()[0];
     if (!track || !track.applyConstraints) return false;
     const microphoneDeviceId = normalizeSelectableDeviceId(this.settings.microphoneDeviceId);
     try {
       await track.applyConstraints(makeMicrophoneConstraints(microphoneDeviceId, {
         echoCancellation: this.settings.echoCancellationEnabled
       }));
+      if (stream !== this.micStream) return false;
       const actual = track.getSettings?.().echoCancellation;
       if (typeof actual === "boolean" && actual !== this.settings.echoCancellationEnabled) return false;
       this.setProcessingStatus({ echoCancellation: this.settings.echoCancellationEnabled ? "active" : "disabled" });
@@ -1107,6 +1318,7 @@ export class AudioEngine {
   }
 
   private chainWanted() {
+    if (this.direct) return this.direct.wantsCapture;
     // Without an output route the raw meter has no running context. In that
     // case the processing chain supplies the meters just as it does for recording.
     const metersOnly = this.meterSubscribers.size > 0 && !this.settings.monitorMicToHeadphones &&
@@ -1122,13 +1334,9 @@ export class AudioEngine {
    */
   private async syncMicChain() {
     if (this.micStream && this.chainWanted() && !this.micChain) {
-      this.micChainCreating ??= this.createMicChain().finally(() => {
-        this.micChainCreating = undefined;
-      });
-      this.refreshChainStatus();
-      await this.micChainCreating;
+      await this.ensureMicChain();
     }
-    if (this.disposed) return;
+    if (this.disposed || this.direct) return;
     const chain = this.micChain;
     if (chain && !this.micStream && this.recorderLeases === 0) {
       this.micChain = undefined;
@@ -1144,17 +1352,26 @@ export class AudioEngine {
     this.refreshChainStatus();
   }
 
+  private ensureMicChain() {
+    if (this.micChain) return;
+    this.micChainCreating ??= this.createMicChain().finally(() => {
+      this.micChainCreating = undefined;
+    });
+    this.refreshChainStatus();
+    return this.micChainCreating;
+  }
+
   private async createMicChain() {
     this.micChainFailed = false;
     let chain: MicChain;
     try {
-      chain = await MicChain.create(() => this.refreshChainStatus());
+      chain = await MicChain.create(() => this.refreshChainStatus(), isDirectMic(this.settings));
     } catch (error) {
       console.warn("Microphone filters could not be started", error);
       this.micChainFailed = true;
       return;
     }
-    if (this.disposed || this.micChain || !this.micStream || !this.chainWanted()) {
+    if (this.disposed || this.micChain || (!this.micStream && !this.direct) || !this.chainWanted()) {
       chain.dispose();
       return;
     }
@@ -1169,8 +1386,8 @@ export class AudioEngine {
   }
 
   private refreshChainStatus() {
-    const open = Boolean(this.micStream);
-    const chain = this.micChain;
+    const open = Boolean(this.micStream || this.direct?.wantsCapture);
+    const chain = this.direct && this.micChainFailed ? undefined : this.micChain;
     const chainState: MicrophoneProcessingStatus["filterChain"] = !open
       ? "standby"
       : chain
@@ -1191,7 +1408,7 @@ export class AudioEngine {
 
   /** Route the processed mic (or the raw mic when no filter is on) to headphones and the virtual mic. */
   private connectMicRoutes() {
-    const stream = this.micStream ? this.micChain?.destination.stream ?? this.micStream : undefined;
+    const stream = this.micStream || this.direct?.micReady ? this.micChain?.destination.stream ?? this.micStream : undefined;
     // Microphone routes are independent of the soundboard's output toggles.
     const contexts: AudioContext[] = [];
     if (stream && this.settings.monitorMicToHeadphones) contexts.push(this.monitorContext);
@@ -1238,8 +1455,8 @@ export class AudioEngine {
 
   private applyMonitorBypass() {
     const route = this.micNodes.find((node) => node.context === this.monitorContext);
-    if (route && this.monitorBypass && !route.raw && this.micChain && this.micStream) {
-      const source = this.monitorContext.createMediaStreamSource(this.micStream);
+    if (route && this.monitorBypass && !route.raw && this.micChain && (this.micStream || this.direct?.micReady)) {
+      const source = this.monitorContext.createMediaStreamSource(this.micStream ?? this.micChain.rawStream);
       const gain = this.monitorContext.createGain();
       gain.gain.value = 0;
       source.connect(gain).connect(this.monitorContext.destination);
@@ -1250,7 +1467,7 @@ export class AudioEngine {
 
   private emitMeters() {
     let reading: MicMeterReading | null = null;
-    if (this.micStream && this.micChain) reading = this.micChain.readMeters();
+    if ((this.micStream || this.direct?.micReady) && this.micChain) reading = this.micChain.readMeters();
     else if (this.micStream && this.micNodes[0]) {
       // Without a chain the mic goes straight to the routes, so in and out are the same signal.
       const route = this.micNodes[0];

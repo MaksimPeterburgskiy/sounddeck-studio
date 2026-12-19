@@ -150,7 +150,8 @@ export class FakeMediaStreamAudioDestinationNode {
 
 export class FakeAudioWorkletNode {
   connections: unknown[] = [];
-  port = { postMessage: vi.fn(), onmessage: null as ((event: MessageEvent) => void) | null };
+  port = { postMessage: vi.fn(), close: vi.fn(), onmessage: null as ((event: MessageEvent) => void) | null };
+  onprocessorerror: (() => void) | null = null;
 
   constructor(public context: FakeAudioContext, public name: string, public options?: AudioWorkletNodeOptions) {
     context.workletNodes.push(this);
@@ -215,12 +216,13 @@ export class FakeAudioContext {
   workletNodes: FakeAudioWorkletNode[] = [];
   analysers: FakeAnalyserNode[] = [];
   audioWorklet = { addModule: vi.fn(async () => undefined) };
-  sinkId = "";
+  sinkId: string | { type: "none" } = "";
   setSinkId = vi.fn(async (sinkId: string) => {
     this.sinkId = sinkId;
   });
 
-  constructor(public options?: AudioContextOptions) {
+  constructor(public options?: AudioContextOptions & { sinkId?: string | { type: "none" } }) {
+    this.sinkId = options?.sinkId ?? "";
     FakeAudioContext.instances.push(this);
   }
 

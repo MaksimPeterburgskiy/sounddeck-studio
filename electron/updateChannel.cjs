@@ -59,4 +59,13 @@ function isStalePayload(preference, payloadVersion, currentVersion) {
   return false;
 }
 
-module.exports = { UPDATE_CHANNELS, normalizeChannelPreference, installedChannel, resolveUpdaterFlags, isStalePayload };
+// Windows 0.1.26 and earlier leave a Direct attachment behind on an
+// in-place downgrade. They cannot supply or restore that microphone.
+// Reject those feeds before download, including install-on-quit. Retain the
+// normal OS checks and the updater's separate publisher verification.
+function requireWindowsAudioSupport(updater) {
+  const supported = updater.isUpdateSupported.bind(updater);
+  updater.isUpdateSupported = info => compareBaseVersions(info.version, "0.1.26") > 0 && supported(info);
+}
+
+module.exports = { UPDATE_CHANNELS, requireWindowsAudioSupport, normalizeChannelPreference, installedChannel, resolveUpdaterFlags, isStalePayload };

@@ -9,6 +9,7 @@ import type { WindowState } from "./types";
 export function TitleBar({ status }: { status: string }) {
   const platform = window.sounddeck.getPlatformSync();
   const drawsControls = platform === "win32" || platform === "linux";
+  const closeLabel = platform === "win32" ? "Hide to tray" : "Close";
   const [windowState, setWindowState] = useState<WindowState>({ maximized: false, fullscreen: false });
 
   useEffect(() => {
@@ -43,7 +44,7 @@ export function TitleBar({ status }: { status: string }) {
           >
             {windowState.maximized ? <Copy size={13} strokeWidth={1.5} aria-hidden="true" /> : <Square size={13} strokeWidth={1.5} aria-hidden="true" />}
           </button>
-          <button type="button" className="windowControlClose" aria-label="Close" title="Close" onClick={() => void window.sounddeck.closeWindow()}>
+          <button type="button" className="windowControlClose" aria-label={closeLabel} title={closeLabel} onClick={() => void window.sounddeck.closeWindow()}>
             <X size={15} strokeWidth={1.5} aria-hidden="true" />
           </button>
         </div>

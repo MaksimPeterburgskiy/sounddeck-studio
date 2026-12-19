@@ -6,7 +6,88 @@ export type OutputTarget = "monitor" | "virtual" | "both";
 export type RetriggerMode = "restart" | "overlap" | "stop";
 export type SoundDeckPlatform = "win32" | "darwin" | "linux" | "unknown";
 export type VirtualOutputMode = "managed" | "manual";
-export type VirtualBackend = "windows-vbcable" | "macos-bundled-blackhole" | "linux-managed-pactl" | "linux-managed-pipewire" | "manual";
+export type WindowsBackend = "windows-apo" | "windows-vbcable";
+export type VirtualBackend = WindowsBackend | "macos-bundled-blackhole" | "linux-managed-pactl" | "linux-managed-pipewire" | "manual";
+
+export interface DirectMicConfig {
+  endpointId: string;
+  referenceId: string;
+  active: boolean;
+  capture: boolean;
+  voice: boolean;
+  clips: boolean;
+  echoCancellation: boolean;
+  lease: boolean;
+}
+
+export interface DirectMicStatus {
+  serial?: number;
+  muted?: boolean;
+  effectUnverified?: boolean;
+  state: "off" | "waiting" | "active" | "reconnecting" | "unavailable";
+  endpointId: string;
+  listening: boolean;
+  echoCancellation: "disabled" | "active" | "unavailable";
+  message?: string;
+}
+
+// 480 interleaved stereo frames at 48 kHz per lane. Only the current
+// document can reply to a pending generation/sequence pair.
+export interface DirectMicInput {
+  generation: number;
+  sequence: number;
+  /** Host send time, for rejecting queued audio after either Electron process stalls. */
+  receivedAtMs?: number;
+  samples: Float32Array;
+}
+
+export interface DirectMicOutput {
+  generation: number;
+  sequence: number;
+  voice: Float32Array;
+  clips: Float32Array;
+}
+
+export interface WindowsEndpoint {
+  id: string;
+  label: string;
+  communications: boolean;
+}
+
+export interface WindowsAudioState {
+  backend: WindowsBackend;
+  endpointId: string;
+  placement?: "EFX" | "GFX" | "MFX";
+  microphones: WindowsEndpoint[];
+  references: WindowsEndpoint[];
+  setupAvailable: boolean;
+  cableInstalled: boolean;
+  cableReady?: boolean;
+  standaloneCable?: boolean;
+  armed: boolean;
+  otherUser: boolean;
+  restart?: boolean;
+  restartMessage?: string;
+  cableRestart?: boolean;
+  audioUnavailable?: boolean;
+  scanFailed?: boolean;
+  message?: string;
+}
+
+export type WindowsAudioAction = "Attach" | "Detach" | "Repair" | "Recover" | "InstallCable" | "RemoveCable" | "UseDirect";
+export interface WindowsAudioResult {
+  ok: boolean;
+  message: string;
+  reportId?: number;
+  offerCable?: boolean;
+  restart?: boolean;
+  state?: WindowsAudioState;
+}
+
+export interface DirectReport {
+  text: string;
+  status: "local" | "ready" | "sent" | "failed";
+}
 
 export interface SoundEffects {
   pitchEnabled: boolean;
@@ -181,6 +262,9 @@ export interface AudioSettings {
   virtualOutputDeviceId: string;
   virtualOutputMode: VirtualOutputMode;
   virtualBackend: VirtualBackend;
+  /** Windows MMDevice IDs. Chromium MediaDeviceInfo IDs are a different namespace. */
+  directMicEndpointId?: string;
+  directMicReferenceId?: string;
   microphoneDeviceId: string;
   microphoneDeviceLabel: string;
   stopAllHotkey: string;
@@ -313,6 +397,16 @@ declare global {
       downloadMedia: (urls: string[]) => Promise<MediaImportResult[]>;
       readMedia: (mediaPath: string) => Promise<ArrayBuffer>;
       onCableCaptureDemand: (outputLabel: string, callback: (demand: boolean | null) => void) => () => void;
+      getWindowsAudio: () => Promise<WindowsAudioState>;
+      changeWindowsAudio: (action: WindowsAudioAction, endpointId?: string) => Promise<WindowsAudioResult>;
+      directReport: (id: number, send?: boolean) => Promise<DirectReport | null>;
+      directReporting: (enabled?: boolean) => Promise<boolean | null>;
+      onEffectsChoice: (callback: (endpointId: string) => void) => () => void;
+      cancelEffectsChoice: (endpointId: string) => Promise<boolean>;
+      configureDirectMic: (config: DirectMicConfig) => Promise<DirectMicStatus>;
+      onDirectMicStatus: (callback: (status: DirectMicStatus) => void) => () => void;
+      onDirectMicAudio: (callback: (packet: DirectMicInput) => void) => () => void;
+      sendDirectMicAudio: (packet: DirectMicOutput) => void;
       getNoiseSuppressionAssets: (model: NoiseSuppressionModelId) => Promise<{ wasm: ArrayBuffer; model: ArrayBuffer }>;
       deleteMedia: (mediaPath: string) => Promise<{ ok: boolean; reason?: string }>;
       cropMedia: (payload: { mediaPath: string; ext: string; startSec: number; endSec: number; rate: number; sampleRate?: number }) => Promise<MediaCropResult>;
@@ -321,7 +415,6 @@ declare global {
       setHotkeyCapture: (active: boolean) => Promise<{ ok: boolean }>;
       openExternal: (url: string) => Promise<{ ok: boolean }>;
       getVersion: () => Promise<string>;
-      getPlatform: () => Promise<SoundDeckPlatform>;
       getPlatformSync: () => SoundDeckPlatform;
       minimizeWindow: () => Promise<void>;
       toggleMaximizeWindow: () => Promise<void>;

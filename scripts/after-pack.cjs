@@ -14,6 +14,12 @@ exports.default = async function afterPack(context) {
   const installed = await installNativeTools(context);
   for (const filePath of installed) console.log(`Installed verified native tool: ${filePath}`);
   if (context.electronPlatformName === "win32") {
+    const { stageWindowsAudio, windowsSigning } = await import("./windows-audio.mjs");
+    const { signed } = windowsSigning(process.env);
+    await stageWindowsAudio({
+      host: path.join(root, "native-tools", "SoundDeckHost.exe"),
+      sign: signed ? (file) => context.packager.signIf(file) : undefined
+    });
     const cableProbe = path.join(root, "native-tools", "audio-cable-capture-demand.exe");
     await fs.access(cableProbe);
     console.log(`Verified packaged Windows cable capture probe: ${cableProbe}`);

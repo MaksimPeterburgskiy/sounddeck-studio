@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +11,13 @@ import {
   validateManifest,
   verifyPayload
 } from "../scripts/vbcable-provenance.mjs";
+import {
+  audioBinaries,
+  audioScripts,
+  stageWindowsAudio,
+  verifyWindowsAudioStage,
+  windowsSigning
+} from "../scripts/windows-audio.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const manifestPath = path.join(repoRoot, "build", "vbcable-provenance.json");
@@ -194,14 +201,58 @@ describe("Windows installer trust boundary", () => {
     expect(extraResources.some((resource) => resource.from === "build/vbcable")).toBe(false);
   });
 
-  it("passes only NSIS-private paths to the elevated driver verifier", async () => {
+  it("keeps the installer and uninstaller recovery helpers out of user-selected paths", async () => {
     const installer = await readFile(path.join(repoRoot, "build", "installer.nsh"), "utf8");
-    const command = installer.split("\n").find((line) => line.includes("-FilePath") && line.includes("verify-vbcable.ps1"));
-    expect(installer).not.toContain("$INSTDIR\\resources\\vbcable");
-    expect(command).toContain('-File "$PLUGINSDIR\\vbcable\\verify-vbcable.ps1"');
-    expect(command).toContain('-FilePath "$PLUGINSDIR\\vbcable\\payload\\VBCABLE_Setup_x64.exe"');
-    expect(command).toContain('-ManifestPath "$PLUGINSDIR\\vbcable\\vbcable-provenance.json"');
-    expect(installer).not.toMatch(/ExecWait.*VBCABLE_Setup/i);
+    const command = installer.split("\n").find((line) => line.includes("powershell.exe"));
+    expect(command).toContain('-File "$PLUGINSDIR\\sounddeck-audio\\install-audio.ps1"');
+    expect(command).not.toContain("$INSTDIR");
+    expect(installer).not.toMatch(/Exec.*VBCABLE_Setup/i);
+    const config = JSON.parse(await readFile(path.join(repoRoot, "package.json"), "utf8")).build.win;
+    // electron-builder only runs its signing transformer for directory copies.
+    const tools = config.extraResources.find((item) => item.to === "native-tools");
+    expect(tools.from).toBe("tmp/native-tools/win32-x64");
+    expect(tools.filter.toSorted()).toEqual(["SoundDeckHost.exe", "WebRTC-NOTICES.txt", "audio-cable-capture-demand.exe"]);
+  });
+
+  it("rejects an incomplete signing configuration before running the build", () => {
+    expect(windowsSigning({}).signed).toBe(false);
+    expect(() => windowsSigning({ SOUNDDECK_REQUIRE_WINDOWS_SIGNING: "true" })).toThrow("without a certificate");
+    expect(() => windowsSigning({ WIN_CSC_KEY_PASSWORD: "test-only" })).toThrow("without a certificate");
+    expect(() => windowsSigning({ SOUNDDECK_WINDOWS_CERT_SHA1: "invalid" })).toThrow("thumbprint");
+    const signing = windowsSigning({ WIN_CSC_LINK: "fixture.pfx", WIN_CSC_KEY_PASSWORD: "test-only" });
+    expect(signing.args).toContain("--config.forceCodeSigning=true");
+    expect(signing.args.join(" ")).not.toContain("test-only");
+  });
+
+  it("hashes signed staging copies, preserves the packaged host, and detects changes before release", async () => {
+    const { host, nativeDir, directory } = await makeAudioInput();
+    const signed = [];
+    const sign = async (file) => {
+      signed.push(path.basename(file));
+      // Simulate a signing tool that changes bytes. No real certificate.
+      await appendFile(file, "test signature");
+      return true;
+    };
+    const inventory = await stageWindowsAudio({ host, nativeDir, directory, sign });
+    expect(signed.sort()).toEqual([...audioScripts, "SoundDeckAudioSetup.exe", "SoundDeckMic.dll"].sort());
+    expect(inventory["SoundDeckHost.exe"]).toBe(sha256(await readFile(host)));
+    expect(inventory["SoundDeckMic.dll"]).not.toBe(sha256(await readFile(path.join(nativeDir, "SoundDeckMic.dll"))));
+    await expect(verifyWindowsAudioStage(directory)).resolves.toEqual(inventory);
+    await appendFile(path.join(directory, "setup.ps1"), "unexpected");
+    await expect(verifyWindowsAudioStage(directory)).rejects.toThrow("changed");
+  });
+
+  it("never stages a wrong-architecture effect, stale components, or a failed signature", async () => {
+    const input = await makeAudioInput();
+    await stageWindowsAudio(input);
+    await expect(stageWindowsAudio({ ...input, sign: async () => false })).rejects.toThrow("Failed to sign");
+    await expect(readFile(path.join(input.directory, "setup.ps1"))).rejects.toMatchObject({ code: "ENOENT" });
+    const dll = path.join(input.nativeDir, "SoundDeckMic.dll");
+    const binary = await readFile(dll);
+    binary.writeUInt16LE(0x14c, 132); // i386
+    await writeFile(dll, binary);
+    await expect(stageWindowsAudio(input)).rejects.toThrow("x64");
+    await expect(readFile(path.join(input.directory, "audio-files.json"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   // build/verify-vbcable.ps1 pins the manifest digest and signer identity by
@@ -217,3 +268,19 @@ describe("Windows installer trust boundary", () => {
     expect(runtimeVerifier).toContain(manifest.setup.authenticodeBusinessId);
   });
 });
+
+// Minimal PE headers only. The Windows release check also runs the real --list command.
+async function makeAudioInput() {
+  const nativeDir = await makeTemporaryDirectory();
+  for (const name of audioBinaries) {
+    const binary = Buffer.alloc(512);
+    binary.write("MZ");
+    binary.writeUInt32LE(128, 60);
+    binary.write("PE", 128);
+    binary.writeUInt16LE(0x8664, 132);
+    binary.writeUInt16LE(name.endsWith(".dll") ? 0x2002 : 0x0002, 150);
+    binary.writeUInt16LE(0x20b, 152);
+    await writeFile(path.join(nativeDir, name), binary);
+  }
+  return { nativeDir, host: path.join(nativeDir, "SoundDeckHost.exe"), directory: path.join(nativeDir, "staged") };
+}

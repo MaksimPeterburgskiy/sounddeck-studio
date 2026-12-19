@@ -46,6 +46,19 @@ describe("resolveUpdaterFlags", () => {
   });
 });
 
+describe("Direct-compatible Windows updates", () => {
+  it("blocks legacy installers before download and preserves the updater's normal platform checks", async () => {
+    const updater = { isUpdateSupported: async info => info.compatible };
+    updateChannel.requireWindowsAudioSupport(updater);
+    for (const version of ["0.1.23", "0.1.26", "0.1.26-beta.31"]) {
+      expect(await updater.isUpdateSupported({ version, compatible: true })).toBe(false);
+    }
+    expect(await updater.isUpdateSupported({ version: "0.1.27", compatible: false })).toBe(false);
+    expect(await updater.isUpdateSupported({ version: "0.1.27", compatible: true })).toBe(true);
+    expect(await updater.isUpdateSupported({ version: "0.2.0-beta.7", compatible: true })).toBe(true);
+  });
+});
+
 describe("isStalePayload", () => {
   it("drops a beta payload once the preference is stable", () => {
     expect(isStalePayload("stable", "0.1.18-beta.7", "0.1.17")).toBe(true);

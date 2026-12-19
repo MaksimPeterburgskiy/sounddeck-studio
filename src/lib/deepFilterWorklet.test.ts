@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NOISE_SUPPRESSION_MODELS } from "./noiseSuppressionModels";
+import { connectNoiseFrames } from "./noiseFrameQueue";
 
 type Processor = {
   port: { onmessage: (event: { data: unknown }) => void; postMessage: ReturnType<typeof vi.fn> };
@@ -18,6 +19,10 @@ async function setup(frameLength: number, latencySamples: number, infer?: (frame
     onmessage: null as ((event: { data: unknown }) => void) | null,
     start: vi.fn(),
     postMessage: vi.fn((frame: Frame) => {
+      if (frame.type === "reset") {
+        worker.onmessage?.({ data: { type: "resetComplete" } });
+        return;
+      }
       const result = infer?.(frame);
       if (!result) return;
       new Float32Array(frame.buffer).set(result);
@@ -87,6 +92,25 @@ describe("noise suppression audio worklet", () => {
     }
   });
 
+  it.each(NOISE_SUPPRESSION_MODELS)("flushes $id lookahead and in-flight inference across a microphone reset", async ({ frameLength, latencySamples }) => {
+    let restarted = false;
+    const { processor, worker, ready } = await setup(frameLength, latencySamples, ({ sequence }) => {
+      if (sequence === 15) return undefined;
+      return new Float32Array(frameLength).fill(restarted ? 0 : 0.75);
+    });
+    ready();
+    const old = render(processor, frameLength * 16 + 33, 0, () => 0.5);
+    expect(old.at(-1)).toBeCloseTo(0.75);
+    const late = worker.postMessage.mock.lastCall![0];
+    restarted = true;
+    processor.port.onmessage({ data: { type: "reset" } });
+    new Float32Array(late.buffer).fill(1);
+    worker.onmessage?.({ data: { ...late, type: "processed" } });
+    const fresh = render(processor, frameLength * 15, 0, () => 0);
+    expect(fresh.every((sample) => sample === 0)).toBe(true);
+    expect(worker.postMessage).toHaveBeenCalledWith({ type: "reset" });
+  });
+
   it.each(NOISE_SUPPRESSION_MODELS)("rejects stale and reset-warmup audio for $id before recovery", async ({ frameLength, latencySamples }) => {
     let recoveryStart: number | undefined;
     const warmup = Math.ceil(latencySamples / frameLength);
@@ -96,10 +120,11 @@ describe("noise suppression audio worklet", () => {
     });
     ready();
     render(processor, frameLength * 30);
-    expect(worker.postMessage).toHaveBeenCalledTimes(12);
+    const outstanding = worker.postMessage.mock.calls.filter(([frame]) => frame.type === "process");
+    expect(outstanding).toHaveLength(12);
     expect(processor.port.postMessage).toHaveBeenCalledWith({ type: "underrun" });
     // Return obsolete buffers after pool exhaustion. Their audio must never play.
-    for (const [frame] of worker.postMessage.mock.calls) {
+    for (const [frame] of outstanding) {
       new Float32Array(frame.buffer).fill(999);
       worker.onmessage?.({ data: { type: "processed", sequence: frame.sequence, buffer: frame.buffer } });
     }
@@ -109,5 +134,44 @@ describe("noise suppression audio worklet", () => {
     const recovered = render(processor, frameLength * 4, frameLength * (33 + warmup));
     expect(processor.port.postMessage).toHaveBeenCalledWith({ type: "recovered" });
     expect(Math.max(...beforeRecovery, ...recovered)).toBeLessThan(0.301);
+  });
+
+  it("resumes suppression once a model reset takes longer than the audio buffer pool", async () => {
+    const hop = 480;
+    const { processor, worker, ready } = await setup(hop, 1440);
+    // Simulate the worker being unable to service its MessagePort for 440 ms
+    // while the audio thread continues at 10 ms per hop.
+    let tick = 0, busyUntil = 0;
+    const requests: unknown[] = [], replies: unknown[] = [];
+    worker.postMessage.mockImplementation(message => { requests.push(message); });
+    const port = {
+      onmessage: null as ((event: { data: unknown }) => void) | null,
+      start() {},
+      postMessage(message: unknown) { replies.push(message); }
+    };
+    const reset = vi.fn(() => { busyUntil = tick + 44; });
+    const queue = connectNoiseFrames(port as unknown as MessagePort, {
+      frameLength: hop, latencySamples: 1440, reset,
+      process: input => input.fill(0.25),
+      onError: error => { throw error; }
+    });
+    ready();
+    let output;
+    for (; tick < 125; tick++) {
+      if (tick === 20) processor.port.onmessage({ data: { type: "reset" } });
+      output = render(processor, hop, 0, () => 0.5);
+      while (tick >= busyUntil && requests.length) {
+        port.onmessage!({ data: requests.shift() });
+        await Promise.resolve();
+        await Promise.resolve();
+      }
+      if (tick >= busyUntil) {
+        while (replies.length) worker.onmessage!({ data: replies.shift() });
+      }
+    }
+    await queue.dispose();
+    expect(reset).toHaveBeenCalledOnce();
+    expect(processor.port.postMessage).toHaveBeenCalledWith({ type: "recovered" });
+    expect(output?.at(-1)).toBeCloseTo(0.25);
   });
 });

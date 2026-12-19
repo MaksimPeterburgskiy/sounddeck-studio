@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findCableInputDeviceId, findVirtualAudioCandidates, getDefaultDeviceLabel, isRoleDeviceId, isSelectableMediaDevice, makeMicrophoneConstraints, normalizeMonitorDeviceId, vbCableCaptureName } from "./devices";
+import { findCableInputDeviceId, findVirtualAudioCandidates, getDefaultDeviceLabel, isRoleDeviceId, isSelectableMediaDevice, makeMicrophoneConstraints, normalizeMonitorDeviceId, preferredBaseCable, vbCableCaptureName } from "./devices";
 
 function device(kind: MediaDeviceKind, label: string, deviceId = label): MediaDeviceInfo {
   return { kind, label, deviceId, groupId: "", toJSON: () => ({}) } as MediaDeviceInfo;
@@ -28,6 +28,20 @@ describe("microphone constraints", () => {
 });
 
 describe("virtual audio device detection", () => {
+  it("keeps the managed backup on the base cable and prefers its standard input", () => {
+    const other = [device("audiooutput", "CABLE-A Input (VB-Audio Cable A)"), device("audiooutput", "CABLE Input (USB Audio)")];
+    const multi = device("audiooutput", "CABLE In 16ch (VB-Audio Virtual Cable)", "multi");
+    const stereo = device("audiooutput", "CABLE Input (VB-Audio Virtual Cable)", "stereo");
+    const preferred = (outputs: MediaDeviceInfo[]) => preferredBaseCable(findVirtualAudioCandidates(outputs, "win32"));
+    expect(preferred(other)).toBeNull();
+    expect(preferred([...other, multi])?.outputDeviceId).toBe("multi");
+    expect(preferred([multi, ...other, stereo])?.outputDeviceId).toBe("stereo");
+    const duplicate = device("audiooutput", stereo.label, "second");
+    expect(preferred([duplicate, stereo, multi])).toBeNull();
+    expect(preferred([stereo, multi, duplicate])).toBeNull();
+    expect(preferred([multi, device("audiooutput", multi.label, "other-multi")])).toBeNull();
+  });
+
   it("pairs lettered VB-Audio endpoints and preserves the standard cable as the first choice", () => {
     const cableB = "CABLE-B Input (VB-Audio Cable B)";
     const standard = "CABLE In 16ch (VB-Audio Virtual Cable)";

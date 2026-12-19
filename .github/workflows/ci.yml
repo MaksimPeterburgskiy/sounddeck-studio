@@ -33,6 +33,10 @@ jobs:
       - name: Validate release security policy
         run: pnpm run validate:security
 
+      - name: Exercise Windows audio recovery and cable ownership without changing devices
+        shell: powershell
+        run: .\scripts\test-windows-audio.ps1
+
       - name: Type-check and build renderer
         run: pnpm run build
 
@@ -82,7 +86,7 @@ jobs:
         if: runner.os == 'Windows'
         run: pnpm run dist:win
 
-      - name: Exercise NSIS driver staging without installing the driver
+      - name: Exercise protected NSIS audio staging and recovery without changing devices
         if: runner.os == 'Windows'
         run: node scripts/test-vbcable-staging.mjs
 

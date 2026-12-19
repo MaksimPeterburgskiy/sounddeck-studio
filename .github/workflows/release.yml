@@ -104,6 +104,8 @@ jobs:
   windows-package:
     needs: version
     runs-on: windows-latest
+    outputs:
+      signed: ${{ steps.build-windows.outputs.signed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -127,7 +129,16 @@ jobs:
       # dist:win fetches the manifest-pinned native tools, builds without
       # publishing, and verifies the packaged binaries. Same pipeline as CI.
       - name: Build and verify Windows installers
-        run: pnpm run dist:win
+        id: build-windows
+        env:
+          SOUNDDECK_REQUIRE_WINDOWS_SIGNING: ${{ vars.SOUNDDECK_REQUIRE_WINDOWS_SIGNING }}
+          SOUNDDECK_DIRECT_REPORT_URL: ${{ vars.SOUNDDECK_DIRECT_REPORT_URL }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          pnpm run dist:win
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "signed=$([bool]$env:WIN_CSC_LINK)" >> $env:GITHUB_OUTPUT
 
       - name: Upload Windows artifacts to draft release
         env:
@@ -261,16 +272,21 @@ jobs:
             "",
             "| File | Notes |",
             "| --- | --- |",
-            "| [$windowsInstaller]($(AssetUrl $windowsInstaller)) | **Recommended for Windows.** Installer with auto-update; sets up the VB-CABLE virtual mic if needed. |",
+            "| [$windowsInstaller]($(AssetUrl $windowsInstaller)) | **Recommended for Windows.** Direct microphone support and automatic updates. VB-CABLE is optional in Settings. |",
             "| [$macInstaller]($(AssetUrl $macInstaller)) | **Recommended for macOS.** Signed and notarized package with auto-update; installs SoundDeck Studio and the bundled BlackHole 2ch virtual audio driver. |",
-            "| [$windowsPortable]($(AssetUrl $windowsPortable)) | Windows portable. No installation, but no auto-update either. |",
+            "| [$windowsPortable]($(AssetUrl $windowsPortable)) | Windows portable. No audio setup or automatic updates. |",
             "| [$streamDeckPlugin]($(AssetUrl $streamDeckPlugin)) | Stream Deck plugin; also installable from Settings. |",
             "",
             "> On macOS, microphone passthrough, recording, and global hotkeys may require approving SoundDeck Studio in System Settings -> Privacy & Security.",
             "",
-            "> Windows builds are unsigned, so SmartScreen may warn on first run: *More info -> Run anyway*.",
+            "> Windows setup uses Direct by default. Select a microphone in Devices when you are ready to restart Windows Audio. A previous VB-CABLE choice made in Settings survives an update.",
             ""
           )
+
+          if ("${{ needs.windows-package.outputs.signed }}" -ne "True") {
+            $lines += "> Windows builds in this release are unsigned. Windows may show an unknown publisher warning."
+            $lines += ""
+          }
 
           if ($prev) {
             $commits = git log "$prev..$sha" --no-merges --pretty='- %s (%h)' | Where-Object { $_ -notmatch '^- (Release v\d|Update download badge)' }

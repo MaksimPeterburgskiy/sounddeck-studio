@@ -43,6 +43,18 @@ export function findCableInputDeviceId(devices: MediaDeviceInfo[]) {
   return findVirtualAudioCandidates(devices, "win32").find((candidate) => candidate.recommended)?.outputDeviceId ?? "";
 }
 
+// The Settings backup installs only the base adapter. Never redirect a call
+// to a user's separate A–D cable or to a similarly named USB device. Windows
+// may put the 16-channel pin before the standard stereo pin in the list.
+export function preferredBaseCable(candidates: VirtualAudioCandidate[]) {
+  const base = candidates.filter(item => vbCableCaptureName(item.outputLabel) === "CABLE Output");
+  const stereo = base.filter(item => /^CABLE Input\s*\(/i.test(item.outputLabel));
+  // Enumeration order can change on each boot. Never pick an arbitrary
+  // adapter when two cables have the same preferred pin.
+  const preferred = stereo.length ? stereo : base;
+  return preferred.length === 1 ? preferred[0] : null;
+}
+
 function candidateFromDevice(device: MediaDeviceInfo, platform: VirtualAudioCandidate["platform"], backend: string, expectedInputLabel: string, recommended: boolean, confidence: VirtualAudioCandidate["confidence"] = "managed"): VirtualAudioCandidate {
   return {
     platform,

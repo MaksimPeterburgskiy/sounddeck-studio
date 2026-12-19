@@ -15,12 +15,15 @@ import shutdownLifecycle from "./shutdownLifecycle.cjs";
 import startupSettings from "./startupSettings.cjs";
 import updateChannel from "./updateChannel.cjs";
 import updateInstallLifecycle from "./updateInstallLifecycle.cjs";
+import directMic from "./directMic.cjs";
+import windowsAudio from "./windowsAudio.cjs";
 
 const mainFile = fileURLToPath(new URL("./main.cjs", import.meta.url));
 const require = createRequire(mainFile);
 // Reuse Vitest's module instances instead of evaluating a second native CJS
 // copy, which gives V8 two incompatible coverage maps for each helper.
 const helperModules = {
+  "./windowsAudio.cjs": windowsAudio,
   "./ffmpegArgs.cjs": ffmpegArgs,
   "./mediaFiles.cjs": mediaFiles,
   "./processTree.cjs": processTree,
@@ -39,6 +42,8 @@ function deferred() {
 
 async function boot(storageError) {
   const handlers = new Map();
+  let onAudio, mic;
+  const mix = vi.fn();
   let window;
   let onCommand;
   let bridge;
@@ -79,12 +84,15 @@ async function boot(storageError) {
   }
   const app = Object.assign(new EventEmitter(), {
     isPackaged: true, getPath: () => "/test/userData", getVersion: () => "0.1.22",
-    requestSingleInstanceLock: () => true,
+    requestSingleInstanceLock: () => true, quit: vi.fn(),
     whenReady: () => ({ then: (callback) => { startup = callback(); } })
   });
   const icon = { isEmpty: () => false, resize: () => icon };
   const electron = {
-    app, BrowserWindow: Window, ipcMain: { handle: (name, handler) => handlers.set(name, handler) },
+    app, BrowserWindow: Window, dialog: {}, ipcMain: {
+      handle: (name, handler) => handlers.set(name, handler),
+      on: (name, listener) => handlers.set(name, listener)
+    },
     Menu: { setApplicationMenu: () => {}, buildFromTemplate: () => [] },
     Tray: class extends EventEmitter { setToolTip() {} setContextMenu() {} destroy() {} },
     shell: { openPath: vi.fn(async () => "") },
@@ -92,6 +100,12 @@ async function boot(storageError) {
   };
   const overrides = {
     ...helperModules,
+    "./directMic.cjs": { createDirectMic(options) {
+      onAudio = options.onAudio;
+      mic = { ...directMic.createDirectMic(options), mix,
+        stop: vi.fn(() => false) };
+      return mic;
+    } },
     electron, "node:fs/promises": fileSystem,
     "node:fs": { renameSync: (from, to) => { files.set(to, files.get(from)); files.delete(from); } },
     "./hotkeys.cjs": { createHotkeyEngine: () => ({ stop: () => {}, setSuspended: vi.fn() }) },
@@ -114,7 +128,7 @@ async function boot(storageError) {
     window.webContents.emit("did-navigate");
     window.webContents.emit("did-finish-load");
   };
-  return { window, application: app, bridge, onCommand, event, fileSystem, token, documentLoaded,
+  return { window, application: app, mic, bridge, onCommand, onAudio, mix, event, fileSystem, token, documentLoaded,
     invoke: (name, sender = event, ...args) => {
       const arity = { "library:load": 0, "library:save": 1, "control:state": 1, "control:result": 2, "control:received": 1, "hotkeys:capture": 1 }[name];
       if (arity !== undefined && args.length === arity) args.push(token());
@@ -171,6 +185,35 @@ describe("main-process external control lifecycle", () => {
       { ...app.event, senderFrame: { url: app.event.senderFrame.url } }, null, app.token()
     )).toThrow("Untrusted IPC sender");
     await app.invoke("audio:setCableCaptureEndpoint", app.event, null, app.token());
+    await app.bridge.stop();
+  });
+
+  it("bounds mic input delivery and rejects setup, receipts and audio from obsolete or untrusted documents", async () => {
+    const app = await boot();
+    await app.loaded();
+    const token = app.token();
+    const foreign = { ...app.event, senderFrame: { url: app.event.senderFrame.url } };
+    const packet = { sequence: 1, generation: 1 };
+    expect(() => app.invoke("audio:windowsSetup", foreign, "Recover", "", token)).toThrow("Untrusted IPC sender");
+    expect(() => app.invoke("audio:directReport", foreign, 1, true, token)).toThrow("Untrusted IPC sender");
+    expect(() => app.invoke("audio:directReporting", app.event, true, "obsolete")).toThrow("Obsolete audio document");
+    expect(() => app.invoke("audio:directConfigure", app.event, {}, "obsolete")).toThrow("Obsolete audio document");
+    expect(app.onAudio(packet)).toBe(true);
+    for (let i = 0; i < 32; i++) app.onAudio(packet);
+    expect(app.onAudio(packet)).toBe(false);
+    app.invoke("audio:directReceipt", foreign, token);
+    expect(app.onAudio(packet)).toBe(false);
+    app.invoke("audio:directReceipt", app.event, token);
+    expect(app.onAudio(packet)).toBe(true);
+    app.invoke("audio:directMix", app.event, packet, token);
+    expect(app.mix).toHaveBeenCalledWith(packet);
+    app.window.webContents.emit("render-process-gone");
+    expect(app.onAudio(packet)).toBe(false);
+    app.documentLoaded();
+    expect(app.onAudio(packet)).toBe(true);
+    app.invoke("audio:directMix", app.event, packet, token);
+    app.invoke("audio:directMix", foreign, packet, app.token());
+    expect(app.mix).toHaveBeenCalledOnce();
     await app.bridge.stop();
   });
 
@@ -589,6 +632,44 @@ describe("main-process external control lifecycle", () => {
     app.invoke("hotkeys:capture", undefined, true);
     expect(app.onCommand({ command: "volume.mute", args: { bus: "micVirtual" } })).toEqual({ ok: false, code: "busy" });
     expect(app.onCommand({ command: "board.cycle", args: {} })).toEqual({ ok: false, code: "busy" });
+    await app.bridge.stop();
+  });
+
+  it("requests the original mic when Windows ends the session, never on a cancellable query", async () => {
+    const app = await boot();
+    await app.loaded();
+    app.mic.stop.mockClear();
+    app.window.emit("query-session-end");
+    expect(app.mic.stop).not.toHaveBeenCalled();
+    app.window.emit("session-end");
+    expect(app.mic.stop).toHaveBeenCalledWith(true);
+    await app.bridge.stop();
+  });
+
+  it.each([true, false])("waits once for mic restoration on Quit without prompting (restored %s)", async (success) => {
+    const app = await boot();
+    await app.loaded();
+    const restore = deferred();
+    app.mic.stop.mockClear().mockReturnValueOnce(restore.promise);
+    const event = { preventDefault: vi.fn() };
+    app.application.emit("before-quit", event);
+    app.application.emit("before-quit", event);
+    expect(event.preventDefault).toHaveBeenCalledTimes(2);
+    expect(app.mic.stop).toHaveBeenCalledExactlyOnceWith(true);
+    expect(app.application.quit).not.toHaveBeenCalled();
+    restore.resolve(success);
+    await vi.waitFor(() => expect(app.application.quit).toHaveBeenCalledOnce());
+    app.application.emit("before-quit", event);
+    expect(event.preventDefault).toHaveBeenCalledTimes(2);
+    await app.bridge.stop();
+  });
+
+  it("quits immediately when no mic worker needs to finish", async () => {
+    const app = await boot();
+    await app.loaded();
+    const event = { preventDefault: vi.fn() };
+    app.application.emit("before-quit", event);
+    expect(event.preventDefault).not.toHaveBeenCalled();
     await app.bridge.stop();
   });
 
