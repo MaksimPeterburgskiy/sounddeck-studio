@@ -1,0 +1,15 @@
+{
+  "name": "sounddeck-direct-reports",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-10-01",
+  "observability": { "enabled": false },
+  "vars": {
+    "ENABLED": "false",
+    "REPORT_REPOSITORY": ""
+  },
+  "durable_objects": { "bindings": [{ "name": "INBOX", "class_name": "ReportInbox" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ReportInbox"] }],
+  "ratelimits": [
+    { "name": "RATE", "namespace_id": "18301", "simple": { "limit": 5, "period": 60 } }
+  ]
+}

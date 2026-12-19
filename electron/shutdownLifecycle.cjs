@@ -22,7 +22,7 @@ function createShutdownLifecycle({ onShutdown, killChild, onError } = {}) {
     childTerminator(child);
   }
 
-  function beginShutdown() {
+  function beginShutdown(reason) {
     if (shuttingDown) return;
 
     shuttingDown = true;
@@ -30,7 +30,7 @@ function createShutdownLifecycle({ onShutdown, killChild, onError } = {}) {
     if (!cleanupRan) {
       cleanupRan = true;
       try {
-        onShutdown?.();
+        onShutdown?.(reason);
       } catch (caught) {
         reportError(caught);
       }
@@ -77,7 +77,7 @@ function createShutdownLifecycle({ onShutdown, killChild, onError } = {}) {
 }
 
 function registerWindowShutdown(window, lifecycle) {
-  const handleSessionEnd = () => lifecycle.beginShutdown();
+  const handleSessionEnd = () => lifecycle.beginShutdown("session-end");
   window.on("session-end", handleSessionEnd);
   return () => window.removeListener?.("session-end", handleSessionEnd);
 }

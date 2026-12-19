@@ -21,6 +21,10 @@ export default defineConfig({
       // main.tsx and main.cjs join once they have direct suites of their own.
       include: [
         "src/lib/**/*.ts",
+        "electron/directMic.cjs",
+        "electron/directReportFormat.cjs",
+        "electron/directReports.cjs",
+        "electron/windowsAudio.cjs",
         "electron/ffmpegArgs.cjs",
         "electron/startupSettings.cjs",
         "electron/hotkeys.cjs",

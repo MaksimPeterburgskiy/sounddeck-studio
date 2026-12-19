@@ -25,8 +25,10 @@ const { ytDlpRuntimeOptions } = require("./ytDlpRuntime.cjs");
 const { createMacTrayTemplateImage, MAC_TRAY_ICON_FILENAME } = require("./trayIcon.cjs");
 const { createShutdownLifecycle, registerWindowShutdown } = require("./shutdownLifecycle.cjs");
 const { createUpdateInstallLifecycle } = require("./updateInstallLifecycle.cjs");
+const { createDirectMic } = require("./directMic.cjs");
+const { createWindowsAudio } = require("./windowsAudio.cjs");
 const { createCableCaptureDemandSupervisor } = require("./cableCaptureDemand.cjs");
-const { installedChannel, isStalePayload, normalizeChannelPreference, resolveUpdaterFlags } = require("./updateChannel.cjs");
+const { installedChannel, isStalePayload, normalizeChannelPreference, requireWindowsAudioSupport, resolveUpdaterFlags } = require("./updateChannel.cjs");
 const { getWindowsStartupState, hasStartupArg, hasExternalLaunchArg, shouldStartHidden, startupLoginItemOptions, STARTUP_ARG, WINDOWS_STARTUP_NAME } = require("./startupSettings.cjs");
 const {
   sanitizeName,
@@ -43,6 +45,13 @@ const {
   installNavigationGuards,
   isAllowedExternalUrl
 } = require("./security.cjs");
+
+if (process.platform === "win32") {
+  // Chromium can defer AudioWorklet port messages until the next paint
+  // after a click. That can exceed Direct's 45 ms audio return budget.
+  const disabled = app.commandLine.getSwitchValue("disable-features");
+  app.commandLine.appendSwitch("disable-features", [disabled, "DeferRendererTasksAfterInput"].filter(Boolean).join(","));
+}
 
 const isDev = !app.isPackaged;
 const builtIndex = path.join(__dirname, "../dist/index.html");
@@ -139,7 +148,7 @@ const corsair = createCorsairBridge({
 // Readiness is owned by control:ready; this helper only tracks command replies.
 const controlRenderer = createControlRenderer({ send: (message) => sendToMainWindow("control-command", message) });
 
-function resetControlRenderer() {
+function resetControlRenderer(restoreMic = false) {
   hotkeyCaptureActive = false;
   hotkeyEngine.setSuspended(false);
   corsairPressTracker.setSuspended(false);
@@ -148,6 +157,8 @@ function resetControlRenderer() {
   controlRenderer.cancelPending();
   externalControl.setDocument(null);
   cableCaptureDemandSupervisor.setEndpoint(null);
+  queuedMicInputs = 0;
+  return windowsAudio.reset(restoreMic);
 }
 
 const externalControl = createExternalControlBridge({
@@ -172,11 +183,15 @@ const externalControl = createExternalControlBridge({
   }
 });
 
+let micRestoration;
 const shutdownLifecycle = createShutdownLifecycle({
-  onShutdown: () => {
+  onShutdown: (reason) => {
     isQuitting = true;
     hotkeyCaptureActive = false;
-    resetControlRenderer();
+    // An intentional exit releases the original mic, including during a
+    // call. Updates, crashes and renderer reloads must preserve the latch.
+    const restore = !allowWindowCloseForUpdate && (reason === "quit" || reason === "session-end");
+    micRestoration = resetControlRenderer(restore);
     hotkeyEngine.stop();
     corsairPressTracker.releaseAll();
     corsair.stop();
@@ -200,6 +215,33 @@ const cableCaptureDemandSupervisor = createCableCaptureDemandSupervisor({
   repoRoot: path.join(__dirname, ".."),
   onDemand: (label, demand) => sendToMainWindow("audio:cableCaptureDemand", { label, demand }),
   trackChild: (child) => shutdownLifecycle.trackChild(child)
+});
+
+let queuedMicInputs = 0;
+const directMic = createDirectMic({
+  onStatus: (status) => {
+    if (controlRendererToken) sendToMainWindow("audio:directStatus", status);
+  },
+  onAudio: (packet) => {
+    if (!controlRendererToken || queuedMicInputs >= 8) return false;
+    queuedMicInputs++;
+    sendToMainWindow("audio:directInput", packet);
+    return true;
+  }
+});
+const windowsAudio = createWindowsAudio({
+  platform: process.platform, arch: process.arch, portable: Boolean(process.env.PORTABLE_EXECUTABLE_DIR),
+  development: !app.isPackaged,
+  executable: app.isPackaged
+    ? path.join(process.resourcesPath, "native-tools", "SoundDeckHost.exe")
+    : path.join(__dirname, "..", "tmp", "native-tools", "win32-x64", "SoundDeckHost.exe"),
+  direct: directMic,
+  reportOptions: {
+    app: app.getVersion(), windows: Number(os.release().split(".")[2]),
+    endpoint: app.isPackaged ? require("../package.json").directReportUrl : undefined,
+    readSettings: readAppSettings, updateSettings: updateAppSettings
+  },
+  onEffectsChoice: (endpointId) => sendToMainWindow("audio:effectsChoice", endpointId)
 });
 
 const updateInstallLifecycle = createUpdateInstallLifecycle({
@@ -265,7 +307,7 @@ function sounddeckPlatform() {
 function managedVirtualBackend() {
   if (process.platform === "darwin") return "macos-bundled-blackhole";
   if (process.platform === "linux") return "linux-managed-pactl";
-  if (process.platform === "win32") return "windows-vbcable";
+  if (process.platform === "win32") return "windows-apo";
   return "manual";
 }
 
@@ -826,7 +868,6 @@ function createTray() {
     {
       label: "Quit",
       click: () => {
-        shutdownLifecycle.beginShutdown();
         app.quit();
       }
     }
@@ -992,6 +1033,7 @@ function setupAutoUpdates() {
     registerUnsupportedUpdateHandlers();
     return;
   }
+  if (process.platform === "win32") requireWindowsAudioSupport(autoUpdater);
   const sendStatus = (status) => sendToMainWindow("update-status", status);
   autoUpdater.on("error", (error) => {
     updateInstallLifecycle.resetAfterFailure();
@@ -1132,8 +1174,25 @@ app.whenReady().then(async () => {
   setupAutoUpdates();
 });
 
-app.on("before-quit", () => {
-  shutdownLifecycle.beginShutdown();
+let restoringMic = false;
+app.on("before-quit", (event) => {
+  if (restoringMic) {
+    event.preventDefault();
+    return;
+  }
+  if (shutdownLifecycle.isShuttingDown()) return;
+  shutdownLifecycle.beginShutdown("quit");
+  // Let any pending setup finish and release the resulting microphone
+  // before Electron closes the worker pipe.
+  if (!micRestoration) return;
+  event.preventDefault();
+  restoringMic = true;
+  void micRestoration.then(restored => {
+    if (!restored) console.warn("Microphone restoration could not be confirmed on quit.");
+  }).catch(error => console.error("Microphone restoration failed", error)).finally(() => {
+    restoringMic = false;
+    app.quit();
+  });
 });
 
 app.on("will-quit", () => {
@@ -1305,9 +1364,37 @@ handleTrustedIpc("audio:getNoiseSuppressionAssets", async (_event, modelId) => {
   return loadNoiseSuppressionAssets(root, modelId);
 });
 
+function ownsAudioDocument(token) {
+  return Boolean(controlRendererToken && token === controlRendererToken && !shutdownLifecycle.isShuttingDown());
+}
+
+function handleAudioIpc(channel, handler) {
+  handleTrustedIpc(channel, (_event, ...args) => {
+    const token = args.pop();
+    const current = () => ownsAudioDocument(token);
+    if (!current()) throw new Error("Obsolete audio document");
+    return handler(current, ...args);
+  });
+}
+
+handleAudioIpc("audio:windowsState", () => windowsAudio.inspect());
+handleAudioIpc("audio:windowsSetup", (current, action, id) => windowsAudio.change(action, id, current));
+handleAudioIpc("audio:directReport", (_, id, send) => windowsAudio.reports?.report(id, send) ?? null);
+handleAudioIpc("audio:directReporting", (_, enabled) => windowsAudio.reports?.reporting(enabled) ?? null);
+handleAudioIpc("audio:cancelEffects", (_, id) => windowsAudio.cancelEffects(id));
+handleAudioIpc("audio:directConfigure", (current, config) => windowsAudio.configure(config, current));
+
+ipcMain.on("audio:directReceipt", (event, token) => {
+  if (!ownsAudioDocument(token) || !isTrustedIpcSender(event, mainWindow?.webContents, trustedRendererPolicy)) return;
+  if (queuedMicInputs > 0) queuedMicInputs--;
+});
+ipcMain.on("audio:directMix", (event, packet, token) => {
+  if (!ownsAudioDocument(token) || !isTrustedIpcSender(event, mainWindow?.webContents, trustedRendererPolicy)) return;
+  directMic.mix(packet);
+});
+
 handleTrustedIpc("audio:setCableCaptureEndpoint", (_event, label, token) => {
-  if (!controlRendererToken || token !== controlRendererToken || shutdownLifecycle.isShuttingDown()) return;
-  cableCaptureDemandSupervisor.setEndpoint(label);
+  if (ownsAudioDocument(token)) cableCaptureDemandSupervisor.setEndpoint(label);
 });
 
 handleTrustedIpc("media:saveRecording", async (_event, payload) => {
@@ -1458,7 +1545,6 @@ handleTrustedIpc("app:openExternal", async (_event, url) => {
 
 handleTrustedIpc("app:getVersion", () => app.getVersion());
 
-handleTrustedIpc("app:getPlatform", () => sounddeckPlatform());
 
 handleTrustedIpc("window:minimize", () => withMainWindow((window) => window.minimize()));
 

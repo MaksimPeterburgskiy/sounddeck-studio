@@ -18,6 +18,7 @@ class DeepFilterProcessor extends AudioWorkletProcessor {
     this.frameOffset = 0;
     this.sequence = 0;
     this.lastSentSequence = undefined;
+    this.resetPending = false;
     this.minimumProcessedSequence = 0;
     this.currentInput = new Float32Array(frameLength);
     this.currentRaw = new Float32Array(frameLength);
@@ -36,11 +37,32 @@ class DeepFilterProcessor extends AudioWorkletProcessor {
     this.crossfadeRemaining = 0;
     this.consecutiveFallbacks = 0;
     this.port.onmessage = (event) => {
+      if (event.data?.type === "reset") {
+        this.resetStream();
+        return;
+      }
       if (event.data?.type !== "connect") return;
       this.workerPort = event.data.port;
       this.workerPort.onmessage = (workerEvent) => this.handleWorkerMessage(workerEvent.data);
       this.workerPort.start();
     };
+  }
+
+  resetStream() {
+    // Signal a discontinuity even if the buffer pool is still full.
+    this.sequence += 1;
+    this.invalidateProcessed(this.sequence);
+    this.releaseOutputFrame();
+    for (const frame of this.rawFrames.values()) this.rawPool.push(frame);
+    this.rawFrames.clear();
+    this.frameOffset = 0;
+    this.rawDelayOffset = 0;
+    this.rawDelay.fill(0);
+    this.lastResidual = 0;
+    this.outputProcessed = false;
+    this.transitionFrom = 0;
+    this.transitionPosition = TRANSITION_SAMPLES;
+    this.crossfadeRemaining = 0;
   }
 
   invalidateProcessed(sequence) {
@@ -67,6 +89,10 @@ class DeepFilterProcessor extends AudioWorkletProcessor {
       this.invalidateProcessed(message.sequence);
       return;
     }
+    if (message.type === "resetComplete") {
+      this.resetPending = false;
+      return;
+    }
     if (message.type === "error") {
       this.failed = true;
       this.ready = true;
@@ -90,14 +116,21 @@ class DeepFilterProcessor extends AudioWorkletProcessor {
     this.rawFrames.set(sequence, this.currentRaw);
     this.currentRaw = this.rawPool.pop() ?? new Float32Array(this.frameLength);
 
-    const processBuffer = this.processPool.pop();
-    if (this.ready && !this.failed && processBuffer && this.workerPort) {
+    // Recreating the recurrent model can outlast the entire transfer pool.
+    // Keep the aligned dry path running, but do not queue more inference
+    // until the worker is ready. Otherwise every reset creates another gap.
+    if (this.lastSentSequence !== undefined && this.lastSentSequence !== sequence - 1 && !this.failed) {
+      this.invalidateProcessed(sequence);
+      this.lastSentSequence = undefined;
+      this.resetPending = true;
+      this.workerPort.postMessage({ type: "reset" });
+    }
+    const processBuffer = this.ready && !this.failed && !this.resetPending && this.processPool.pop();
+    if (processBuffer) {
       if (this.lastSentSequence !== sequence - 1) this.invalidateProcessed(sequence);
       this.lastSentSequence = sequence;
       new Float32Array(processBuffer).set(this.currentInput);
       this.workerPort.postMessage({ type: "process", sequence, buffer: processBuffer }, [processBuffer]);
-    } else if (processBuffer) {
-      this.processPool.push(processBuffer);
     }
 
     if (!this.ready) {
@@ -170,7 +203,8 @@ class DeepFilterProcessor extends AudioWorkletProcessor {
         this.rawDelay[this.rawDelayOffset] = rawSample;
         this.rawDelayOffset = (this.rawDelayOffset + 1) % this.rawDelay.length;
       }
-      let nextSample = rawSample;
+      // A reset while already processing primes the known delay with silence.
+      let nextSample = this.delayedOutputStarted ? 0 : rawSample;
       if (this.ready && this.delayedOutputStarted && this.outputRaw) {
         const dry = this.outputRaw[this.outputOffset];
         const residual = this.outputFrame ? this.outputFrame[this.outputOffset] - dry : 0;
