@@ -121,7 +121,7 @@ struct alignas(64) Stream {
     return pcm + (sequence % f.slots()) * 2 * f.samples();
   }
   static std::size_t bytes(const Format& f) {
-    return offsetof(Stream, pcm) + f.slots() * 2 * f.samples() * sizeof(float);
+    return offsetof(Stream, pcm) + sizeof(float) * f.slots() * 2 * f.samples();
   }
   bool live(U64 now) const {
     return !retired.load() && fresh(authorized.load(), now, maxControlGap) &&

@@ -46,9 +46,10 @@ struct Rig {
     if (heartbeat) s.authorized = s.pump = now;
     out.fill(guard);
     const bool r = engine.process(s, f, src, out.data(), n, now, reset);
-    CHECK(out[n * f.channels] == guard);
+    const auto samples = std::size_t(n) * f.channels;
+    CHECK(out[samples] == guard);
     bool audible = false;
-    for (unsigned i = 0; i < n * f.channels; ++i) {
+    for (std::size_t i = 0; i < samples; ++i) {
       CHECK(out[i] >= -1 && out[i] <= 1);
       audible |= out[i] != 0;
     }

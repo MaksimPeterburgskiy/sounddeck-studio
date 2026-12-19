@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <numeric>
 #include <vector>
@@ -36,7 +37,7 @@ template <unsigned N> class Resampler {
     if (from == to) return;
     const double ratio = std::min(1., double(to) / from);
     width = std::min(history, 2 * static_cast<unsigned>(std::ceil(24 / ratio)));
-    coefficients.resize(to * width);
+    coefficients.resize(std::size_t(to) * width);
     constexpr double pi = 3.14159265358979323846;
     const double cutoff = .94 * ratio;
     for (unsigned p = 0; p < to; ++p) {

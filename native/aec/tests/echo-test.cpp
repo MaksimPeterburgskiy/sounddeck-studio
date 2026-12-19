@@ -14,6 +14,8 @@ namespace {
 using namespace sounddeck::aec;
 constexpr std::uint64_t start = 300000000;
 
+double square(double sample) { return sample * sample; }
+
 void check(bool valid, const char* message) {
   if (!valid) {
     std::fprintf(stderr, "FAIL %s\n", message);
@@ -222,11 +224,11 @@ void independentClocks(int ppm) {
       const double at = ((n - 6) * frames + i) * speed;
       const auto j = static_cast<unsigned>(at);
       mic[i] = .5f * (render[j] + (render[j+1] - render[j]) * (at-j));
-      if (n > blocks / 2) in += mic[i] * mic[i];
+      if (n > blocks / 2) in += square(mic[i]);
     }
     check(processor.process(mic.data(), frames, 1, time, time + blockTicks), "late packet");
     if (n > blocks / 2)
-      for (float sample : mic) out += sample * sample;
+      for (float sample : mic) out += square(sample);
   }
   const auto reduction = 10 * std::log10(in / out);
   std::printf("Render clock %+d ppm, echo reduction %.2f dB\n", ppm, reduction);
@@ -262,11 +264,11 @@ void stereoRecovery() {
         const auto j = index + i * 2;
         mic[i] = gain * (speaker[j - (changed ? 4 : 6) * 2 * frames] +
                        .64f * speaker[j - (changed ? 9 : 7) * 2 * frames + 1]);
-        before += mic[i] * mic[i];
+        before += square(mic[i]);
       }
     }
     check(processor.process(mic.data(), frames, 1, time, time + blockTicks), "stereo path");
-    for (float sample : mic) after += sample * sample;
+    for (float sample : mic) after += square(sample);
     if ((n + 1) % 50 == 0) {
       const auto reduction = 10 * std::log10(before / after);
       if (!firstGood && reduction > 10) firstGood = (n % phase + 1) * 10;
@@ -318,8 +320,8 @@ void monitoring(float roomGain) {
       // A mono input arrives at the host duplicated. Check both layouts.
       mic[i*2+1] = roomGain > .5f ? sample : .00002f * noise();
       if (n >= blocks / 2) {
-        if (active && phase > 1) input += sample * sample;
-        if (pause) bleed += sample * sample;
+        if (active && phase > 1) input += square(sample);
+        if (pause) bleed += square(sample);
       }
     }
     check(framer.packet(render.data(), frames, offset, time, false), "monitor packet");
@@ -329,8 +331,8 @@ void monitoring(float roomGain) {
       const auto sample = mic[i*2];
       post[offset+i] = sample;
       if (n >= blocks / 2) {
-        if (active && phase > 1) output += sample * sample;
-        if (pause) residual += sample * sample;
+        if (active && phase > 1) output += square(sample);
+        if (pause) residual += square(sample);
       }
     }
   }
@@ -366,19 +368,20 @@ void cancellation(bool matched) {
     check(framer.packet(matched ? &speaker[i] : nullptr, frames, i, time, i == 0), "render");
     reference.poll(time + blockTicks, false);
     if (i >= 6 * rate && i < 12 * rate)
-      for (unsigned j = i; j < i + frames; ++j) before += mic[j] * mic[j];
+      for (unsigned j = i; j < i + frames; ++j) before += square(mic[j]);
     check(processor.process(&mic[i], frames, 1, time, time + blockTicks), "AEC available");
     if (i >= 6 * rate && i < 12 * rate)
-      for (unsigned j = i; j < i + frames; ++j) after += mic[j] * mic[j];
+      for (unsigned j = i; j < i + frames; ++j) after += square(mic[j]);
   }
   const double reduction = 10 * std::log10(before / after);
   double best = 0;
   for (unsigned lag = 0; lag <= frames * 2; ++lag) {
     double x = 0, y = 0, xy = 0;
     for (unsigned i = 13 * rate; i < 15 * rate; ++i) {
-      x += local[i] * local[i];
-      y += mic[i+lag] * mic[i+lag];
-      xy += local[i] * mic[i+lag];
+      const double original = local[i], captured = mic[i+lag];
+      x += square(original);
+      y += square(captured);
+      xy += original * captured;
     }
     best = std::max(best, xy / std::sqrt(x*y));
   }

@@ -40,7 +40,7 @@ void roundTrip(AudioBridge& audio, unsigned rate, unsigned channels) {
     const unsigned sizes[] = {448, 448, 448, 441, 1, 127, 512, 191, 853, 29, 3, 96};
     block.frames = std::min(sizes[block.sequence % 12], rate / 50);
     block.qpc100ns = 10000000 + block.startFrame * 10000000ULL / rate;
-    for (unsigned i = 0; i < block.frames; ++i) {
+    for (std::size_t i = 0; i < block.frames; ++i) {
       samples[channels * i] = .25f;
       if (channels == 2) samples[2 * i + 1] = -.5f;
     }
@@ -167,9 +167,10 @@ void convertTone(unsigned from, unsigned to, unsigned hz, bool pass) {
     converter.push({x, 0}, [&](const std::array<float, 2>& y) {
       CHECK(y[1] == 0);
       if (n >= to / 10) {
-        energy += y[0] * y[0];
-        real += y[0] * std::cos(tau * hz * n / to);
-        imaginary += y[0] * std::sin(tau * hz * n / to);
+        const double sample = y[0];
+        energy += sample * sample;
+        real += sample * std::cos(tau * hz * n / to);
+        imaginary += sample * std::sin(tau * hz * n / to);
       }
       ++n;
     });
