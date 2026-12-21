@@ -1,10 +1,10 @@
 ## Summary
 
-<!-- What changed, why it changed, and any related issue, such as Fixes #123. -->
+<!-- What changed and why? Link related issues, for example Fixes #123. -->
 
 ## Testing
 
-<!-- Commands run, manual checks, or the reason testing was not needed. -->
+<!-- List commands and manual checks, or explain why you skipped testing. -->
 
 ## Checklist
 

@@ -272,14 +272,14 @@ jobs:
             "",
             "| File | Notes |",
             "| --- | --- |",
-            "| [$windowsInstaller]($(AssetUrl $windowsInstaller)) | **Recommended for Windows.** Direct microphone support and automatic updates. VB-CABLE is optional in Settings. |",
-            "| [$macInstaller]($(AssetUrl $macInstaller)) | **Recommended for macOS.** Signed and notarized package with auto-update; installs SoundDeck Studio and the bundled BlackHole 2ch virtual audio driver. |",
-            "| [$windowsPortable]($(AssetUrl $windowsPortable)) | Windows portable. No audio setup or automatic updates. |",
-            "| [$streamDeckPlugin]($(AssetUrl $streamDeckPlugin)) | Stream Deck plugin; also installable from Settings. |",
+            "| [$windowsInstaller]($(AssetUrl $windowsInstaller)) | **Windows installer.** Includes Direct and automatic updates. VB-CABLE is optional. |",
+            "| [$macInstaller]($(AssetUrl $macInstaller)) | **macOS installer.** Signed and notarized. Includes BlackHole 2ch and automatic updates. |",
+            "| [$windowsPortable]($(AssetUrl $windowsPortable)) | **Windows portable.** Skips audio setup and automatic updates. |",
+            "| [$streamDeckPlugin]($(AssetUrl $streamDeckPlugin)) | **Stream Deck plugin.** Also available in Settings > External control. |",
             "",
-            "> On macOS, microphone passthrough, recording, and global hotkeys may require approving SoundDeck Studio in System Settings -> Privacy & Security.",
+            "> **macOS.** In System Settings > Privacy & Security, allow microphone access for recording and voice, and Input Monitoring for global hotkeys.",
             "",
-            "> Windows setup uses Direct by default. Select a microphone in Devices when you are ready to restart Windows Audio. A previous VB-CABLE choice made in Settings survives an update.",
+            "> **Windows.** New installs use Direct. Choose your mic in Devices, then select the same mic in your call app. Setup may interrupt audio. Updates keep your VB-CABLE choice.",
             ""
           )
 

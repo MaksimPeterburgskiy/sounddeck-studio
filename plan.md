@@ -1,36 +1,27 @@
-# Cross-Platform Plan
+# Cross-platform plan (archive)
 
-This plan describes how to move SoundDeck Studio from a Windows-first Electron
-app to a supported Windows, macOS, and Linux app. It focuses on virtual
-microphone routing, packaging, hotkeys, release infrastructure, permissions,
-and product/documentation work.
+This proposal predates the macOS release and Windows Direct. In
+[0.1.27-beta.7](https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases/tag/v0.1.27-beta.7),
+new Windows installs use Direct with optional VB-CABLE, and macOS uses BlackHole 2ch.
+Linux support is still a proposal. See the [README](README.md) for setup.
 
-## Executive Decision
+## Platform choices
 
-Keep the current Web Audio architecture. The app already routes monitor and
-virtual buses with `AudioContext.setSinkId()` in `src/lib/audioEngine.ts`, which
-is the right cross-platform seam as long as the OS exposes a suitable virtual
-output device.
-
-Use these default virtual microphone strategies and make them seamless inside
-each platform build:
+Keep the Web Audio engine. It already routes monitor and virtual audio through
+`AudioContext.setSinkId()` in `src/lib/audioEngine.ts`. Each platform needs a
+virtual output device that the engine can select.
 
 | Platform | Recommended default | Why |
 | --- | --- | --- |
 | Windows | Existing VB-CABLE installer path | Already implemented and gives a paired `CABLE Input` output plus `CABLE Output` input. |
-| macOS | Signed/notarized SoundDeck installer package that bundles BlackHole 2ch | Gives the closest Windows-like experience: install SoundDeck, get a ready virtual mic, auto-select it in the app. This assumes SoundDeck is GPL-3.0 compatible or has a separate BlackHole license. |
-| Linux | Installed `.deb`/`.rpm` builds with a managed SoundDeck virtual mic helper | The package installs SoundDeck and the helper; the app creates/selects `SoundDeck Sink` and `SoundDeck Mic` automatically in the user's PipeWire/PulseAudio session. |
+| macOS | Signed/notarized SoundDeck installer package that bundles BlackHole 2ch | The app can select BlackHole after installation. Bundling requires GPL-3.0 compatibility or a separate BlackHole license. |
+| Linux | Installed `.deb`/`.rpm` builds with a managed SoundDeck virtual mic helper | The helper creates and selects `SoundDeck Sink` and `SoundDeck Mic` automatically in the user's PipeWire/PulseAudio session. |
 
-The app should not show cross-OS setup recipes in normal product UI. Each build
-should know its platform, ship only the relevant virtual-audio integration, show
-only that platform's device instructions, and automatically select the right
-virtual output after install or first launch. Corsair/iCUE support should be
-disabled from Linux builds and hidden from Linux UI because Corsair states iCUE
-is not supported on Linux.
+Ship only the audio integration and instructions for the user's platform.
+Select the virtual output after installation or on first launch. Omit Corsair
+controls and iCUE support on Linux because Corsair does not support iCUE there.
 
-## Current App Constraints
-
-The current app has these platform assumptions:
+## Original app constraints
 
 - `package.json` has one `dist` script that deletes `release`, fetches VB-CABLE,
   generates NSIS artwork, builds the renderer, and runs `electron-builder --win`.
@@ -77,8 +68,8 @@ Important terminology:
 | Loopback | Low if already installed. | Very high for user-managed complex routing. | Low for bundling because it is commercial proprietary. | High. Paid app and admin install. | Do not use in SoundDeck's default macOS build. |
 | Background Music | Medium to high. More of a system/app volume utility than a clean SoundDeck virtual cable. | Low to medium. Built around system audio capture and app volume, not SoundDeck-owned routing. | Low to medium. GPL-2.0-or-later plus Apple sample-code components. | Medium. Extra app/driver behavior and support burden. | Do not use. |
 | Soundflower | Low once installed, but high support burden. | Low. Legacy fixed virtual devices. | High because it is MIT. | High. Legacy macOS/Apple Silicon/kext-era issues. | Do not use. |
-| Native Aggregate Device | Medium if created manually; high if created automatically through a native helper. | Medium. Good for combining a physical mic and virtual source into one input, but it still needs BlackHole as the loopback member. | High because it is native macOS functionality. | Medium if automated; manual Audio MIDI Setup is not acceptable for the seamless target. | Optional later enhancement only. Not the default virtual mic. |
-| Native Multi-Output Device | Medium if created manually; high if created automatically through a native helper. | Low to medium. Mirrors audio to speakers and BlackHole for monitoring, but it still needs BlackHole. | High because it is native macOS functionality. | Medium if automated; manual Audio MIDI Setup is not acceptable for the seamless target. | Optional later enhancement only. Not the default virtual mic. |
+| Native Aggregate Device | Medium if created manually; high if created automatically through a native helper. | Medium. Good for combining a physical mic and virtual source into one input, but it still needs BlackHole as the loopback member. | High because it is native macOS functionality. | Medium if automated; manual Audio MIDI Setup adds a required step. | Optional later enhancement only. Not the default virtual mic. |
+| Native Multi-Output Device | Medium if created manually; high if created automatically through a native helper. | Low to medium. Mirrors audio to speakers and BlackHole for monitoring, but it still needs BlackHole. | High because it is native macOS functionality. | Medium if automated; manual Audio MIDI Setup adds a required step. | Optional later enhancement only. Not the default virtual mic. |
 | First-party CoreAudio virtual driver | Very high. Requires native driver/plugin work, installer, signing, notarization, and OS-version QA. | Very high. Best branded zero-config future. | Depends on implementation. | Very high. Driver distribution and macOS security requirements. | Later-stage product investment only. |
 
 macOS decision: the SoundDeck macOS installer bundles BlackHole 2ch, installs it
@@ -112,19 +103,19 @@ the user-facing tool. Programmatic creation is possible through CoreAudio APIs
 such as `AudioHardwareCreateAggregateDevice`, so SoundDeck can later ship a
 small native macOS helper to create/remove a named SoundDeck Aggregate Device or
 SoundDeck Multi-Output Device. That helper still needs BlackHole as a member.
-For the seamless v1 target, SoundDeck should route directly to bundled
+For v1, route directly to bundled
 BlackHole 2ch and use the app's existing monitor bus for local monitoring.
 
 ## Linux Virtual Mic Options
 
 | Option | Ease of implementation | Customization and integration | License permissiveness | Install/distribution friction | Recommendation |
 | --- | --- | --- | --- | --- | --- |
-| Managed PipeWire/PulseAudio helper using `pactl` | High. Package SoundDeck with a helper that runs in the user session, creates `SoundDeck Sink` and `SoundDeck Mic`, and auto-selects the sink in SoundDeck. | Medium. Good enough for seamless soundboard-to-mic routing. Works with PipeWire-Pulse and classic PulseAudio. | High to medium-high. Shelling out to host tools avoids linking/distribution concerns. | Medium. Installed packages can include dependencies and app code, but the actual audio nodes must be created in the user's session, usually on first launch. | Chosen Linux v1 path. |
+| Managed PipeWire/PulseAudio helper using `pactl` | High. Package SoundDeck with a helper that runs in the user session, creates `SoundDeck Sink` and `SoundDeck Mic`, and auto-selects the sink in SoundDeck. | Medium. Good enough for soundboard-to-mic routing. Works with PipeWire-Pulse and classic PulseAudio. | High to medium-high. Shelling out to host tools avoids linking/distribution concerns. | Medium. Installed packages can include dependencies and app code, but the actual audio nodes must be created in the user's session, usually on first launch. | Chosen Linux v1 path. |
 | Native PipeWire loopback / virtual nodes | Medium. Use `pw-loopback`, `libpipewire-module-loopback`, or WirePlumber/user config. | Very high. Best graph-native long-term option with metadata, channel maps, routing policy, and latency control. | High to medium-high. PipeWire is mostly MIT with documented LGPL/GPL exceptions. CLI/config use is low risk. | Medium. Common on modern distros, but not universal on older installs. | Phase 2 backend after the `pactl` helper is stable. |
 | Classic PulseAudio null sink/remap source | High through the same helper. | Medium. Mature and scriptable, but less modern. | Medium-high. PulseAudio is LGPL; CLI use is straightforward. | Low on older Ubuntu/Mint/Debian systems. | Compatibility mode inside the chosen helper. |
 | JACK / PipeWire-JACK | Low to medium. Powerful but too specialized for mainstream users. | Very high for pro audio users. | Medium. JACK server is GPL, library is LGPL. | High. Requires JACK graph mental model and packages. | Not part of the default app. |
 | ALSA `snd-aloop` | Low for app integration, high for user setup. Kernel module creates loopback card. | Low. Primitive format/channel/rate behavior. | Medium. Kernel driver GPL, `alsa-lib` LGPL. | High. Often needs `modprobe`, persistent config, and admin/root setup. | Not part of the default app. |
-| Flatpak package | Medium for normal playback, high for creating host virtual devices. | Medium. Sandbox makes host audio graph management awkward. | Depends on backend. | High for virtual mic management. Broad audio socket permissions and host helper needs make the seamless target harder. | Not a first release target. |
+| Flatpak package | Medium for normal playback, high for creating host virtual devices. | Medium. Sandbox makes host audio graph management awkward. | Depends on backend. | High for virtual mic management. Broad audio socket permissions and host helper needs complicate setup. | Not a first release target. |
 | Installed `.deb`/`.rpm` packages | Medium. Install SoundDeck, desktop integration, helper files, and dependencies; app creates user-session audio nodes on launch. | Good. Best fit for an Electron app that needs host audio integration and an installed auto-updating build. | Depends on bundled code. | Medium. Requires distro QA and update metadata. | Chosen Linux packaging path. |
 
 Linux decision: the SoundDeck Linux package installs the app plus a managed
@@ -508,7 +499,7 @@ Exit criteria:
 5. Verify auto-update end-to-end for Windows NSIS, macOS signed installed build,
    Linux `.deb`, and Linux `.rpm`.
 6. Update README, CONTRIBUTING, and release notes with support matrix that
-   describes the seamless installed path per OS, not manual third-party setup.
+   describes the installation steps for each OS.
 
 Exit criteria:
 
@@ -544,7 +535,7 @@ Minimum human QA matrix before public beta:
 - Whether Linux should add native PipeWire as the preferred backend after the
   `pactl` managed helper is stable.
 - Whether to add AppImage after installed `.deb`/`.rpm` auto-updating builds are
-  stable. AppImage is not part of the initial seamless installed target.
+  stable. AppImage is not part of the initial release.
 - Whether a future first-party CoreAudio virtual driver is worth the maintenance
   burden after bundled BlackHole ships.
 

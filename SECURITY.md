@@ -1,14 +1,14 @@
-# Security Policy
+# Security policy
 
-## Supported Releases
+## Supported releases
 
 Only the latest release of SoundDeck Studio receives security fixes.
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-Do not open a public issue for a security vulnerability. Report it privately through [GitHub Security Advisories](https://github.com/MaksimPeterburgskiy/sounddeck-studio/security/advisories/new).
+Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/MaksimPeterburgskiy/sounddeck-studio/security/advisories/new). Keep the details out of public issues.
 
-Include:
+### What to include
 
 - The affected version and operating system
 - Steps to reproduce the issue
