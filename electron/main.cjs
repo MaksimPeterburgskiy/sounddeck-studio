@@ -1236,7 +1236,7 @@ handleTrustedIpc("library:reveal", async () => {
 
 handleTrustedIpc("board:export", async (_event, board) => {
   const target = await dialog.showSaveDialog(mainWindow, {
-    title: `Export board "${board?.name || "board"}"`,
+    title: board?.name ? `Export “${board.name}”` : "Export board",
     defaultPath: `${sanitizeName(board?.name)}.sdboard`,
     filters: [{ name: "SoundDeck Board", extensions: ["sdboard"] }]
   });
@@ -1257,7 +1257,9 @@ handleTrustedIpc("board:export", async (_event, board) => {
 
 handleTrustedIpc("board:import", async () => {
   const picked = await dialog.showOpenDialog(mainWindow, {
-    title: "Import a board file",
+    title: "Replace the current board",
+    message: "Importing replaces the current board and its sounds.",
+    buttonLabel: "Replace board",
     properties: ["openFile"],
     filters: [{ name: "SoundDeck Board", extensions: ["sdboard"] }]
   });
@@ -1305,7 +1307,7 @@ handleTrustedIpc("media:download", async (_event, urls) => {
   const results = [];
   for (const url of requestedUrls) {
     if (!isHttpUrl(url)) {
-      results.push({ ok: false, sourceUrl: url, sourcePath: url, reason: "Enter a valid http or https URL." });
+      results.push({ ok: false, sourceUrl: url, sourcePath: url, reason: "Enter an HTTP or HTTPS URL." });
       continue;
     }
 
@@ -1323,7 +1325,7 @@ handleTrustedIpc("media:download", async (_event, urls) => {
       const downloaded = (await listFilesRecursive(tempDir))
         .filter((filePath) => allowed.has(path.extname(filePath).toLowerCase()));
       if (!downloaded.length) {
-        results.push({ ok: false, sourceUrl: url, sourcePath: url, reason: "yt-dlp did not produce a supported audio file." });
+        results.push({ ok: false, sourceUrl: url, sourcePath: url, reason: "No supported audio found at this URL." });
         continue;
       }
       const imported = await importMediaPaths(downloaded);

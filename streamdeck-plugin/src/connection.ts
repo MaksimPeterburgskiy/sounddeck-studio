@@ -61,10 +61,10 @@ export class Connection {
 
   get statusLabel(): string {
     switch (this.status) {
-      case "not-installed": return "Not\ninstalled";
+      case "not-installed": return "Open\napp";
       case "disabled": return "Enable\nin app";
       case "offline": return "Offline";
-      case "auth-error": return "Re-pair";
+      case "auth-error": return "Access\ndenied";
       case "protocol-mismatch": return protocolLabel(this.serverProtocol);
       case "connected": return "Connected";
     }

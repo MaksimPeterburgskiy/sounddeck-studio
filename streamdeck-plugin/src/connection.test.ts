@@ -448,7 +448,7 @@ describe("shared connection", () => {
     resources.push(() => connection.stop());
     connection.start();
     await waitFor(() => connection.status === "auth-error");
-    expect(connection.statusLabel).toBe("Re-pair");
+    expect(connection.statusLabel).toBe("Access\ndenied");
     wrongToken = false;
     await waitFor(() => connection.status === "connected");
     const oldSession = connection.session;

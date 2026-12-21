@@ -726,7 +726,7 @@ function createExternalControlBridge({
           resolve();
         });
       });
-      listener.on("error", () => { error = { code: "listen-error", message: "External control listener failed." }; void closeServer(); });
+      listener.on("error", () => { error = { code: "listen-error", message: "External control stopped. Turn it off and back on." }; void closeServer(); });
       if (stopped) return closeServer();
       if (settings.port === 0) {
         settings.port = listener.address().port;

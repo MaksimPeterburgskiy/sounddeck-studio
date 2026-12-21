@@ -12,11 +12,11 @@ const renderEndpoint = /^\{0\.0\.0\.00000000\}\.\{[\da-f]{8}-(?:[\da-f]{4}-){3}[
 const problems = [
   undefined,
   "Check microphone access and the Windows account that set up this device.",
-  "Waiting for the selected microphone to reconnect.",
-  "SoundDeck could not verify the effect. Apps may hear your original microphone.",
-  "Windows has muted this microphone.",
-  "Echo cancellation has no playback reference. Voice is paused. Choose a mono or stereo playback device.",
-  "Some audio is arriving too late. If dropouts continue, try VB-CABLE under Microphone mode in Settings."
+  "Waiting for your mic to reconnect.",
+  "Can’t verify Direct. Apps may hear your original mic.",
+  "This microphone is muted in Windows.",
+  "Voice paused. Choose a mono or stereo output for echo cancellation.",
+  "Audio is delayed. If it keeps cutting out, try VB-CABLE in Settings → Microphone mode."
 ];
 const states = ["", "waiting", "active", "reconnecting", "unavailable"];
 const flags = ["capture", "voice", "clips", "echoCancellation", "lease"];

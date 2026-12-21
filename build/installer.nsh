@@ -233,7 +233,7 @@
   ${If} $0 != 0
   ${AndIf} $0 != 3010
     DetailPrint "SoundDeck audio setup failed (exit code $0)."
-    MessageBox MB_ICONSTOP|MB_OK "SoundDeck audio setup could not finish. Check the installation details and run setup again to retry." /SD IDOK
+    MessageBox MB_ICONSTOP|MB_OK "SoundDeck audio setup failed. Check the installation details and run setup again." /SD IDOK
     !insertmacro AbortSoundDeckInstall
   ${EndIf}
   !insertmacro CloseSoundDeckStaging
