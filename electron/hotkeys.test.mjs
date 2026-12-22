@@ -164,14 +164,60 @@ describe("hotkey engine matching", () => {
     expect(onTrigger).toHaveBeenCalledTimes(2);
   });
 
-  it("does not fire when an extra key is held", () => {
-    const { engine, onTrigger } = makeEngine();
-    engine.register([{ id: "combo", accelerator: "Ctrl+A" }]);
+  it.each([
+    ["Num1", ["Numpad1"]],
+    ["Num1", ["NumpadEnd"]],
+    ["P", ["P"]],
+    ["Ctrl+Alt+P", ["Ctrl", "Alt", "P"]],
+    ["Ctrl+A", ["Ctrl", "B", "A"]]
+  ])("fires %s while moving, once per press (%j)", (accelerator, keys) => {
+    const onRelease = vi.fn();
+    const { engine, onTrigger } = makeEngine({ onRelease });
+    const binding = { accelerator };
+    engine.register([binding]);
 
-    press("Ctrl");
-    press("B");
-    press("A");
+    press("W");
+    keys.forEach(press);
+    press(keys.at(-1));
+    press("D");
+    release("W");
+    expect(onTrigger).toHaveBeenCalledTimes(1);
+    expect(onRelease).not.toHaveBeenCalled();
+    release(keys.at(-1));
+    expect(onRelease).toHaveBeenCalledExactlyOnceWith(binding, onTrigger.mock.calls[0][1]);
+    press(keys.at(-1));
+    expect(onTrigger).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["Ctrl", "AltRight", "Shift", "MetaRight"])("blocks an extra %s modifier", (modifier) => {
+    const { engine, onTrigger } = makeEngine();
+    engine.register([{ accelerator: "P" }]);
+    press("W");
+    press(modifier);
+    press("P");
+    release(modifier);
+    release("P");
     expect(onTrigger).not.toHaveBeenCalled();
+  });
+
+  it("chooses the longest matching chord even with unrelated keys down", () => {
+    const { engine, onTrigger } = makeEngine();
+    engine.register(["P", "A+P", "W+A+P"].map((accelerator) => ({ accelerator })));
+    ["D", "W", "A", "P"].forEach(press);
+    ["P", "A", "W", "D"].forEach(release);
+    expect(onTrigger.mock.calls.map(([binding]) => binding.accelerator)).toEqual(["W+A+P"]);
+  });
+
+  it("keeps independent deferred taps until their own release or chord completion", () => {
+    const { engine, onTrigger } = makeEngine();
+    engine.register(["P", "P+Q", "A", "A+B", "X"].map((accelerator) => ({ accelerator })));
+    ["W", "P", "A"].forEach(press);
+    release("W");
+    expect(onTrigger).not.toHaveBeenCalled();
+    press("X");
+    press("Q");
+    ["X", "P", "Q", "A"].forEach(release);
+    expect(onTrigger.mock.calls.map(([binding]) => binding.accelerator)).toEqual(["X", "P+Q", "A"]);
   });
 
   it("matches left and right modifier variants of the same token", () => {
@@ -213,6 +259,21 @@ describe("hotkey engine matching", () => {
     release("Numpad2");
     expect(onTrigger).toHaveBeenCalledTimes(2);
     expect(onTrigger.mock.calls[1][0].id).toBe("long");
+  });
+
+  it("releases a numpad hold when Shift changes the Windows keyup code", () => {
+    const onRelease = vi.fn();
+    const { engine, onTrigger } = makeEngine({ onRelease });
+    const binding = { accelerator: "Num1" };
+    engine.register([binding]);
+    press("W");
+    press("Numpad1");
+    press("Shift");
+    release("Shift");
+    release("NumpadEnd");
+    expect(onRelease).toHaveBeenCalledExactlyOnceWith(binding, onTrigger.mock.calls[0][1]);
+    press("Numpad1");
+    expect(onTrigger).toHaveBeenCalledTimes(2);
   });
 
   it("maps NumLock-off navigation codes back to numpad keys", () => {

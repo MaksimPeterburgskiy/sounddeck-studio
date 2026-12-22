@@ -222,20 +222,26 @@ function createHotkeyEngine({
   }
 
   const keycodeToToken = buildKeycodeMap(keys);
+  if (platform === "win32") keycodeToToken.set(0xe04c, "Num5"); // VK_CLEAR with NumLock off
   const validTokens = new Set(keycodeToToken.values());
   let bindings = new Map(); // signature -> { binding, tokens, hasSuperset }
-  let pressed = new Map(); // keycode -> token
-  let pending = null; // matched binding deferred because a longer combo may still complete
-  const activePresses = new Map(); // press token -> { binding, keycodes }
+  // Windows can change a numpad key's code between down and up when Shift
+  // or NumLock changes. Keep distinct physical codes for left/right modifiers.
+  const physicalKey = (code, token) => token?.startsWith("Num") ? token : code;
+  const pressed = new Map(); // physical key -> token
+  const modifiers = ["Ctrl", "Alt", "Shift", "Meta"];
+  const candidates = new Map(); // newly pressed token -> longest bindings first
+  const pending = new Map(); // signature -> deferred chord
+  const activePresses = new Map(); // press token -> { binding, physicalKeys }
   let started = false;
   let suspended = false;
   let lastFailureReason = "";
 
   const signatureOf = (tokens) => [...new Set(tokens)].sort().join("+");
 
-  function releasePresses(keycode) {
+  function releasePresses(key) {
     for (const [pressToken, press] of activePresses) {
-      if (keycode !== undefined && !press.keycodes.has(keycode)) continue;
+      if (key !== undefined && !press.physicalKeys.has(key)) continue;
       activePresses.delete(pressToken);
       onRelease(press.binding, pressToken);
     }
@@ -244,31 +250,46 @@ function createHotkeyEngine({
   hook.on("keydown", (event) => {
     const token = keycodeToToken.get(event.keycode);
     if (!token) return;
-    if (pressed.has(event.keycode)) return; // key repeat while held
-    pressed.set(event.keycode, token);
+    const key = physicalKey(event.keycode, token);
+    if (pressed.has(key)) return; // key repeat while held
+    pressed.set(key, token);
     if (suspended || !bindings.size) return;
-    const entry = bindings.get(signatureOf([...pressed.values()]));
+    const choices = candidates.get(token);
+    if (!choices) return;
+    const held = new Set(pressed.values());
+    // Ignore unrelated ordinary keys, but never turn Ctrl+P into plain P.
+    const entry = choices.find(({ tokens }) =>
+      tokens.every((key) => held.has(key)) &&
+      modifiers.every((key) => !held.has(key) || tokens.includes(key))
+    );
     if (!entry) return;
-    // If this match is a strict prefix of a longer binding (e.g. "Num1" with
-    // "Num1+Num2" also bound), hold it until the next keyup so the longer
-    // combo gets a chance to complete and win.
+
+    // Only completing a longer chord consumes its deferred shorter matches.
+    for (const [signature, shorter] of pending) {
+      if (shorter.tokens.every((key) => entry.tokens.includes(key))) pending.delete(signature);
+    }
     if (entry.hasSuperset) {
-      pending = entry.binding;
+      pending.set(entry.signature, entry);
       return;
     }
-    pending = null;
     const pressToken = {};
-    activePresses.set(pressToken, { binding: entry.binding, signature: signatureOf(entry.tokens), keycodes: new Set(pressed.keys()) });
+    const physicalKeys = new Set();
+    for (const [id, heldToken] of pressed) {
+      if (entry.tokens.includes(heldToken)) physicalKeys.add(id);
+    }
+    activePresses.set(pressToken, { binding: entry.binding, signature: entry.signature, physicalKeys });
     onTrigger(entry.binding, pressToken);
   });
 
   hook.on("keyup", (event) => {
-    releasePresses(event.keycode);
-    if (!pressed.delete(event.keycode)) return;
-    if (pending && !suspended) {
-      const binding = pending;
-      pending = null;
-      onTrigger(binding);
+    const token = keycodeToToken.get(event.keycode);
+    const key = physicalKey(event.keycode, token);
+    releasePresses(key);
+    if (!pressed.delete(key)) return;
+    for (const [signature, entry] of pending) {
+      if (!entry.tokens.includes(token)) continue;
+      pending.delete(signature);
+      onTrigger(entry.binding);
     }
   });
 
@@ -302,11 +323,16 @@ function createHotkeyEngine({
           results.push({ ...binding, ok: false, reason: "duplicate" });
           continue;
         }
-        bindings.set(signature, { binding, tokens: [...new Set(tokens)], hasSuperset: false });
+        bindings.set(signature, { binding, signature, tokens: [...new Set(tokens)], hasSuperset: false });
         results.push({ ...binding, ok: true, reason: "" });
       }
-      const entries = [...bindings.values()];
+      candidates.clear();
+      const entries = [...bindings.values()].sort((a, b) => b.tokens.length - a.tokens.length);
       for (const entry of entries) {
+        for (const token of entry.tokens) {
+          if (!candidates.has(token)) candidates.set(token, []);
+          candidates.get(token).push(entry);
+        }
         entry.hasSuperset = entries.some(
           (other) => other.tokens.length > entry.tokens.length && entry.tokens.every((token) => other.tokens.includes(token))
         );
@@ -316,9 +342,8 @@ function createHotkeyEngine({
         activePresses.delete(pressToken);
         onRelease(press.binding, pressToken);
       }
-      if (pending) {
-        const signature = signatureOf(String(pending.accelerator || "").split("+").map((token) => token.trim()).filter(Boolean));
-        if (!isSameHotkeyTarget(pending, bindings.get(signature)?.binding)) pending = null;
+      for (const [signature, entry] of pending) {
+        if (!isSameHotkeyTarget(entry.binding, bindings.get(signature)?.binding)) pending.delete(signature);
       }
       if (bindings.size && !ensureStarted()) {
         const fallbackResults = fallback.register(results.filter((result) => result.ok));
@@ -346,14 +371,14 @@ function createHotkeyEngine({
       suspended = Boolean(value);
       fallback.setSuspended(suspended);
       if (suspended) {
-        pending = null;
+        pending.clear();
         releasePresses();
       }
     },
     stop() {
       releasePresses();
       pressed.clear();
-      pending = null;
+      pending.clear();
       fallback.unregisterAll();
       if (!started) return;
       started = false;
