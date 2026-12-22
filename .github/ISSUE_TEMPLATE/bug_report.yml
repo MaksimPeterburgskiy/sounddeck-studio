@@ -1,12 +1,12 @@
 name: Bug report
-description: Something isn't working correctly
+description: Report a problem with SoundDeck
 labels: [bug]
 body:
   - type: textarea
     id: description
     attributes:
       label: What happened?
-      description: A clear description of the bug, plus what you expected to happen instead.
+      description: Describe what you saw and what you expected.
     validations:
       required: true
   - type: textarea
@@ -14,8 +14,8 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Open the Devices tab
-        2. Enable mic passthrough
+        1. Open Devices.
+        2. Turn on mic monitoring.
         3. ...
     validations:
       required: true
@@ -23,23 +23,24 @@ body:
     id: app-version
     attributes:
       label: App version
-      placeholder: e.g. 0.1.2 (shown in the installer / release you downloaded)
+      description: Look at the bottom of the sidebar.
+      placeholder: 0.1.27-beta.7
     validations:
       required: true
   - type: input
     id: operating-system
     attributes:
       label: Operating system
-      placeholder: e.g. Windows 11 24H2, macOS 15.5 on Apple silicon
+      placeholder: Windows 11 24H2 or macOS 15.5 on Apple silicon
     validations:
       required: true
   - type: textarea
     id: audio-setup
     attributes:
       label: Audio setup (if relevant)
-      description: Output device, microphone, whether VB-CABLE or BlackHole 2ch is installed, Discord/OBS/etc. in use.
+      description: List your microphone, output device, and apps. Mention whether you use Direct, VB-CABLE, or BlackHole 2ch.
   - type: textarea
     id: logs
     attributes:
-      label: Logs / screenshots
-      description: Anything from the console, or screenshots of the problem.
+      label: Logs or screenshots
+      description: Include relevant console messages or screenshots.

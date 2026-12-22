@@ -1,70 +1,67 @@
 # Contributing to SoundDeck Studio
 
-Thanks for helping improve SoundDeck Studio. This guide covers local setup, branch expectations, and what maintainers look for in pull requests.
+## Reporting bugs
+
+Use the [bug report template](https://github.com/MaksimPeterburgskiy/sounddeck-studio/issues/new/choose). Include your operating system, app version, and steps to reproduce. For security issues, use the private reporting process in [SECURITY.md](SECURITY.md).
+
+## Pull requests
+
+1. Open an issue before starting a feature or changing behavior.
+2. Target `main` and keep each pull request to one logical change.
+3. Add or update unit tests when you change logic in `src/lib/`.
+4. Run `pnpm run build` and `pnpm test` locally. CI checks both.
+5. Explain what changed and why. Include screenshots or a recording for UI changes.
+
+A maintainer reviews each pull request before merging. Use a descriptive title because it becomes the squash commit message.
 
 ## Development setup
-
-Requirements:
 
 - Windows 10/11 (64-bit) or macOS 13 Ventura or later
 - Node.js 24+
 - pnpm 12.26.0 (pinned in `package.json`)
+- For Windows packaging, CMake 3.15+ and a Windows x64 toolchain with C and C++17 support. For local development, CMake and C++17 are optional and enable cable detection.
 
 ```bash
 git clone https://github.com/MaksimPeterburgskiy/sounddeck-studio.git
 cd sounddeck-studio
-corepack enable
 pnpm install
-pnpm start        # Vite dev server + Electron with hot reload
+pnpm start
 ```
-
-Useful commands:
 
 | Command | What it does |
 | --- | --- |
-| `pnpm start` | Fetch verified native tools, then run the app in development (Vite + Electron) |
+| `pnpm start` | Start Vite and Electron with hot reload. Use local FFmpeg and yt-dlp when available or fetch verified copies. |
 | `pnpm test` | Run the Vitest unit tests |
 | `pnpm run build:streamdeck` | Type-check and build the Stream Deck plugin |
-| `pnpm run pack:streamdeck` | Build and validate the plugin, then pack the app-versioned installer into `streamdeck-plugin/dist/` |
+| `pnpm run pack:streamdeck` | Build the plugin and pack a versioned installer in `streamdeck-plugin/dist/` |
 | `pnpm --filter @sounddeck/streamdeck-plugin validate` | Validate the plugin with the Stream Deck CLI |
 | `pnpm run build` | Type-check (tsc) and bundle the renderer |
-| `pnpm run dist:win` | Build the Windows installer + portable exe into `release/` (downloads VB-CABLE on first run) |
-| `pnpm run dist:mac` | Build the signed/notarized macOS package and updater artifacts into `release/` |
-| `pnpm run dist:mac:unsigned` | Build an unsigned macOS smoke-test app artifact |
+| `pnpm run dist:win` | Build Direct, fetch VB-CABLE, and write the Windows installer and portable executable to `release/` |
+| `pnpm run dist:mac` | Build the signed and notarized macOS package and updater artifacts into `release/` |
+| `pnpm run dist:mac:unsigned` | Build an unsigned macOS app for smoke tests |
 
-Both distribution commands pack and bundle the Stream Deck plugin automatically. Packing stages its manifest under the ignored `streamdeck-plugin/dist/` directory; builds do not change tracked files. Stable app versions map to `x.y.z.99999`, and beta versions to `x.y.z.n`.
+Windows and macOS builds bundle the Stream Deck plugin. Packing stages its manifest in the ignored `streamdeck-plugin/dist/` directory and leaves tracked files unchanged. Stable versions map to `x.y.z.99999` and betas to `x.y.z.n`.
 
-> Some features need real OS services, drivers, or hardware. Test VB-CABLE and NSIS packaging on Windows, BlackHole and notarized PKG packaging on macOS, and hardware-key integrations with the matching device.
-
-The macOS minimum in `package.json` (`build.mac.minimumSystemVersion`) uses the macOS version (`13.0.0`) for the app, installer, and BlackHole build. `scripts/prepare-mac-release-assets.mjs` writes the corresponding Darwin kernel version (`22.0.0`) into the update feeds because electron-updater compares it with `os.release()`. Keep both aligned so older Macs are not offered an incompatible update.
-
-## Branch model
-
-- **`main`** is the base branch; all pull requests target `main`.
-- **`prod`** is the release branch. Maintainers release by running the *Release* workflow, which versions `main`, fast-forwards `prod`, and assembles a draft GitHub Release. After every packaging job passes, inspect the draft artifacts and updater metadata, then publish it manually. Never open PRs against `prod`.
-- **Betas** are published from `main` by the *Beta* workflow: a nightly cron builds a prerelease whenever `main` has changed since the last build, and maintainers can dispatch it manually for an on-demand build. Betas never touch `prod`, the Release workflow, or `package.json` on `main` (the beta version is written only inside the build).
-
-## Pull request guidelines
-
-1. Open an issue first for new features or behavior changes, so the approach is clear before you start.
-2. Keep PRs small and focused: one logical change per PR.
-3. Add or update unit tests for logic in `src/lib/` (board model, hotkey parsing, etc.).
-4. Make sure `pnpm run build` and `pnpm test` pass locally; CI runs both on every PR.
-5. Describe what changed and why in the PR description, and include screenshots or recordings for UI changes.
-
-All PRs require maintainer review before merging. PRs are squash-merged, so your PR title becomes the commit message; make it descriptive.
+Test hardware keys on the matching device. Test NSIS and [VB-CABLE](docs/windows-vbcable-provenance.md) on Windows, and BlackHole and notarized packages on macOS.
 
 ## Project layout
 
 ```
 electron/   Main process (window, tray, hotkeys, library storage, Corsair, auto-update)
 src/        Renderer (React + TypeScript)
-src/lib/    Pure logic (board model, audio engine, hotkey parsing, waveforms)
+src/lib/    Board model, audio engine, hotkey parsing, waveforms
+native/     Windows microphone effect, audio host, and cable detection
 build/      Packaging resources (icons, NSIS script, generated macOS package inputs)
 streamdeck-plugin/ Stream Deck actions, property inspector, and packaging
 scripts/    Build helper scripts for Windows and macOS packaging
 ```
 
-## Reporting bugs
+## Releases
 
-Use the [bug report template](https://github.com/MaksimPeterburgskiy/sounddeck-studio/issues/new/choose). Include your operating system, app version, and steps to reproduce. For security issues, use the private reporting process in [SECURITY.md](SECURITY.md).
+Target `main` for pull requests. Maintainers start the [Release workflow](.github/workflows/release.yml) to bump the version on `main` and fast-forward `prod`. The workflow creates a draft, builds the packages, and publishes automatically after checking the assets and update feeds. If validation fails, the release stays in draft.
+
+The [Beta workflow](.github/workflows/beta.yml) publishes a prerelease each night if `main` has changed since the last build. Maintainers can also run it manually. It sets the version only in the build, leaving `prod` and `package.json` on `main` unchanged.
+
+### macOS compatibility
+
+`build.mac.minimumSystemVersion` in `package.json` sets the minimum macOS version (`13.0.0`) for the app, installer, and BlackHole. `scripts/prepare-mac-release-assets.mjs` writes the matching Darwin kernel version (`22.0.0`) to update feeds because electron-updater compares it with `os.release()`. Keep these values in sync so older Macs don't receive incompatible updates.

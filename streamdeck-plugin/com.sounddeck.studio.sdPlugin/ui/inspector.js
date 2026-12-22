@@ -22,7 +22,7 @@ let latestRevision = 0;
 let connectionLabel = "";
 let saveFailed = false;
 const renderStatus = () => {
-  document.getElementById("status").textContent = saveFailed ? "Could not save. Please retry." : connectionLabel;
+  document.getElementById("status").textContent = saveFailed ? "Couldn’t save changes. Try again." : connectionLabel;
 };
 const revisionOf = (value) => Number.isSafeInteger(value.inspectorRevision) && value.inspectorRevision >= 0
   ? value.inspectorRevision : 0;

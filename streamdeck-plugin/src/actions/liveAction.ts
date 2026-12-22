@@ -251,7 +251,11 @@ export abstract class LiveAction extends SingletonAction<ActionSettings> {
     const board = library?.boards.find((item) => item.id === this.inspectorSettings?.boardId);
     const boards = library?.boards.map((item) => ({ label: item.name, value: item.id })) ?? [];
     const sounds = board?.sounds.map((item) => ({ label: item.title, value: item.id })) ?? [];
-    const label = this.connection.status === "connected" ? "" : this.connection.statusLabel;
+    const label = this.connection.status === "connected" ? ""
+      : this.connection.status === "disabled" ? "Enable external control in SoundDeck settings."
+      : this.connection.status === "not-installed" ? "Open SoundDeck Studio to connect."
+      : this.connection.status === "auth-error" ? "SoundDeck Studio denied access. Retrying…"
+      : this.connection.statusLabel;
     const items = { boards, sounds, ...this.inspectorItems(this.inspectorSettings ?? {}, library) };
     const payload = JSON.stringify({ ...items, label });
     if (payload === this.inspectorPayload) return;

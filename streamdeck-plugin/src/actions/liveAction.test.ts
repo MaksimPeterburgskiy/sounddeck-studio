@@ -291,7 +291,7 @@ describe("live actions", () => {
     connection.emit(); await flush();
     expect(key.setTitle).toHaveBeenLastCalledWith("Update\napp");
     connection.session = {}; connection.emit(); await flush();
-    expect(key.setTitle).toHaveBeenLastCalledWith("Mic\npass-thru");
+    expect(key.setTitle).toHaveBeenLastCalledWith("Mic →\nApps");
     action.onWillDisappear(event as never);
   });
 

@@ -4,7 +4,7 @@
   "Name": "SoundDeck Studio",
   "Category": "SoundDeck Studio",
   "Author": "Maksim Peterburgskiy",
-  "Description": "Control SoundDeck Studio sounds, boards, and audio settings.",
+  "Description": "Play sounds, switch boards, and adjust volume in SoundDeck Studio.",
   "Version": "0.1.22.99999",
   "SDKVersion": 3,
   "Software": {
@@ -30,7 +30,7 @@
     {
       "UUID": "com.sounddeck.studio.play-sound",
       "Name": "Play sound",
-      "Tooltip": "Play a configured sound.",
+      "Tooltip": "Play a sound from any board. For Hold sounds, release the key to stop.",
       "Icon": "imgs/play-sound",
       "Controllers": [
         "Keypad"
@@ -48,7 +48,7 @@
     {
       "UUID": "com.sounddeck.studio.stop-all",
       "Name": "Stop all",
-      "Tooltip": "Stop every playing sound.",
+      "Tooltip": "Stop all sounds on all boards.",
       "Icon": "imgs/stop-all",
       "Controllers": [
         "Keypad"
@@ -65,7 +65,7 @@
     {
       "UUID": "com.sounddeck.studio.switch-board",
       "Name": "Switch to board",
-      "Tooltip": "Activate a configured board.",
+      "Tooltip": "Switch to the board you choose.",
       "Icon": "imgs/switch-board",
       "Controllers": [
         "Keypad"
@@ -83,7 +83,7 @@
     {
       "UUID": "com.sounddeck.studio.cycle-boards",
       "Name": "Cycle boards",
-      "Tooltip": "Activate the next board.",
+      "Tooltip": "Switch to the next board.",
       "Icon": "imgs/cycle-boards",
       "Controllers": [
         "Keypad"
@@ -100,7 +100,7 @@
     {
       "UUID": "com.sounddeck.studio.toggle-setting",
       "Name": "Toggle setting",
-      "Tooltip": "Toggle an audio routing setting.",
+      "Tooltip": "Turn an audio setting or hotkeys on or off.",
       "Icon": "imgs/toggle-setting",
       "Controllers": [
         "Keypad"
@@ -127,7 +127,7 @@
       "UUID": "com.sounddeck.studio.board-slot",
       "Name": "Board slot",
       "SupportedInMultiActions": false,
-      "Tooltip": "Play a board slot, following the active board or a pinned board.",
+      "Tooltip": "Play a sound by position on the active board or a board you choose.",
       "Icon": "imgs/board-slot",
       "Controllers": [
         "Keypad"
@@ -181,7 +181,7 @@
     {
       "UUID": "com.sounddeck.studio.volume",
       "Name": "Volume",
-      "Tooltip": "Adjust an audio bus up or down. Hold to repeat.",
+      "Tooltip": "Raise or lower the volume. Hold to repeat.",
       "Icon": "imgs/volume",
       "Controllers": [
         "Keypad"
@@ -199,7 +199,7 @@
     {
       "UUID": "com.sounddeck.studio.volume-mute",
       "Name": "Volume mute",
-      "Tooltip": "Toggle mute while preserving the bus level. Multi-actions can select Mute or Unmute.",
+      "Tooltip": "Mute or unmute without changing the volume. In a multi-action, choose Mute or Unmute.",
       "Icon": "imgs/volume",
       "Controllers": [
         "Keypad"
@@ -225,7 +225,7 @@
     {
       "UUID": "com.sounddeck.studio.volume-dial",
       "Name": "Volume dial",
-      "Tooltip": "Rotate to adjust volume; press or tap to mute.",
+      "Tooltip": "Turn to adjust volume. Press the dial or tap the touch strip to mute or unmute.",
       "Icon": "imgs/volume-dial",
       "Controllers": [
         "Encoder"

@@ -1,23 +1,23 @@
 name: Feature request
-description: Suggest an idea or improvement
+description: Suggest a change to SoundDeck
 labels: [enhancement]
 body:
   - type: textarea
     id: problem
     attributes:
       label: What problem would this solve?
-      description: Describe the use case or frustration, not just the solution.
+      description: What are you trying to do, and where do you get stuck?
     validations:
       required: true
   - type: textarea
     id: solution
     attributes:
       label: Proposed solution
-      description: How do you imagine this working?
+      description: How should it work?
     validations:
       required: true
   - type: textarea
     id: alternatives
     attributes:
       label: Alternatives considered
-      description: Workarounds you've tried, or other apps that do this well.
+      description: What have you tried? How do other apps handle this?

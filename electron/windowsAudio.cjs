@@ -9,18 +9,18 @@ const { createDirectReports } = require("./directReports.cjs");
 const actions = new Set(["Attach", "Detach", "Repair", "Recover", "InstallCable", "RemoveCable", "UseDirect"]);
 const errors = new Map([
   [2, "Windows couldn’t open this microphone. Check the input and its shared audio format."],
-  [4, "Windows could not verify a single base VB-CABLE device. No other cable was selected."],
+  [4, "Windows couldn’t identify a single VB-CABLE device. Your selection hasn’t changed."],
   [5, "Enable VB-CABLE, CABLE Input and CABLE Output in Windows Sound settings before switching."],
-  [6, "None of the three Direct modes could be verified for this microphone."],
+  [6, "Windows couldn’t verify any of the three Direct modes for this mic."],
   [7, "Turn on audio enhancements for this input in Windows Sound settings, then try again."],
   [8, "This input has other audio effects or unsupported processing modes. SoundDeck left them in place."],
   [9, "Close the other apps using this microphone, then try again."],
   [11, "Windows Audio failed to restart during setup. Check your microphone before trying again."],
-  [12, "Windows still needs Device Default Effects. Choose it under Audio enhancements during setup, or use VB-CABLE."],
-  [13, "Restart Windows before changing the existing VB-CABLE device."],
+  [12, "During setup, choose Device Default Effects under Audio enhancements, or use VB-CABLE."],
+  [13, "Restart Windows before changing VB-CABLE."],
   [1223, "Windows audio setup was cancelled."]
 ]);
-const failed = "Windows audio setup could not finish. Close recording apps and try again.";
+const failed = "Windows audio setup failed. Close recording apps and try again.";
 const fallback = {
   backend: "windows-apo", endpointId: "", microphones: [], references: [],
   armed: false, otherUser: false, setupAvailable: false, cableInstalled: false
@@ -33,12 +33,12 @@ function setupError(code, state, action, initial, target) {
   }
   if (code !== 3) return errors.get(code) || failed;
   if (state.backend === "windows-vbcable") {
-    return "VB-CABLE is still selected. Run the SoundDeck installer again to repair Direct, then retry.";
+    return "VB-CABLE is still selected. Run the SoundDeck installer again to repair Direct.";
   }
   if ((state.endpointId || state.otherUser) && action !== "Recover" && action !== "Detach") {
-    return "The microphone configuration changed. Choose Restore original mic in Settings before trying again.";
+    return "The microphone setup changed. Choose Restore original mic in Settings and try again.";
   }
-  return "SoundDeck couldn’t verify the microphone setup. Run the SoundDeck installer again, then retry.";
+  return "Can’t verify the microphone setup. Run the SoundDeck installer again.";
 }
 
 function endpoints(list, pattern) {
@@ -72,7 +72,7 @@ function createWindowsAudio({ platform, arch, portable, development = false, exe
         // Keep the last route during an outage. The renderer retries failed
         // scans and drops this live warning as soon as the service returns.
         return { ...(current || fallback), setupAvailable: false, scanFailed: true, audioUnavailable: true,
-          message: "Windows Audio isn’t running. Start Windows Audio in Services or restart Windows." };
+          message: "Start Windows Audio in Services or restart Windows." };
       }
       // Only the installed, protected sibling of the APO can stream. The
       // distribution's read-only copy resolves Program Files via Windows.
@@ -110,7 +110,7 @@ function createWindowsAudio({ platform, arch, portable, development = false, exe
       // Failure to enumerate must not replace a working route, activate a
       // different microphone, or switch a user back to the cable.
       return { ...(current || fallback), setupAvailable: false, scanFailed: true,
-        message: "Unable to read Windows audio settings. SoundDeck will retry automatically." };
+        message: "Can’t read Windows audio settings. SoundDeck will retry automatically." };
     }
   }
 
@@ -220,7 +220,7 @@ function createWindowsAudio({ platform, arch, portable, development = false, exe
           chooseMicrophone ? "Direct is selected, but your previous mic couldn’t be restored. Choose another mic in Devices or use VB-CABLE." :
           action === "InstallCable" ? "VB-CABLE selected. Choose CABLE Output in other apps." :
           action === "Detach" || action === "Recover" ? "Your original microphone is restored." :
-          state.endpointId ? "Direct microphone is set up. Choose the same mic in other apps." :
+          state.endpointId ? "Direct microphone is set up." :
           "Direct selected. Choose a microphone in Devices."
       };
     } finally {

@@ -59,9 +59,9 @@ function EffectsChoice({ route }: { route: WindowsRoute }) {
         <button type="button" className="settingsButton" disabled={cancelling} onClick={cancel}>Cancel</button>
       </>}>
       <span role="status">
-        {manual && <>Open Windows Settings → System → Sound and select this input. </>}
-        Under <b>Audio enhancements</b> for <b>{mic?.label || "this microphone"}</b>, choose <b>Device Default Effects</b>.
-        {" "}SoundDeck will retry automatically. Setup cancels after 90 seconds.
+        {manual && <>Open Windows Settings → System → Sound. </>}
+        For <b>{mic?.label || "this microphone"}</b>, set <b>Audio enhancements</b> to <b>Device Default Effects</b>.
+        {" "}Setup resumes automatically if you switch within 90 seconds.
       </span>
     </SettingsNotice>
   );
@@ -101,14 +101,13 @@ function SetupReport({ id }: { id: number }) {
         <ChevronDown size={15} />
       </summary>
       <div className="directReportContent">
-        <p>{status === "local" ? "Copy these details to share with support." :
-          "Reports go to SoundDeck’s private GitHub tracker through Cloudflare, which sees your IP address."}
-          {" "}No audio, names or serial numbers are included.</p>
+        <p>{status !== "local" && "Reports go to SoundDeck’s private GitHub tracker through Cloudflare, which sees your IP address. "}
+          Reports exclude audio, names and serial numbers.</p>
         <pre>{report.text}</pre>
         <div className="settingsRowControl">
           {(status === "ready" || status === "failed") &&
             <button type="button" className="settingsButton" onClick={send} disabled={sending}>
-              <Send size={14} /> {status === "failed" ? "Retry sending" : "Send report"}
+              <Send size={14} /> {status === "failed" ? "Try again" : "Send report"}
             </button>}
           <button type="button" className="settingsButton" onClick={copy}><Copy size={14} /> Copy report</button>
           <span role="status">{copied}</span>
@@ -135,8 +134,8 @@ function ReportPreference() {
   };
   return (
     <SettingsRow title="Automatically report Direct setup failures"
-      description="Share app and Windows versions, USB model codes, driver, audio format and setup results with SoundDeck’s private GitHub tracker. Cloudflare sees your IP address. No audio, names or serial numbers."
-      issue={failed && "Couldn’t save this preference. Try again."}>
+      description="Sends app, Windows and driver versions, USB model codes, audio format and setup results to SoundDeck’s private GitHub tracker. Cloudflare sees your IP address. Reports exclude audio, names and serial numbers."
+      issue={failed && "Couldn’t save this setting. Try again."}>
       <Switch label="Automatically report Direct setup failures" checked={enabled} disabled={saving} onChange={change} />
     </SettingsRow>
   );
@@ -185,24 +184,23 @@ export function DirectMicPicker({ route, refresh, settings }: {
   const canRetest = selected && live?.effectUnverified && state.setupAvailable && !otherUser;
   const setupIssue = (state.audioUnavailable || !endpointId) && state.message;
   const issue = setupIssue || live?.message || (otherUser
-    ? "Another Windows account has set up Direct. Restore the original microphone in Settings before changing accounts."
-    : endpointId && !selected ? "Your selected microphone is disconnected. SoundDeck will wait for the same device."
-    : endpointId && !active && !pending ? "Waiting for the microphone effect. Apps may hear your original mic." : "");
-  const title = otherUser ? "In use by another account"
+    ? "In Settings → Microphone mode, choose Restore original mic before switching accounts."
+    : endpointId && !selected ? "Reconnect your microphone or choose another one."
+    : endpointId && !active && !pending ? "Waiting for Direct. Apps may hear your original mic." : "");
+  const title = otherUser ? "Another Windows account uses Direct"
     : issue ? "Check microphone"
-    : !microphones.length ? "No microphone found"
-    : !endpointId ? "Choose a microphone"
-    : active ? "Direct microphone active" : "Waiting for a listener";
-  const placeholder = state.scanFailed ? "Device list unavailable" : microphones.length ? "Select microphone" : "No inputs found";
+    : !selected ? undefined
+    : active ? "Direct is active" : "Waiting for an app to use the mic";
+  const placeholder = state.scanFailed ? "Device list unavailable" : microphones.length ? "Choose a microphone" : "No microphones found";
   const hint = endpointId
-    ? "Switching mics or quitting restores the original input, even if muted in SoundDeck."
-    : "Windows will ask for administrator approval when you choose a mic.";
+    ? "Quitting or switching mics restores the original input, even if you muted it in SoundDeck."
+    : "Setup needs administrator approval and may interrupt Windows audio.";
   const sendsOff = (!settings.micPassthrough || settings.micVirtualMuted || settings.micVirtualVolume === 0) &&
     (!settings.soundboardToVirtualMic || settings.soundboardVirtualMuted || settings.soundboardVirtualVolume === 0);
   return (
     <>
-      <SettingsRow icon={<Mic size={16} />} title="Microphone" description={state.setupAvailable && !otherUser && microphones.length > 0 && hint}>
-        <select className="settingsSelect windowsDevice directMicSelect" aria-label="Direct microphone" aria-busy={applying}
+      <SettingsRow icon={<Mic size={16} />} title="Microphone input" description={state.setupAvailable && !otherUser && microphones.length > 0 && hint}>
+        <select className="settingsSelect windowsDevice directMicSelect" aria-label="Microphone input" aria-busy={applying}
           disabled={Boolean(route.busy) || otherUser || !state.setupAvailable || !microphones.length}
           value={shown?.id ?? ""} title={shown && endpointDisplayName(microphones, shown)}
           onChange={(event) => {
@@ -219,20 +217,20 @@ export function DirectMicPicker({ route, refresh, settings }: {
       route.busy === "InstallCable" ? <SettingsNotice icon={<RefreshCcw className="spinCcw" size={16} />}>
         <span role="status">Switching to VB-CABLE…</span>
       </SettingsNotice> : applying ? <SettingsNotice icon={<RefreshCcw className="spinCcw" size={16} />} title="Checking microphone compatibility…">
-        <span role="status">Windows audio may restart several times. SoundDeck saves the first mode that works for this mic.</span>
+        <span role="status">Windows audio may restart several times.</span>
       </SettingsNotice> : <SettingsNotice tone={issue ? "warning" : active ? "ready" : "neutral"}
         icon={issue ? <AlertCircle size={16} /> : <Radio size={16} />} title={title}
         action={canRetest ? <Action route={route} name="Repair"><RefreshCcw size={14} /> Check compatibility</Action> : refresh}>
-        {issue || (selected ? <>Choose <b>{endpointDisplayName(microphones, selected)}</b> in your other apps.
-          {sendsOff && " Both sends are off, so the mix is silent."}</>
+        {issue || (selected ? <>Choose <b>{endpointDisplayName(microphones, selected)}</b> as the microphone in your other apps.
+          {sendsOff && " Both the mic and soundboard are silent."}</>
           : !microphones.length ? "Connect a microphone, then refresh devices."
-          : "Use the same input in your call app. Setup may briefly interrupt Windows audio.")}
+          : "Use the same microphone here and in your call app.")}
       </SettingsNotice>}
       {!setupIssue && <Result route={route} inDevices />}
       <div className="directRouteHint">
-        {!route.busy && selected && state.placement && <strong>Direct · {placements[state.placement]}</strong>}
-        {state.placement === "MFX" ? "Raw or exclusive capture and disabled enhancements can bypass SoundDeck."
-          : "Exclusive mode or disabled enhancements can bypass SoundDeck."} Use hardware mute for privacy.
+        {!route.busy && selected && state.placement && <strong>{placements[state.placement]}</strong>}
+        {state.placement === "MFX" ? "Raw mode, exclusive mode or disabled audio enhancements can bypass SoundDeck."
+          : "Exclusive mode or disabled audio enhancements can bypass SoundDeck."} Use your mic’s hardware mute for privacy.
       </div>
     </>
   );
@@ -247,9 +245,9 @@ export function EchoReference({ route, settings, onChange }: {
   const id = settings.directMicReferenceId || "";
   const automatic = references.find((output) => output.communications);
   return (
-    <SettingsRow icon={<Speaker size={16} />} title="Echo reference"
-      description="Choose the speakers playing your call. SoundDeck listens to their output locally, including other apps, only to remove echo.">
-      <select className="settingsSelect windowsDevice" aria-label="Echo reference" value={id}
+    <SettingsRow icon={<Speaker size={16} />} title="Speakers for echo cancellation"
+      description="Choose the output you hear calls through. SoundDeck processes all audio on it locally, including other apps, to remove echo.">
+      <select className="settingsSelect windowsDevice" aria-label="Speakers for echo cancellation" value={id}
         onChange={(event) => onChange({ directMicReferenceId: event.currentTarget.value })}>
         <option value="">{automatic ? `Automatic · ${automatic.label}` : "Default communications output"}</option>
         {id && !references.some((output) => output.id === id) && <option value={id}>Output disconnected or unsupported</option>}
@@ -271,14 +269,14 @@ function ModeTitle({ name, selected }: { name: string; selected: boolean }) {
 function directDescription(state: WindowsAudioState, selected: boolean) {
   if (!selected) {
     return state.cableInstalled
-      ? "Use your regular microphone in calls. Switching keeps VB-CABLE installed."
-      : "Send your mix through your regular microphone. No cable required.";
+      ? "Use your regular mic in calls. VB-CABLE stays installed."
+      : "Send your mix through your regular microphone.";
   }
-  if (state.otherUser) return "Another Windows account has set up Direct on this computer.";
+  if (state.otherUser) return "Another Windows account uses Direct.";
   const microphone = state.microphones.find(mic => mic.id === state.endpointId);
   if (microphone) return <>Select <b>{endpointDisplayName(state.microphones, microphone)}</b> in your call app.</>;
-  if (state.endpointId) return "Your microphone is disconnected. Reconnect it or choose another in Devices.";
-  return "Choose a microphone in Devices, then select that same mic in your call app.";
+  if (state.endpointId) return "Reconnect your microphone or choose another in Devices.";
+  return "Choose the same microphone in Devices and your call app.";
 }
 
 export function WindowsAudioSettings({ route }: { route: WindowsRoute }) {
@@ -302,15 +300,15 @@ export function WindowsAudioSettings({ route }: { route: WindowsRoute }) {
 
   const incompleteCable = state.cableInstalled && !state.cableReady;
   const missingCable = cableSelected && !state.cableInstalled && !state.restart;
-  const cableDescription = !cableSelected && state.cableRestart ? "Restart Windows to finish the VB-CABLE change. Direct can keep working."
+  const cableDescription = !cableSelected && state.cableRestart ? "Restart Windows to finish setup. You can keep using Direct until then."
     : missingCable ? "The driver is missing. Reinstall it or switch to Direct."
     : cableSelected ? "Select CABLE Output as the microphone in your call app."
-    : "For apps that can’t hear Direct. Switching restores your original mic.";
+    : "Try this if your app can’t hear Direct. Switching restores your original mic.";
 
   return (
-    <SettingsCard title="Microphone mode" id="microphone-mode" description="Choose how apps receive your mix. SoundDeck remembers this choice across updates.">
+    <SettingsCard title="Microphone mode" id="microphone-mode">
       {manual && <SettingsRow icon={<Speaker size={16} />} title={<ModeTitle name="Manual output" selected />}
-        description="Using your saved output. Choose a mode below to replace it.">
+        description="Switching modes replaces your saved output.">
         {openDevices}
       </SettingsRow>}
       <div className="micModeGroup" role="group" aria-label="Direct">
@@ -320,8 +318,8 @@ export function WindowsAudioSettings({ route }: { route: WindowsRoute }) {
         {!cable && (state.endpointId || state.otherUser || state.armed) &&
           <SettingsRow title="Direct recovery"
             description={route.busy === "Repair" ? "Checking compatibility. Windows audio may restart several times."
-              : state.endpointId ? "Repair rechecks compatibility. Restore removes the effect for all apps."
-              : "Restore your original microphone for all apps."}>
+              : state.endpointId ? "Repair tests compatibility again. Restore removes Direct for all apps."
+              : "Restore removes Direct for all apps."}>
             {state.endpointId && <Action route={route} name="Repair">Repair</Action>}
             <Action route={route} name="Recover"><RotateCcw size={14} /> Restore original mic</Action>
           </SettingsRow>}
@@ -339,8 +337,8 @@ export function WindowsAudioSettings({ route }: { route: WindowsRoute }) {
         {state.cableInstalled &&
           <SettingsRow title="VB-CABLE driver"
             description={directSelected
-              ? "Uninstalling removes the driver for all Windows users. Direct stays selected."
-              : "Uninstalling removes the driver for all Windows users and switches SoundDeck to Direct."}>
+              ? "Removes the driver for all Windows users."
+              : "Removes the driver for all Windows users and switches SoundDeck to Direct."}>
             <Action route={route} name="RemoveCable"><Trash2 size={14} /> Uninstall VB-CABLE</Action>
           </SettingsRow>}
         {incompleteCable && !state.restart && !state.cableRestart &&
