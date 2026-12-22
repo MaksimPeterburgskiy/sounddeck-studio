@@ -11,7 +11,7 @@ A soundboard for Windows and macOS. Play clips with global hotkeys or Corsair G-
 [![Latest downloads](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FMaksimPeterburgskiy%2Fsounddeck-studio%2Fmain%2Fdocs%2Fdownloads-badge.json)](https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases/latest)
 [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 
-[Download](#download) · [Audio setup](#play-sounds-in-a-call) · [Stream Deck](streamdeck-plugin/README.md) · [Control API](docs/control-api.md)
+[Download](#download) · [Audio setup](#play-sounds-in-a-call) · [Stream Deck](streamdeck-plugin/README.md) · [Control API](docs/control-api.md) · [Feature requests](#feature-requests)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/a45f3eec-d4c5-451d-97a9-62407d88d205" />
@@ -93,6 +93,10 @@ In **Settings → Updates**, set **Update channel** to **Beta** or install a pre
 Stable installs skip betas by default. Beta installs receive new betas until a newer stable release ships. Switching back early can install an older version that can't read boards or settings saved in the beta.
 
 **On Windows**, the 0.1.27-beta.7 updater blocks 0.1.26 and earlier because they can't restore a Direct microphone. Switching to stable waits for a compatible release.
+
+## Feature requests
+
+Have an idea for SoundDeck? [Open an issue](https://github.com/MaksimPeterburgskiy/sounddeck-studio/issues/new?template=feature_request.yml) and tell us what problem it would solve and how it should work. We can't promise to take on every request.
 
 ## Development
 
