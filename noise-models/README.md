@@ -1,19 +1,24 @@
 # Microphone noise suppression
 
-The default model is DeepFilterNet 3, using libDF/Tract WASM. DPDFNet-2, DPDFNet-8, and FastEnhancer Medium use ONNX Runtime Web **1.31.1**, single-thread WASM CPU, with proxy mode disabled. All inference runs in workers. ONNX models run at full strength; DFN3 has a 6–30 dB attenuation limit or Unlimited (`100`, the default).
+All models run locally in workers. DeepFilterNet 3 (DFN3) is the default. It uses libDF/Tract WASM and supports an attenuation limit of 6–30 dB or Unlimited (`100`, the default).
 
-The worklet delays raw fallback by the model's algorithmic latency and smooths processed/fallback transitions over 5 ms. A sequence gap discards obsolete queued/in-flight outputs and resets DSP/recurrent state. Recovery waits for fresh contiguous input to fill the algorithmic delay. ORT retains its session; the bundled libDF binding has no reset export, so DFN3 recreates its native state from retained model bytes and keeps the loaded WASM and current attenuation.
+DPDFNet-2, DPDFNet-8, and FastEnhancer Medium run at full strength with ONNX Runtime Web (ORT) **1.31.1**. ORT uses single-threaded WASM on the CPU with proxy mode disabled.
+
+## Fallback and recovery
+
+The worklet delays raw audio by the model's algorithmic latency and crossfades between processed and raw audio over 5 ms. If an input sequence is missing, it discards stale queued and in-flight results, resets DSP and recurrent state, and waits for enough consecutive input to cover the delay.
+
+ORT keeps its session. The bundled libDF binding has no reset function, so DFN3 rebuilds native state from the retained model bytes. It keeps the loaded WASM and attenuation setting.
 
 ## Assets and licenses
 
-`manifest.json` pins URLs and SHA-256 checksums. `pnpm run fetch:noise-models` downloads verified files atomically; `prebuild` runs it automatically, including through `start`. Cached files are verified before reuse. The matching ORT WASM is copied from the exact pinned npm package and hash-checked. Binaries are gitignored.
+`pnpm run fetch:noise-models` checks downloaded and cached files against the URLs and SHA-256 hashes in [manifest.json](manifest.json). It copies ORT WASM from the pinned npm package, checks its hash, and writes verified assets atomically. `prebuild` runs this step for both `build` and `start`. Git ignores the binaries.
 
-Windows and macOS package the assets alongside `deepfilter/`; `after-pack.cjs` verifies them again. Vite emits the local ORT Emscripten `.mjs`. Trusted IPC requires an explicit catalog model ID. Model/runtime assets require no runtime network requests.
+Windows and macOS packages include the assets alongside `deepfilter/`. `scripts/after-pack.cjs` verifies them again. Vite emits the local ORT Emscripten `.mjs`. Trusted IPC requires an explicit model ID from the catalog. No runtime downloads are needed.
 
-- DPDFNet: Apache-2.0, `LICENSE-DPDFNet`.
-- FastEnhancer: MIT, `LICENSE-FastEnhancer`.
-- ONNX Runtime: MIT, `LICENSE-ONNX-Runtime`.
-- See `NOTICE.txt` for sources, pinned revisions, and DSP port attribution; existing DFN3 licenses remain in `deepfilter/`.
+- DPDFNet uses [Apache-2.0](LICENSE-DPDFNet).
+- FastEnhancer and ONNX Runtime use MIT licenses ([FastEnhancer](LICENSE-FastEnhancer), [ONNX Runtime](LICENSE-ONNX-Runtime)).
+- [NOTICE.txt](NOTICE.txt) lists sources, pinned revisions, and DSP port attribution. DFN3 licenses ship in `deepfilter/`.
 
 ## Delay at 48 kHz
 
@@ -23,8 +28,15 @@ Windows and macOS package the assets alongside `deepfilter/`; `after-pack.cjs` v
 | DPDFNet-2 / DPDFNet-8 | 2,400 samples / 50 ms | 40 ms | 90 ms |
 | FastEnhancer Medium | 704 samples / 14.67 ms | 26.67 ms | 41.33 ms |
 
-All models use the same latency formula: algorithmic delay plus four hops (one assembled frame and three queued sequences), excluding device buffering. Impulse measurements supply the algorithmic delays; DFN3 uses a finite attenuation limit for that measurement because Unlimited suppresses the isolated impulse.
+Total delay includes the model's algorithmic delay and four hops of buffering (one assembled frame and three queued sequences). Device buffering adds to these totals.
+
+Impulse measurements determine algorithmic delay. DFN3 needs a finite attenuation limit for this test because Unlimited suppresses the isolated impulse.
 
 ## DSP verification
 
-The TypeScript DSP port was checked against upstream DPDFNet's Python streaming reference on a five-second 48 kHz fixture, running the app's DSP and ORT WASM: 112.10 dB SNR for DPDFNet-2 and 118.97 dB for DPDFNet-8 (maximum sample error 2.98e-7 / 5.96e-7).
+The TypeScript DSP port and ORT WASM were compared with DPDFNet's Python streaming reference on a five-second, 48 kHz fixture.
+
+| Model | Signal-to-noise ratio | Maximum sample error |
+| --- | --- | --- |
+| DPDFNet-2 | 112.10 dB | 2.98e-7 |
+| DPDFNet-8 | 118.97 dB | 5.96e-7 |

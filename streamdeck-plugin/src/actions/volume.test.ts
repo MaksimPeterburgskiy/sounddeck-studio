@@ -678,7 +678,7 @@ describe("volume dials", () => {
     const { connection, dial, volumeDial } = setup();
     volumeDial.onWillAppear(event(dial)); await flush();
     expect(dial.setFeedbackLayout).not.toHaveBeenCalled();
-    expect(dial.setTitle).toHaveBeenCalledExactlyOnceWith("Mic → virtual mic");
+    expect(dial.setTitle).toHaveBeenCalledExactlyOnceWith("Mic → apps");
     expect(dial.setFeedback).toHaveBeenLastCalledWith({
       value: { value: "65%", font: { size: 24 } }, icon: expect.stringContaining("data:image/svg+xml;base64,"),
       indicator: { value: 65, range: { min: 0, max: 100 }, bar_fill_c: "#1db7a6", enabled: true },
@@ -691,7 +691,7 @@ describe("volume dials", () => {
     connection.snapshot.volumes.micVirtual.muted = true;
     connection.emit(); await flush();
     expect(dial.setFeedback.mock.lastCall![0]).toMatchObject({ value: { value: "Muted" }, indicator: { value: 32, bar_fill_c: "#8fa5a4", enabled: true } });
-    for (const [status, label] of [["offline", "Offline"], ["disabled", "Enable\nin app"], ["not-installed", "Not\ninstalled"], ["auth-error", "Re-pair"], ["protocol-mismatch", "Update\nplugin"]] as const) {
+    for (const [status, label] of [["offline", "Offline"], ["disabled", "Enable\nin app"], ["not-installed", "Open\napp"], ["auth-error", "Access\ndenied"], ["protocol-mismatch", "Update\nplugin"]] as const) {
       connection.status = status; connection.statusLabel = label; connection.emit(); await flush();
       expect(dial.setFeedback.mock.lastCall![0]).toMatchObject({ value: { value: label.replace(/\n/g, " "), font: { size: 12 } }, indicator: { value: 0, enabled: true } });
     }
@@ -751,7 +751,7 @@ describe("volume command compatibility", () => {
     volumeMute.onWillAppear(event(key)); volumeMute.onWillAppear(event(other)); await flush();
     await volumeMute.onKeyDown(event(key)); await flush();
     expect(key.setTitle).toHaveBeenLastCalledWith("Update\napp");
-    expect(other.setTitle).toHaveBeenLastCalledWith("Mic →\nVirtual");
+    expect(other.setTitle).toHaveBeenLastCalledWith("Mic →\nApps");
     volumeMute.onWillDisappear(event(key)); volumeMute.onWillDisappear(event(other));
   });
 
@@ -763,7 +763,7 @@ describe("volume command compatibility", () => {
     connection.session = {}; connection.emit();
     acknowledgements[0].resolve({ type: "result", id: "ack", ok: false, code: "unknown-command" });
     await first; await flush();
-    expect(key.setTitle).toHaveBeenLastCalledWith("Mic →\nVirtual");
+    expect(key.setTitle).toHaveBeenLastCalledWith("Mic →\nApps");
     volume.onWillDisappear(event(key));
   });
 });

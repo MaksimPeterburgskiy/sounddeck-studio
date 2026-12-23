@@ -1,14 +1,14 @@
 # External control API v1
 
-Enable **External control** in Settings. The API is off by default; no server listens while disabled. HTTP and WebSocket share port **41730**, configurable in Settings. An occupied or invalid port shows an error there. The default listener binds only to `127.0.0.1`.
+In **Settings → External control**, turn on **Enable external control** and copy the token. The server stays off until you enable it. HTTP and WebSocket share `127.0.0.1:41730` by default. Settings lets you change the port and flags invalid or occupied ports.
 
-Copy the persistent token from Settings. **Regenerate** replaces it and disconnects all WebSocket clients. Enabling **Allow connections from other devices** binds to `0.0.0.0`; HTTP and WebSocket traffic, including the token, travels unencrypted on the network.
+**Regenerate** replaces the saved token and disconnects all WebSocket clients. **Allow connections from other devices** binds to `0.0.0.0` and sends the token and commands over the network without encryption.
 
 ## Discovery file
 
-The app writes `<userData>/external-control.json` at startup and whenever external control settings change. POSIX permissions are `0600`; Windows uses the user's application-data directory and its ACLs. Tokens are separate from the sound library and board exports.
+Read `<userData>/external-control.json` to discover the server. Change settings in SoundDeck. The app writes the file at startup and whenever these settings change. POSIX permissions are `0600`. Windows uses the user's application-data ACLs. The library and board exports exclude the token.
 
-The current package's Electron application name is `sounddeck-studio`, so default locations are:
+These paths assume the Electron application name `sounddeck-studio`.
 
 | OS | File |
 | --- | --- |
@@ -26,71 +26,142 @@ The directory follows [Electron's userData application-name rules](https://www.e
   "port": 41730,
   "token": "<32 random bytes, base64url>",
   "allowLan": false,
-  "appVersion": "0.1.22",
+  "appVersion": "0.1.27-beta.7",
   "appPath": "/Applications/SoundDeck Studio.app"
 }
 ```
 
-`appPath` is the installed `.app` bundle on macOS or executable on Windows (the Electron executable in development). `host` is the bind address; when it is `0.0.0.0`, local clients connect to `127.0.0.1` and remote clients use the computer's network address. `enabled` records the preference, not listener health: a port conflict can leave an enabled installation offline. Read this file for discovery; change settings through the app.
+- `appPath` points to the macOS `.app` bundle or Windows executable. Development builds use the Electron executable.
+- `host` is the bind address. For `0.0.0.0`, connect to `127.0.0.1` locally or the computer's network address remotely.
+- `enabled` records your preference. A port conflict can still prevent startup.
 
 ## Security and limits
 
-Native clients must omit `Origin`: every HTTP request or WebSocket upgrade carrying that header is rejected, even an empty header or `null`. In local mode, `Host` must be exactly `127.0.0.1:<port>` or `localhost:<port>`. Browser pages cannot use this API.
+Use a native client. The server rejects HTTP requests and WebSocket upgrades with any `Origin` header, even an empty value or `null`. Browser pages cannot connect. In local mode, `Host` must be exactly `127.0.0.1:<port>` or `localhost:<port>`.
 
-Five failed authentication attempts with nonempty credentials from one remote address trigger a 30-second cooldown, shared across HTTP and WebSocket. Missing credentials and hello timeouts do not count toward the cooldown. Messages and HTTP bodies are limited to 64 KiB. WebSocket input must be text JSON. At most 64 WebSocket sessions, including unauthenticated sessions, are admitted. Unknown fields, commands and invalid argument types are rejected. At most 4096 unreleased presses are admitted. IDs, including press IDs, contain only letters, digits, `_` and `-`, up to 128 characters. Titles are nonempty strings up to 256 characters. No command accepts file paths.
+Five failed attempts with nonempty credentials from one address trigger a **30-second cooldown** across both transports. Missing credentials and hello timeouts don't count.
 
-Each authenticated WebSocket session admits at most **32 pending commands**. HTTP admits at most **32 pending POST commands per remote client address**, shared across connections and including requests still receiving their bodies. Additional commands return `busy` without being queued or dispatched: WebSocket replies use the command's correlation ID and leave the session open; HTTP replies use status **503** and `{ok:false,code:"busy"}`. Capacity is restored when pending work settles, including failed or cancelled commands. `sound.press` shares this limit while its command is pending; a successfully started press does not consume pending-command capacity while held. HTTP GET snapshots remain available at the limit.
+| Resource | Limit |
+| --- | --- |
+| HTTP body or incoming WebSocket message | 64 KiB. WebSocket messages must be JSON text. |
+| WebSocket sessions | 64, including unauthenticated clients |
+| Unreleased presses | 4,096 |
+| IDs, including press and command IDs | 1–128 letters, digits, `_`, or `-` |
+| Titles | 1–256 UTF-16 code units |
+| Pending WebSocket commands | 32 per authenticated session |
+| Pending HTTP POST commands | 32 per address across all connections, including requests still sending their bodies |
+
+The server rejects unknown commands, extra fields, and invalid argument types. No command accepts file paths.
+
+At capacity, the server rejects new commands immediately with `busy`. WebSocket replies include the command ID and leave the session open. HTTP returns 503 with `{"ok":false,"code":"busy"}`. GET requests still work.
+
+Completed, failed, and cancelled commands free their pending-command slots. A successful `sound.press` still counts toward the separate limit of 4,096 unreleased presses.
 
 ## WebSocket
 
-Connect to `ws://127.0.0.1:41730/` and send a valid hello within **5 seconds**:
+Connect to `ws://127.0.0.1:41730/` and send a valid `hello` within **5 seconds**.
 
 ```json
 {"type":"hello","protocol":1,"token":"YOUR_TOKEN","client":{"name":"My controller","version":"1.0"}}
 ```
 
-`protocol` must be an integer. Client name (up to 128 characters) and version (up to 64 characters) are required and appear in Settings. Strings must not contain control characters.
+Use the integer `1` for `protocol`. Settings displays the required client name (up to 128 characters) and version (up to 64). Strings cannot contain control characters.
 
-`client.distribution` is an optional additive field in protocol **1**, with allowed values `"github"` and `"marketplace"`. The Stream Deck plugin embeds this marker at build time and reports it alongside its app version:
-
-```json
-{"type":"hello","protocol":1,"token":"YOUR_TOKEN","client":{"name":"SoundDeck Stream Deck plugin","version":"0.1.22","distribution":"github"}}
-```
-
-The server retains the marker in its connected-client metadata. Older clients may omit it. SoundDeck Studio offers bundled plugin updates only for connected plugins reporting `"github"`; Marketplace clients and unknown provenance receive no app-managed update offers. A readable installed manifest can identify the version but does not establish provenance. Token authentication alone does not establish the installation source.
-
-The server replies:
+The Stream Deck plugin includes its build source in the optional `client.distribution` field. Protocol 1 accepts `"github"` or `"marketplace"`.
 
 ```json
-{"type":"welcome","protocol":1,"app":{"version":"0.1.22"},"state":{"activeBoardId":"board-a","playback":[],"library":{"activeBoardId":"board-a","boards":[]},"settings":{"micPassthrough":false,"soundboardToVirtualMic":false,"noiseSuppressionEnabled":false,"noiseSuppressionModel":"dfn3","noiseSuppressionAttenuationDb":100,"echoCancellationEnabled":false,"monitorToHeadphones":true,"hotkeysEnabled":true},"volumes":{"micVirtual":{"value":1,"muted":false},"micMonitor":{"value":1,"muted":false},"soundboardVirtual":{"value":1,"muted":false},"soundboardMonitor":{"value":1,"muted":false}}}}
+{"type":"hello","protocol":1,"token":"YOUR_TOKEN","client":{"name":"SoundDeck Stream Deck plugin","version":"0.1.27-beta.7","distribution":"github"}}
 ```
 
-A snapshot contains `activeBoardId`, `playback`, `library`, `settings` (audio toggles, noise model, and attenuation limit), and `volumes` (each bus's stored level and mute state). Library data is:
+SoundDeck stores this field with the connected client and offers bundled plugin updates only to plugins reporting `"github"`. Older clients may omit the field. Neither a valid token nor an installed manifest identifies the source.
+
+The server replies with a `welcome` message and a state snapshot.
 
 ```json
-{"activeBoardId":"board-a","boards":[{"id":"board-a","name":"Main","color":"#1db7a6","sounds":[{"id":"sound-a","title":"Airhorn","color":"#1db7a6","hasImage":true}]}]}
+{
+  "type": "welcome",
+  "protocol": 1,
+  "app": {
+    "version": "0.1.27-beta.7"
+  },
+  "state": {
+    "activeBoardId": "board-a",
+    "playback": [],
+    "library": {
+      "activeBoardId": "board-a",
+      "boards": []
+    },
+    "settings": {
+      "micPassthrough": false,
+      "soundboardToVirtualMic": false,
+      "noiseSuppressionEnabled": false,
+      "noiseSuppressionModel": "dfn3",
+      "noiseSuppressionAttenuationDb": 100,
+      "echoCancellationEnabled": false,
+      "monitorToHeadphones": true,
+      "hotkeysEnabled": true
+    },
+    "volumes": {
+      "micVirtual": {
+        "value": 1,
+        "muted": false
+      },
+      "micMonitor": {
+        "value": 1,
+        "muted": false
+      },
+      "soundboardVirtual": {
+        "value": 1,
+        "muted": false
+      },
+      "soundboardMonitor": {
+        "value": 1,
+        "muted": false
+      }
+    }
+  }
+}
 ```
 
-Send commands with a correlation ID (same character/length limits as other IDs) and an `args` object, including `{}` for commands without arguments:
+The snapshot includes the active board, playback, library, audio settings, and each bus's stored volume and mute state. A populated `library` looks like this.
+
+```json
+{
+  "activeBoardId": "board-a",
+  "boards": [
+    {
+      "id": "board-a",
+      "name": "Main",
+      "color": "#1db7a6",
+      "sounds": [
+        {
+          "id": "sound-a",
+          "title": "Airhorn",
+          "color": "#1db7a6",
+          "hasImage": true
+        }
+      ]
+    }
+  ]
+}
+```
+
+### Commands
+
+Send a correlation `id` and an `args` object with each command. Use `{}` when there are no arguments.
 
 ```json
 {"type":"command","id":"c7","command":"sound.play","args":{"soundId":"sound-a","boardId":"board-a","title":"Airhorn"}}
 ```
 
-Responses carry the same ID:
+The result echoes that ID on success or failure.
 
-```json
+```jsonl
 {"type":"result","id":"c7","ok":true}
 {"type":"result","id":"c7","ok":false,"code":"not-found"}
 ```
 
-A successful `sound.play` or `sound.press` result confirms the sound's tap/retrigger action after the latest tracked audio route configuration, including device refresh and preferred-device retries, settles, not audio completion. If no output route is enabled for the sound, it returns `unavailable`. Disconnecting cancels that client’s plays that have not started; tap voices already started continue, while held voices are released. Stops cancel earlier queued plays, while later plays remain queued. Other playback/board results acknowledge dispatch to the app. `sound.play` respects tap/retrigger behavior; `sound.press` additionally honors Hold trigger mode.
-
-Setting/volume mutations run in renderer receipt order, one at a time. Results include the values applied and saved by the renderer and wait for tracked audio configuration, including device refresh and preferred-device retries, to settle. Setting/volume commands, `sound.play`, and `sound.press` have a five-second receipt timeout: a late delivery returns `unavailable` without being applied. App commands also have a separate 60-second operation deadline measured from dispatch, including time spent queued. This deadline remains active after a disconnect, hold release, Stop, or Stop all, so cancelled, hung playback preparation still releases the per-sound queue. At the deadline the app requests cancellation and waits for the renderer's acknowledgement of the outcome; renderer loss or reset fails pending requests.
-
-Playback cancelled by a disconnect, Stop, Stop all, or its operation deadline before it starts returns `unavailable` and never starts later, even if decoding or routing eventually finishes. A Hold released before it starts is acknowledged successfully without starting a voice; hung preparation still expires at the original deadline with `unavailable`. A queued setting/volume mutation cancelled before application also returns `unavailable`. If an applied mutation's save is still unconfirmed at the deadline, the result is `unavailable`: the app preserves the in-memory change and retries through normal UI persistence. If saving succeeded but audio configuration is still pending, the result is successful with the applied values; routing may finish later. Disconnecting cancels that client’s queued mutations that have not been applied; an applied mutation continues saving and configuring audio until completion or its original deadline, even if its client disconnects.
-
-Commands that change app state return `busy` while a hotkey is being captured (except releases) and `unavailable` if the renderer is absent or still initializing, including during a reload; cached library/image queries still work.
+While SoundDeck captures a hotkey, commands that change state return `busy` except for releases. If the renderer is absent, loading, or reloading, those commands return `unavailable`. Cached library and image queries still work.
 
 | Command | Args | Result data |
 | --- | --- | --- |
@@ -102,93 +173,140 @@ Commands that change app state return `busy` while a hotkey is being captured (e
 | `board.activate` | `boardId` | — |
 | `board.cycle` | Optional `direction`: `1` (default) or `-1` | — |
 | `library.get` | `{}` | Library summary in `data` |
-| `sound.image` | `soundId` | `data: {"image":"data:image/png;base64,..."}`; `image: null` if no custom image; `payload-too-large` if encoded data exceeds 8 MiB |
+| `sound.image` | `soundId` | `data: {"image":"data:image/png;base64,..."}`. Returns `image: null` without a custom image or `payload-too-large` above 8 MiB of encoded data |
 | `setting.set` | `key`, `value` (see setting values below) | `data: {key,value}` |
 | `setting.toggle` | `key` | `data: {key,value}` |
 | `volume.set` | `bus`, `value`: number from 0 to 1 | `data: {bus,value,muted}` |
 | `volume.adjust` | `bus`, `delta`: finite number | `data: {bus,value,muted}` |
 | `volume.mute` | `bus`, optional `muted`: boolean | `data: {bus,value,muted}` |
 
-Board names and sound titles in library summaries are limited to 256 UTF-16 code units, colors to 32, and IDs to the protocol's 128-character format. A summary is also capped at 8 MiB of JSON, in library order, so it always fits a client frame; ordinary libraries never reach that cap. Capped summaries include `incomplete: true`. Clients must preserve missing stable bindings and avoid title fallback while that marker is present; the server also disables fallback for incomplete summaries. The app retains the full library.
+### Results and timeouts
 
-`sound.play` and `sound.press` resolve the sound ID first. If it is missing, an exact title match within the supplied board is used; the first matching sound in board order wins for titles shorter than 256 code units. At the 256-code-unit truncation boundary, multiple matches return `not-found` to avoid playing a different sound with the same prefix. This lets saved bindings survive a board re-import. If neither resolves, the result is `not-found`. `sound.stop` stops every voice for that ID; it does not use fallback lookup. Cycling wraps around in either direction.
+- `sound.play` and `sound.press` confirm the trigger action once audio routing settles. A successful result can arrive while audio is still playing. With no enabled output route, the result is `unavailable`. Other playback and board commands acknowledge dispatch.
+- The renderer applies setting and volume changes one at a time in receipt order. Results include saved values and normally wait for routing to settle. Routing includes device refreshes and retries for preferred devices.
+- The renderer must receive play, press, setting, and volume commands within **5 seconds**. Late commands return `unavailable` without taking effect.
 
-For a Hold sound, `sound.press` always starts a fresh voice, ignoring Retrigger while honoring Solo play. Its matching `sound.release` stops only that press's voice with the sound's fade-out; overlapping presses remain independent. A release received while queued, configuring routes, or decoding cancels the press before its voice starts. Loops sustain while held. For a Tap sound, press behaves exactly like `sound.play`, and release has no playback effect. Unknown or already released press IDs succeed without doing anything.
+App commands also have a **60-second deadline** from dispatch, including queue time. At the deadline SoundDeck requests cancellation and waits for the renderer to confirm the outcome. A renderer reset or loss fails pending requests.
 
-WebSocket press IDs belong to their session: clients may use the same ID independently, but reusing an unreleased ID within a session returns `invalid-args`. Send release on the same connection; all its unreleased presses are released when it disconnects. Disabling or reconfiguring the listener, regenerating the token, and app shutdown also release outstanding presses.
+| Situation | Outcome |
+| --- | --- |
+| Playback cancelled before starting by disconnect, stop, stop all, or timeout | `unavailable`. Playback stays cancelled even if decoding or routing finishes later. Stops leave later requests queued. |
+| Hold released before playback starts | Success without starting a voice. If preparation hangs, the original deadline still returns `unavailable` and frees the sound's queue. The same deadline remains active after a disconnect or stop. |
+| Setting or volume change cancelled before application | `unavailable`. Disconnecting cancels queued changes for that client. |
+| Change applied but save unconfirmed at deadline | `unavailable`. SoundDeck keeps the change in memory and retries the save through the usual UI path. |
+| Change saved but routing still pending at deadline | Success with the applied values. Routing may finish later. |
 
-```json
+Disconnecting leaves active Tap sounds playing and releases held sounds. Changes already applied continue saving and configuring audio until completion or their original deadline.
+
+### Library and sound lookup
+
+Summaries preserve library order and cap JSON at 8 MiB. Board names and sound titles use up to 256 UTF-16 code units, colors up to 32, and IDs follow the 128-character limit. The full library stays in SoundDeck.
+
+If you see `incomplete: true`, keep bindings for missing IDs and skip title lookup. The server also disables title fallback for incomplete summaries.
+
+1. `sound.play` and `sound.press` look up `soundId` first.
+2. If the ID is missing, the server uses the supplied `boardId` and `title` to find an exact match. This lets bindings survive a board import. The first match in board order wins. At the 256-code-unit truncation boundary, multiple matches return `not-found` to avoid playing the wrong clip.
+3. If neither lookup succeeds, the result is `not-found`.
+
+`sound.stop` stops every voice for the exact ID. `board.cycle` wraps in both directions.
+
+### Press and release
+
+Pair every `sound.press` with `sound.release`, including Tap sounds. For one-shot playback, use `sound.play`. It always uses Tap behavior.
+
+- **Tap** uses the sound's retrigger setting. Release frees the press ID and lets playback continue.
+- **Hold** starts a separate voice for each press and ignores the retrigger setting. If the sound is set to stop other sounds, it still does so. Loops continue while held. A matching release fades out only that voice. Releasing during queuing, routing, or decoding prevents playback.
+
+Send both commands on the same WebSocket. Different sessions can reuse press IDs. Reusing an unreleased ID in one session returns `invalid-args`. Unknown or already released IDs succeed without effect.
+
+`sound.stop` releases all presses for that sound. `playback.stopAll` releases every press. Disconnecting releases all presses for the session. Disabling or reconfiguring the listener, regenerating the token, or quitting SoundDeck releases outstanding presses.
+
+```jsonl
 {"type":"command","id":"down","command":"sound.press","args":{"soundId":"sound-a","pressId":"key-1"}}
 {"type":"command","id":"up","command":"sound.release","args":{"pressId":"key-1"}}
 ```
 
-Boolean setting keys are `micPassthrough`, `soundboardToVirtualMic`, `noiseSuppressionEnabled`, `echoCancellationEnabled`, `monitorToHeadphones`, and `hotkeysEnabled`. They accept `setting.set` and `setting.toggle`. `hotkeysEnabled` is the master switch for global keyboard and G-key hotkeys: while it is `false`, only the app's "Toggle hotkeys" shortcut stays active. It does not affect Control API or Stream Deck commands.
+### Settings and volume
 
-Two additional keys accept `setting.set` (or HTTP `POST /v1/settings/<key>` with `{"value": ...}`):
+Use `setting.set` or `setting.toggle` for `micPassthrough`, `soundboardToVirtualMic`, `noiseSuppressionEnabled`, `echoCancellationEnabled`, `monitorToHeadphones`, and `hotkeysEnabled`.
 
-- `noiseSuppressionModel`: `"dfn3"` (default), `"dpdfnet2"`, `"fastenhancer-m"`, or `"dpdfnet8"`.
-- `noiseSuppressionAttenuationDb`: integer 6–30, or `100` for Unlimited (default). This affects only DeepFilterNet 3; the ONNX models always run at full strength. Switching models preserves the saved attenuation value.
+When `hotkeysEnabled` is `false`, only **Toggle hotkeys** stays active among keyboard and G-key shortcuts. Stream Deck and API commands still work.
 
-Both keys appear in settings snapshots and `settings.changed` events. They cannot be toggled.
+Two settings accept only `setting.set` or HTTP `POST /v1/settings/{key}` with `{"value": ...}`. Both appear in snapshots and `settings.changed`.
 
-Volume buses map to the app's controls as follows:
+| Key | Accepted values |
+| --- | --- |
+| `noiseSuppressionModel` | `"dfn3"` (default), `"dpdfnet2"`, `"fastenhancer-m"`, `"dpdfnet8"` |
+| `noiseSuppressionAttenuationDb` | Integer 6–30 or `100` for Unlimited (default). Only DeepFilterNet 3 uses this limit. ONNX models run at full strength and preserve the saved limit. |
 
 | Bus | App control |
 | --- | --- |
-| `micVirtual` | Microphone volume sent to the virtual mic |
+| `micVirtual` | Microphone volume sent to other apps through Direct or a virtual mic |
 | `micMonitor` | Microphone volume sent to headphones |
-| `soundboardVirtual` | Soundboard volume sent to the virtual mic |
+| `soundboardVirtual` | Soundboard volume sent to other apps through Direct or a virtual mic |
 | `soundboardMonitor` | Soundboard volume sent to headphones |
 
-`volume.adjust` adds `delta` to the stored level and clamps the result to 0–1; `volume.set` rejects values outside that range. Setting or adjusting a muted bus's volume unmutes it, including a zero delta. Mute preserves the stored level and applies zero gain; `volume.mute` toggles mute when `muted` is omitted. Changes persist and update the app UI and audio routing through the same settings path as in-app controls.
+`volume.adjust` adds `delta` and clamps the level to 0–1. `volume.set` rejects out-of-range values. Both commands unmute the bus, even with a zero delta.
 
-```json
+Mute applies zero gain and preserves the stored level. Omit `muted` to toggle it. Changes persist and update the UI and routing just like in-app adjustments.
+
+```jsonl
 {"type":"command","id":"c8","command":"setting.toggle","args":{"key":"micPassthrough"}}
 {"type":"result","id":"c8","ok":true,"data":{"key":"micPassthrough","value":true}}
 {"type":"command","id":"c9","command":"volume.adjust","args":{"bus":"soundboardVirtual","delta":-0.05}}
 {"type":"result","id":"c9","ok":true,"data":{"bus":"soundboardVirtual","value":0.95,"muted":false}}
 ```
 
-Events go to every authenticated WebSocket client:
+### Events
 
-```json
+Every authenticated WebSocket client receives events.
+
+```jsonl
 {"type":"event","event":"board.changed","data":{"activeBoardId":"board-b"}}
 {"type":"event","event":"playback.changed","data":[{"soundId":"sound-a","startedAt":1700000000000,"duration":2.5,"loop":false}]}
 ```
 
 | Event | `data` |
 | --- | --- |
-| `library.changed` | Full library summary; also sent when an image changes, so clients can invalidate image caches |
+| `library.changed` | Full library summary. Image changes also trigger this event so clients can refresh cached images. |
 | `board.changed` | `{activeBoardId}` |
-| `playback.changed` | Array of `{soundId, startedAt, duration, loop}`; an empty array means playback stopped |
+| `playback.changed` | Array of `{soundId, startedAt, duration, loop}`. An empty array means playback stopped |
 | `settings.changed` | Full audio settings object, matching snapshot `settings` |
 | `volumes.changed` | Full object of the four buses, each `{value,muted}`, matching snapshot `volumes` |
 
-Audio settings and volume events are emitted whenever their values change through the API, app UI, or library load. Unchanged values do not emit duplicate events. Clients should use command correlation IDs independently of events; an event can arrive before the corresponding result.
+API calls, UI changes, and library loads emit settings and volume events only when values change. Events can arrive before results. Match results by command ID.
 
-Each playback entry represents a voice, so overlapping voices can repeat a sound ID. `startedAt` is epoch milliseconds; `duration` is effective clip length in seconds, accounting for trim, playback rate and pitch. Clients can animate progress locally without polling. Live pitch changes adjust duration and the time origin to preserve progress. Loops repeat over this duration. Fade-out tails follow the app's existing stopped-state behavior.
+Each playback entry represents one voice. Overlapping voices can share a sound ID. Use `startedAt` (epoch milliseconds) and `duration` (seconds after trimming, playback rate, and pitch adjustments) to show progress without polling. Live pitch changes adjust both fields to preserve progress. Loops repeat over that duration. Fade-out tails follow the app's stopped state.
 
 ## HTTP
 
-Every endpoint requires `Authorization: Bearer <token>`. GET responses are the snapshot/library directly. POST responses are `{ok:true}`, `{ok:true,data}` for setting/volume changes and sound presses, or `{ok:false,code}`. A successful sound press returns `{ok:true,data:{pressId}}` with a server-generated ID. JSON bodies may be omitted for commands with no body arguments. Headers and bodies have a 10-second receive deadline; a fully received command has no socket inactivity timeout while playback preparation or an audio mutation is pending, but the same 60-second operation deadline and outcome semantics described above apply. A deadline result of `unavailable` uses HTTP 503.
+Send `Authorization: Bearer <token>` with every request. GET returns the snapshot or library directly. POST returns `{ok:true}`, `{ok:true,data}` for settings, volumes, and presses, or `{ok:false,code}` for command failures. Omit the body when no arguments are required.
+
+Send headers and body within 10 seconds. Once received, commands follow the [same operation deadline](#results-and-timeouts) as WebSocket commands. There is no socket inactivity timeout while playback or audio changes are pending. A timeout with `unavailable` returns HTTP 503.
 
 | Method | Path | JSON body |
 | --- | --- | --- |
 | GET | `/v1/state` | — |
 | GET | `/v1/library` | — |
 | POST | `/v1/sounds/{id}/play` | Optional `{boardId,title}` fallback |
-| POST | `/v1/sounds/{id}/press` | Optional `{boardId,title}` fallback; returns `{ok:true,data:{pressId}}` |
+| POST | `/v1/sounds/{id}/press` | Optional `{boardId,title}` fallback. Returns `{ok:true,data:{pressId}}` |
 | POST | `/v1/presses/{pressId}/release` | `{}` |
 | POST | `/v1/sounds/{id}/stop` | `{}` |
 | POST | `/v1/stop-all` | `{}` |
 | POST | `/v1/boards/{id}/activate` | `{}` |
 | POST | `/v1/boards/cycle` | Optional `{direction:1}` or `{direction:-1}` |
-| POST | `/v1/settings/{key}` | Exactly one of `{value:true}`, `{value:false}`, or `{toggle:true}` |
+| POST | `/v1/settings/{key}` | `{value:...}` for the [setting](#settings-and-volume) or `{toggle:true}` for booleans |
 | POST | `/v1/volumes/{bus}` | Exactly one of `{value:number}`, `{delta:number}`, `{muted:true}`, `{muted:false}`, or `{toggleMute:true}` |
 
-Settings and volume bodies require exactly one field; empty bodies, extra fields, and combinations are rejected. `toggle` and `toggleMute` accept only `true`. All argument validation and result data are shared with WebSocket commands.
+Send exactly one field for settings and volumes. `toggle` and `toggleMute` accept only `true`. WebSocket validation and result types apply.
 
-Release an HTTP press using the returned ID. HTTP presses survive normal request/connection completion so release can use a separate request. An abandoned press response is released immediately. Any HTTP press left unreleased is automatically released after **5 minutes**, including its fade-out. Use WebSocket for holds longer than this or for automatic release when a controller disconnects. HTTP releases cannot release WebSocket presses, and WebSocket releases cannot release HTTP presses.
+Use the server-generated `pressId` to release a press in a separate HTTP request. Closing the connection after receiving the response keeps the press active. Abandoning the response releases it immediately.
+
+HTTP presses expire after **5 minutes**. Hold sounds fade out on release. Use WebSocket for longer holds or to release keys on disconnect. Release each press over the same transport that started it.
+
+### Examples
+
+Replace `sound-a` and `board-a` with IDs from your library.
 
 ```sh
 TOKEN='paste-token-from-settings'
@@ -220,7 +338,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/jso
 
 ## Errors and versioning
 
-Session/HTTP errors use `{type:"error",code,message,protocol:1}`; WebSocket command failures use the correlated `result` shape. Failed authentication, malformed session messages, handshake timeout and version mismatch close the WebSocket. Invalid command arguments return a failed result and leave an authenticated session open.
+Session and HTTP errors use `{type:"error",code,message,protocol:1}`. Authentication failure, malformed session messages, handshake timeout, and protocol mismatch close the WebSocket. Command failures return a `result` with the original ID. Invalid arguments leave the session open.
 
 | Code | Meaning / HTTP status |
 | --- | --- |
@@ -233,9 +351,11 @@ Session/HTTP errors use `{type:"error",code,message,protocol:1}`; WebSocket comm
 | `invalid-args` | Invalid command arguments or HTTP JSON / 400 |
 | `unknown-command` | Command not recognized |
 | `not-found` | Sound, board or endpoint missing / 404 |
-| `payload-too-large` | Body exceeds 64 KiB / 413; oversized incoming WS frames close with code 1009; `sound.image` data exceeds 8 MiB (session stays open) |
-| `busy` | Hotkey capture active, session capacity reached, or pending command limit reached / 503 |
-| `unavailable` | Renderer unavailable or still initializing / 503 |
+| `payload-too-large` | Body exceeds 64 KiB / 413. Oversized WebSocket frames close with code 1009. A `sound.image` response over 8 MiB leaves the session open. |
+| `busy` | Hotkey capture active or limit reached for sessions, unreleased presses, or pending commands / 503 |
+| `unavailable` | Renderer unavailable, no output route, cancellation, or timeout / 503 |
 | `internal-error` | Command could not be dispatched / 500 |
 
-There is **no stability promise**. Additive changes retain the integer protocol number; breaking changes bump it. The server supports exactly one version. A hello with a different integer protocol is rejected before validating that version's fields or credentials, without counting an authentication failure. A mismatch includes the server's `protocol` so a client can report which side needs updating. HTTP paths carry the same version (`/v1`). Shared TypeScript definitions live in `src/lib/controlProtocol.ts` and have no Electron or React dependency.
+The API can change. Additions keep the same integer protocol number. Breaking changes increment it. The server supports one version at a time, also shown in HTTP paths (`/v1`).
+
+A mismatched integer in `hello` returns the server's `protocol` before field or credential validation. It doesn't count as a failed login. The [shared TypeScript definitions](../src/lib/controlProtocol.ts) have no Electron or React dependencies.

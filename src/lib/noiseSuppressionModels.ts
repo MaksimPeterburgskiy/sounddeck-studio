@@ -2,10 +2,10 @@ import type { AudioSettings } from "../types";
 
 // Algorithmic delays measured offline (see noise-models/README.md); exclude worklet framing.
 export const NOISE_SUPPRESSION_MODELS = [
-  { id: "dpdfnet8", name: "DPDFNet-8", quality: 4, cpu: 4, hint: "Strongest; may clip whispers", frameLength: 480, latencySamples: 2400 },
-  { id: "dpdfnet2", name: "DPDFNet-2", quality: 3, cpu: 2, hint: "Strong on snaps & typing", frameLength: 480, latencySamples: 2400 },
-  { id: "fastenhancer-m", name: "FastEnhancer Medium", quality: 2, cpu: 3, hint: "Gentlest on quiet voices", frameLength: 320, latencySamples: 704 },
-  { id: "dfn3", name: "DeepFilterNet 3", quality: 1, cpu: 1, hint: "Lightest on CPU", frameLength: 480, latencySamples: 1440 }
+  { id: "dpdfnet8", name: "DPDFNet-8", quality: 4, cpu: 4, hint: "Removes the most noise but may mute whispers", frameLength: 480, latencySamples: 2400 },
+  { id: "dpdfnet2", name: "DPDFNet-2", quality: 3, cpu: 2, hint: "Reduces keyboard clicks and snaps", frameLength: 480, latencySamples: 2400 },
+  { id: "fastenhancer-m", name: "FastEnhancer Medium", quality: 2, cpu: 3, hint: "Preserves quiet speech", frameLength: 320, latencySamples: 704 },
+  { id: "dfn3", name: "DeepFilterNet 3", quality: 1, cpu: 1, hint: "Uses the least CPU", frameLength: 480, latencySamples: 1440 }
 ] as const;
 
 export type NoiseSuppressionModelId = (typeof NOISE_SUPPRESSION_MODELS)[number]["id"];

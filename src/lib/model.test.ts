@@ -89,7 +89,7 @@ describe("model helpers", () => {
     expect(normalized.boards[0].sounds[0].retriggerMode).toBe("restart");
     expect(normalizeRetriggerMode("stop")).toBe("stop");
     expect(normalizeRetriggerMode(undefined, "overlap")).toBe("overlap");
-    expect(retriggerModeLabel("stop")).toBe("Play / stop toggle");
+    expect(retriggerModeLabel("stop")).toBe("Stop");
   });
 
   it("migrates missing mute flags and normalizes saved flags without changing volumes", () => {

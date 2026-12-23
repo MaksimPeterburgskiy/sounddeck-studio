@@ -41,7 +41,6 @@ import {
   Upload,
   Volume2,
   VolumeX,
-  Wand2,
   X,
   Zap
 } from "lucide-react";
@@ -133,7 +132,7 @@ function App() {
   const [dropActive, setDropActive] = useState(false);
   const [draggingSoundId, setDraggingSoundId] = useState<string>("");
   const [dragOverBoardId, setDragOverBoardId] = useState<string>("");
-  const [lastMessage, setMessage] = useState<string | { audio: string }>("Ready");
+  const [lastMessage, setMessage] = useState<string | { audio: string }>("");
   const gridRef = useRef<HTMLDivElement>(null);
   const padRectsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
   const flipAnimsRef = useRef<Map<string, Animation>>(new Map());
@@ -186,6 +185,9 @@ function App() {
   const deviceStatusRef = useRef<AudioDeviceStatus>(defaultAudioDeviceStatus);
   const previousMicrophoneDeviceStatusRef = useRef<AudioDeviceStatus["microphone"] | null>(null);
   const previousMonitorDeviceStatusRef = useRef<AudioDeviceStatus["monitor"] | null>(null);
+
+  // Keep feedback on the screen where the action happened.
+  useEffect(() => setMessage(""), [view]);
 
   useEffect(() => {
     void window.sounddeck.getVersion().then(setAppVersion).catch(() => undefined);
@@ -454,7 +456,7 @@ function App() {
       microphoneDeviceStatus.state === "fallback" &&
       (previous.state !== "fallback" || previous.requestedDeviceId !== microphoneDeviceStatus.requestedDeviceId)
     ) {
-      setMessage(`Couldn't open ${preferredMicrophoneLabel}. Using ${activeMicrophoneLabel} for now.`);
+      setMessage(`Couldn't open ${preferredMicrophoneLabel}. Using ${activeMicrophoneLabel}.`);
     } else if (
       microphoneDeviceStatus.state === "selected" &&
       wasRecoverable &&
@@ -466,7 +468,7 @@ function App() {
       microphoneDeviceStatus.state === "unavailable" &&
       (previous.state !== "unavailable" || previous.requestedDeviceId !== microphoneDeviceStatus.requestedDeviceId)
     ) {
-      setMessage("No microphone could be opened. Check your input devices.");
+      setMessage("Can't open the microphone. Check Devices.");
     }
 
     if (microphoneDeviceStatus.state !== "closed" || !wasRecoverable) {
@@ -486,7 +488,7 @@ function App() {
       monitorDeviceStatus.state === "fallback" &&
       (previous.state !== "fallback" || previous.requestedDeviceId !== monitorDeviceStatus.requestedDeviceId)
     ) {
-      setMessage(`Couldn't switch to ${preferredMonitorLabel}. Playing through ${activeMonitorLabel} for now.`);
+      setMessage(`Couldn't use ${preferredMonitorLabel}. Playing through ${activeMonitorLabel}.`);
     } else if (
       monitorDeviceStatus.state === "selected" &&
       wasRecoverable &&
@@ -498,7 +500,7 @@ function App() {
       monitorDeviceStatus.state === "unavailable" &&
       (previous.state !== "unavailable" || previous.requestedDeviceId !== monitorDeviceStatus.requestedDeviceId)
     ) {
-      setMessage("Could not switch the headphones output. Check your output devices.");
+      setMessage("Can't switch outputs. Check Devices.");
     }
 
     previousMonitorDeviceStatusRef.current = monitorDeviceStatus;
@@ -511,7 +513,6 @@ function App() {
       virtualOutputDeviceId: recommendedVirtualAudio.outputDeviceId,
       virtualBackend: recommendedVirtualAudio.backend as VirtualBackend
     });
-    setMessage(`Selected ${recommendedVirtualAudio.outputLabel} for the virtual mic route`);
   }, [direct, hasLibrary, managedBackup, virtualOutputMode, virtualOutputDeviceId, virtualBackend, recommendedVirtualAudio]);
 
   useEffect(() => {
@@ -653,16 +654,6 @@ function App() {
     void window.sounddeck.getCapabilities().then(setCapabilities).catch(() => undefined);
   }, []);
 
-  // One status message for every way the switch can flip: sidebar, Hotkeys page, toggle shortcut, Control API.
-  const hotkeysEnabled = library?.settings.hotkeysEnabled;
-  const previousHotkeysEnabled = useRef(hotkeysEnabled);
-  useEffect(() => {
-    const previous = previousHotkeysEnabled.current;
-    previousHotkeysEnabled.current = hotkeysEnabled;
-    if (previous === undefined || hotkeysEnabled === undefined || previous === hotkeysEnabled) return;
-    setMessage(hotkeysEnabled ? "Hotkeys on" : "Hotkeys off");
-  }, [hotkeysEnabled]);
-
   const corsairConnected = corsairState === "connected";
   useEffect(() => {
     // Reordering doesn't change bindings; skip re-registration during a drag
@@ -677,10 +668,10 @@ function App() {
       if (cancellation?.aborted) return { ok: false, code: "unavailable" };
       if (started === null) return { ok: true };
       if (!started) {
-        setMessage(`No output route enabled for ${sound.title}`);
+        setMessage(`No output for ${sound.title}. Check Devices.`);
         return { ok: false, code: "unavailable" };
       }
-      setMessage(started === true ? `Stopped ${sound.title}` : `Triggered ${sound.title}`);
+      setMessage(started === true ? `Stopped ${sound.title}` : `Played ${sound.title}`);
       if (started === true) return { ok: true };
       if (!sound.duration || !sound.waveform) {
         void engineRef.current?.preload(sound).then((buffer) => {
@@ -690,7 +681,7 @@ function App() {
       return { ok: true };
     } catch (error) {
       if (cancellation?.aborted) return { ok: false, code: "unavailable" };
-      setMessage(`Could not play ${sound.title}`);
+      setMessage(`Couldn't play ${sound.title}`);
       console.error(error);
       return { ok: false, code: "internal-error" };
     }
@@ -811,16 +802,16 @@ function App() {
     }));
   }
 
-  function addImportedSounds(results: MediaImportResult[], emptyMessage: string) {
+  function addImportedSounds(results: MediaImportResult[]) {
     if (!activeBoard) return;
     const successful = results.filter((result) => result.ok);
     const defaultRetriggerMode = library?.settings.defaultRetriggerMode ?? "stop";
     const imported = successful.map((result, index) => soundFromImport(result, activeBoard.sounds.length + index, "both", defaultRetriggerMode)).filter(Boolean) as SoundSlot[];
+    if (!imported.length) return;
     updateLibrary((current) => ({
       ...current,
       boards: current.boards.map((board) => board.id === activeBoard.id ? { ...board, sounds: [...board.sounds, ...imported], updatedAt: now() } : board)
     }));
-    setMessage(imported.length ? `Imported ${imported.length} sound${imported.length === 1 ? "" : "s"}` : emptyMessage);
     for (const sound of imported) {
       engineRef.current?.preload(sound).then((buffer) => updateSound(sound.id, { duration: buffer.duration, waveform: makeWaveform(buffer) })).catch(() => undefined);
     }
@@ -829,22 +820,33 @@ function App() {
   async function importFiles(files: File[]) {
     const paths = files.map((file) => window.sounddeck.getPathForFile(file)).filter(Boolean);
     if (!paths.length) return;
-    addImportedSounds(await window.sounddeck.importMedia(paths), "No supported audio files found");
+    const results = await window.sounddeck.importMedia(paths);
+    addImportedSounds(results);
+    const skipped = results.filter(result => !result.ok);
+    if (!skipped.length) setMessage(results.length ? "" : "No audio files found");
+    else if (skipped.every(result => result.reason === "unsupported-format")) {
+      setMessage(`Skipped ${skipped.length} unsupported file${skipped.length === 1 ? "" : "s"}`);
+    } else {
+      setMessage(`Couldn't import ${skipped.length} file${skipped.length === 1 ? "" : "s"}`);
+    }
   }
 
   async function importUrls(urls: string[]) {
-    setMessage(`Importing ${urls.length} URL${urls.length === 1 ? "" : "s"}...`);
     const results = await window.sounddeck.downloadMedia(urls);
-    addImportedSounds(results, "No downloadable audio found");
+    // The dialog lists any failed URLs.
+    setMessage("");
+    addImportedSounds(results);
     return results;
   }
 
   function selectBoard(boardId: string) {
+    setMessage("");
     updateLibrary((current) => ({ ...current, activeBoardId: boardId }));
     setView("board");
   }
 
   function addBoard() {
+    setMessage("");
     updateLibrary((current) => {
       const board = makeBoard(current.boards.length + 1);
       return { ...current, activeBoardId: board.id, boards: [...current.boards, board] };
@@ -1143,7 +1145,7 @@ function App() {
   async function restoreBoard() {
     const result = await window.sounddeck.importBoard();
     if (!result.ok || !result.board) {
-      if (!result.canceled) setMessage("Could not read that board file");
+      if (!result.canceled) setMessage("Couldn't read the board file");
       return;
     }
     const imported = normalizeLibrary({ ...library!, boards: [result.board], activeBoardId: result.board.id }).boards[0];
@@ -1159,7 +1161,7 @@ function App() {
     }));
     setSelectedSoundId("");
     setEditingClipId("");
-    setMessage(`Imported "${imported.name}" onto this board`);
+    setMessage(activeBoard?.name === imported.name ? `Restored ${imported.name}` : `Replaced board with ${imported.name}`);
   }
 
   function changeSettings(patch: Partial<SoundLibrary["settings"]>) {
@@ -1213,7 +1215,7 @@ function App() {
     setAudioSetup(action);
     setAudioNotice(null);
     // An earlier route's success message must not outlive a new setup attempt.
-    setMessage("Ready");
+    setMessage("");
     const finish = beginAudioConfiguration(audioConfigurationRef);
     try {
       const result = await window.sounddeck.changeWindowsAudio(action, id);
@@ -1260,13 +1262,13 @@ function App() {
     if (!library) return;
     const total = library.boards.reduce((count, board) => count + board.sounds.length, 0);
     if (!total) {
-      setMessage("No sounds to update yet");
+      setMessage("No sounds to update");
       return;
     }
     const label = retriggerModeLabel(mode);
     const confirmed = window.confirm(
-      `Set retrigger to "${label}" on all ${total} sound${total === 1 ? "" : "s"}?\n\n` +
-      "This changes every sound on every board and replaces any per-sound retrigger choice."
+      `Set “On second press” to “${label}” for ${total} sound${total === 1 ? "" : "s"}?\n\n` +
+      "This replaces individual settings on every board."
     );
     if (!confirmed) return;
     const timestamp = now();
@@ -1281,7 +1283,7 @@ function App() {
         };
       })
     }));
-    setMessage(`Retrigger set to "${label}" on ${total} sound${total === 1 ? "" : "s"}`);
+    setMessage(`Updated ${total} sound${total === 1 ? "" : "s"}`);
   }
 
   async function changeUpdateChannel(channel: UpdateChannel) {
@@ -1291,7 +1293,7 @@ function App() {
     if (channel === "stable" && effective === "beta") {
       const confirmed = window.confirm(
         "Switch back to stable updates?\n\n" +
-        "The app may downgrade to the current stable version, and boards or settings saved by a newer beta may not load cleanly in an older build."
+        "SoundDeck may install an older version that can't read boards or settings saved in the beta."
       );
       if (!confirmed) return;
     }
@@ -1312,16 +1314,9 @@ function App() {
       if (requestToken !== startupSettingsRequestTokenRef.current) return;
       setStartupSettings(next);
       setStartupUpdateStatus(next.ok ? "idle" : "error");
-      if (next.ok) {
-        setMessage(enabled
-          ? hideOnStartup
-            ? "SoundDeck will start hidden when you sign in"
-            : "SoundDeck will open when you sign in"
-          : "SoundDeck will stay closed at sign-in");
-      }
     } catch {
       if (requestToken !== startupSettingsRequestTokenRef.current) return;
-      setStartupSettings({ ...previous, reason: "Could not update startup settings." });
+      setStartupSettings(previous);
       setStartupUpdateStatus("error");
     }
   }
@@ -1330,12 +1325,18 @@ function App() {
     return (
       <main className="app">
         <TitleBar status={engineStatus} />
-        <div className="boot">Loading SoundDeck Studio...</div>
+        <div className="boot">Loading…</div>
       </main>
     );
   }
 
   const canCheckForUpdates = capabilities?.updateChecksSupported === true;
+  const sendOutput = direct ? "Direct mic" : virtualOutputMode === "manual" ? "saved output" : "virtual mic";
+  const soundOutputs = {
+    monitor: "Headphones",
+    virtual: sendOutput[0].toUpperCase() + sendOutput.slice(1),
+    both: `Headphones + ${sendOutput}`
+  };
   const directIssue = direct && (windowsAudio?.otherUser || windowsAudio?.message ||
     (windowsAudio?.endpointId && directStatus?.endpointId === windowsAudio.endpointId &&
       (directStatus.message || directStatus.state === "unavailable" || directStatus.state === "reconnecting")));
@@ -1361,17 +1362,21 @@ function App() {
 
       <aside className="sidebar">
         <div className="sideLabel">Boards</div>
-        <nav className="boards">
+        <nav className="boards" aria-label="Boards">
           {library.boards.map((board) => (
             <div
               key={board.id}
               data-board-id={board.id}
               className={`${board.id === activeBoard.id ? "boardButton active" : "boardButton"}${dragOverBoardId === board.id && board.id !== activeBoard.id ? " dropTarget" : ""}`}
               role="button"
+              aria-current={view === "board" && board.id === activeBoard.id ? "page" : undefined}
+              aria-label={board.name}
               tabIndex={0}
               onClick={() => selectBoard(board.id)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") selectBoard(board.id);
+                if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
+                event.preventDefault();
+                selectBoard(board.id);
               }}
             >
               <span className="dot" style={{ background: board.color }} />
@@ -1394,10 +1399,8 @@ function App() {
         </nav>
         <button className="wideButton" onClick={addBoard}><Plus size={16} /> New board</button>
         <div className="sideNav">
-          <button className={view === "board" ? "active" : ""} onClick={() => setView("board")}><Wand2 size={18} /> Board</button>
           <button className={view === "recorder" ? "active" : ""} onClick={() => setView("recorder")}><Mic size={18} /> Recorder</button>
           <div className="sideNavDivider" />
-          <div className="sideNavLabel">Global settings</div>
           <button className={view === "devices" ? "active" : ""} onClick={() => setView("devices")}
             aria-label="Devices" title={micHint ? directStatus?.message || micHint : undefined}>
             <Headphones size={18} /> Devices
@@ -1439,42 +1442,44 @@ function App() {
       <section className="workspace">
         <header className="topbar">
           {isGlobalView ? (
-            <div className="topbarTitleBlock">
-              <div className="boardTitle"><h1>{globalViewTitle}</h1></div>
-              <p className="topbarMeta">Global settings · applies to every board · {message}</p>
-            </div>
+            <>
+              <h1>{globalViewTitle}</h1>
+              {message && <p className="topbarMeta" role="status">{message}</p>}
+            </>
           ) : (
             <>
               <div className="topbarTitleBlock">
                 <BoardTitle key={activeBoard.id} name={activeBoard.name} onRename={(name) => updateBoard(activeBoard.id, { name })} />
-                <p className="topbarMeta">{activeBoard.sounds.length} sounds · {message}</p>
+                <p className="topbarMeta" title={message || undefined}>
+                  {activeBoard.sounds.length} {activeBoard.sounds.length === 1 ? "sound" : "sounds"}
+                  {message && <span role="status"> · {message}</span>}
+                </p>
               </div>
               {view === "board" && (
-                <div className="boardHotkeyControl" title="Global hotkey that switches to this board">
+                <div className="boardHotkeyControl" title="Switch to this board from any app">
                   <Keyboard size={15} />
-                  <span>Switch key</span>
-                  <HotkeyCapture value={activeBoard.switchHotkey || ""} onChange={(switchHotkey) => updateBoard(activeBoard.id, { switchHotkey })} />
+                  <HotkeyCapture action={`Switch to ${activeBoard.name}`} placeholder="Set board hotkey" value={activeBoard.switchHotkey || ""} onChange={(switchHotkey) => updateBoard(activeBoard.id, { switchHotkey })} />
                 </div>
               )}
             </>
           )}
           {view === "board" && (
             <div className="topActions">
-              <button onClick={() => void window.sounddeck.revealLibrary()}><FolderOpen size={16} /> Library</button>
-              <button title="Import audio from a web URL" onClick={() => setUrlImportOpen(true)}><Link size={16} /> Import URL</button>
-              <button title={`Save "${activeBoard.name}" with its sounds to a file`} onClick={() => void window.sounddeck.exportBoard(activeBoard)}><Upload size={16} /> Export</button>
-              <button title="Replace this board with an exported board file" onClick={() => void restoreBoard()}><Download size={16} /> Import</button>
+              <button title="Open the library folder" onClick={() => void window.sounddeck.revealLibrary()}><FolderOpen size={16} /> Library</button>
+              <button onClick={() => setUrlImportOpen(true)}><Link size={16} /> Import from URL</button>
+              <button title={`Save ${activeBoard.name} and its sounds to a .sdboard file`} onClick={() => void window.sounddeck.exportBoard(activeBoard)}><Upload size={16} /> Export board</button>
+              <button title={`Import a .sdboard file to replace ${activeBoard.name} and its sounds`} onClick={() => void restoreBoard()}><Download size={16} /> Import board</button>
             </div>
           )}
         </header>
 
         {view === "board" && (
           <div className={library.settings.hotkeysEnabled ? "boardView" : "boardView hotkeysPaused"}>
-            <div className={dropActive ? "dropZone active" : "dropZone"}>
+            <div className={dropActive ? "dropZone active" : "dropZone"} data-empty={!activeBoard.sounds.length || undefined}>
               <Upload size={19} />
-              <span>Drop audio here</span>
+              <span>Drop audio files here</span>
               <label>
-                Browse
+                Browse files
                 <input type="file" multiple accept=".wav,.mp3,.ogg,.flac,.m4a,.aac,.webm,audio/*" onChange={(event) => void importFiles(Array.from(event.currentTarget.files || []))} />
               </label>
             </div>
@@ -1483,6 +1488,7 @@ function App() {
                 <SoundPad
                   key={sound.id}
                   sound={sound}
+                  outputLabel={soundOutputs[sound.outputTarget]}
                   engine={engineRef.current}
                   selected={selectedSoundId === sound.id}
                   playing={playingIds.includes(sound.id)}
@@ -1499,9 +1505,8 @@ function App() {
                   onGrabStart={(event) => startPadDrag(sound.id, event)}
                 />
               ))}
-              {!activeBoard.sounds.length && <div className="empty">Drop sounds to build this board.</div>}
             </div>
-            {selectedSound && <SoundEditor sound={selectedSound} hotkeyTapFallback={hotkeyFallsBackToTap(selectedSound.hotkey, hotkeyResults, capabilities?.hotkeys)} onChange={(patch) => updateSound(selectedSound.id, patch)} onClose={() => setSelectedSoundId("")} />}
+            {selectedSound && <SoundEditor sound={selectedSound} outputLabels={soundOutputs} hotkeyTapFallback={hotkeyFallsBackToTap(selectedSound.hotkey, hotkeyResults, capabilities?.hotkeys)} onChange={(patch) => updateSound(selectedSound.id, patch)} onClose={() => setSelectedSoundId("")} />}
             {editingClipSound && (
               <ClipEditor
                 sound={editingClipSound}
@@ -1617,19 +1622,19 @@ function UrlImportModal({ onClose, onImport }: { onClose: () => void; onImport: 
     event.preventDefault();
     if (!parsedUrls.length || busy) return;
     setBusy(true);
-    setStatus("Importing audio...");
+    setStatus("");
     setResults([]);
     try {
       const imported = await onImport(parsedUrls);
       setResults(imported);
       const importedCount = imported.filter((result) => result.ok).length;
       const failedCount = imported.filter((result) => !result.ok).length;
-      setStatus(importedCount
-        ? `Imported ${importedCount} sound${importedCount === 1 ? "" : "s"}${failedCount ? `, ${failedCount} failed` : ""}.`
-        : "No sounds were imported.");
+      if (importedCount && failedCount) setStatus(`${importedCount} imported, ${failedCount} failed.`);
+      if (!imported.length) setStatus("No audio found.");
       if (importedCount && !failedCount) onClose();
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "Import failed.");
+      console.error("URL import failed", error);
+      setStatus("Couldn't download audio. Try again.");
     } finally {
       setBusy(false);
     }
@@ -1639,11 +1644,11 @@ function UrlImportModal({ onClose, onImport }: { onClose: () => void; onImport: 
     <div className="modalOverlay" role="presentation">
       <form className="urlImportDialog" onSubmit={submit}>
         <header>
-          <strong>Import URL</strong>
+          <strong>Import from URL</strong>
           <button type="button" onClick={onClose} disabled={busy} aria-label="Close URL import"><X size={16} /></button>
         </header>
         <label>
-          URLs
+          One URL per line
           <textarea
             value={urls}
             disabled={busy}
@@ -1653,11 +1658,11 @@ function UrlImportModal({ onClose, onImport }: { onClose: () => void; onImport: 
           />
         </label>
         <div className="urlImportFooter">
-          <span>{status || "One URL per line."}</span>
-          <button type="submit" disabled={!parsedUrls.length || busy}><Download size={16} /> {busy ? "Importing" : "Import"}</button>
+          <span role="status">{status}</span>
+          <button type="submit" disabled={!parsedUrls.length || busy}><Download size={16} /> {busy ? "Importing…" : "Import"}</button>
         </div>
         {failures.length > 0 && (
-          <div className="urlImportErrors">
+          <div className="urlImportErrors" role="alert">
             {failures.map((result) => (
               <p key={`${result.sourceUrl || result.sourcePath}-${result.reason}`}>{result.sourceUrl || result.sourcePath}: {result.reason}</p>
             ))}
@@ -1685,9 +1690,8 @@ function UpdateToast({ status, onInstall, onDismiss }: { status: Extract<UpdateS
         ) : (
           <>
             <strong>Update {status.version} ready</strong>
-            <small>Restarts and installs automatically.</small>
             <div className="updateToastActions">
-              <button className="updatePrimary" onClick={onInstall}>Restart to Update</button>
+              <button className="updatePrimary" onClick={onInstall}>Restart to update</button>
               <button className="updateLater" onClick={onDismiss}>Later</button>
             </div>
           </>
@@ -1723,6 +1727,7 @@ function BoardTitle({ name, onRename }: { name: string; onRename: (name: string)
       <input
         ref={inputRef}
         className="boardTitleInput"
+        aria-label="Board name"
         style={{ width: `${Math.min(Math.max(draft.length + 3, 12), 42)}ch` }}
         value={draft}
         onChange={(event) => setDraft(event.target.value)}
@@ -1758,6 +1763,7 @@ function BoardTitle({ name, onRename }: { name: string; onRename: (name: string)
 
 function SoundPad(props: {
   sound: SoundSlot;
+  outputLabel: string;
   engine: AudioEngine | null;
   selected: boolean;
   playing: boolean;
@@ -1816,8 +1822,8 @@ function SoundPad(props: {
     >
       <div
         className="padDrag"
-        title="Drag to reorder, or onto a board to move it"
-        aria-label="Drag to reorder, or onto a board to move it"
+        title="Drag to reorder or move to another board"
+        aria-label="Drag to reorder or move to another board"
         onPointerDown={props.onGrabStart}
       >
         <GripVertical size={15} />
@@ -1874,14 +1880,14 @@ function SoundPad(props: {
           </button>
         )}
         <button title="Edit clip" onClick={props.onEditClip}><Scissors size={15} /></button>
-        <button title="Loop" className={sound.loop ? "toggled" : ""} onClick={() => props.onChange({ loop: !sound.loop })}>∞</button>
-        <button title="Settings" onClick={props.onSelect}><Settings size={15} /></button>
-        <button title="Delete" onClick={props.onDelete}><Trash2 size={15} /></button>
+        <button title="Loop" aria-label="Loop" aria-pressed={sound.loop} className={sound.loop ? "toggled" : ""} onClick={() => props.onChange({ loop: !sound.loop })}>∞</button>
+        <button title="Edit sound" onClick={props.onSelect}><Settings size={15} /></button>
+        <button title="Delete sound" onClick={props.onDelete}><Trash2 size={15} /></button>
       </div>
       <div className="padMeta">
         <PadHotkey value={sound.hotkey} problem={props.hotkeyProblem} onChange={(hotkey) => props.onChange({ hotkey })} />
         <span className="padVolume"><Volume2 size={11} /> {Math.round(sound.volume * 100)}%</span>
-        <span className="padOutput">{sound.outputTarget}</span>
+        <span className="padOutput" title={props.outputLabel}>{sound.outputTarget === "both" ? "Both" : props.outputLabel}</span>
       </div>
     </article>
   );
@@ -1961,11 +1967,12 @@ function PadHotkey({ value, problem, onChange }: { value: string; problem: boole
   return (
     <button
       className={`padHotkey${capturing ? " capturing" : ""}${problem ? " problem" : ""}`}
-      title={capturing ? "Press a key combo, Escape to cancel" : "Click to set hotkey"}
+      title={capturing ? "Press Esc to cancel" : value ? "Change hotkey" : "Set hotkey"}
+      aria-label={!capturing && !value ? "Set hotkey" : undefined}
       onPointerDown={(event) => event.stopPropagation()}
       onClick={start}
     >
-      {capturing ? (preview ? formatAccelerator(preview) : "Press keys...") : value ? formatAccelerator(value) : "No hotkey"}
+      {capturing ? (preview ? formatAccelerator(preview) : "Press keys…") : value ? formatAccelerator(value) : "Hotkey"}
     </button>
   );
 }
@@ -2024,11 +2031,19 @@ function Playhead({ engine, soundId, duration, active }: { engine: AudioEngine |
   return <div className="playhead" ref={lineRef} />;
 }
 
-function VolumeControl({ label, value, muted, disabled, onChange, onToggleMute }: { label: string; value: number; muted?: boolean; disabled?: boolean; onChange: (value: number) => void; onToggleMute?: () => void }) {
+function VolumeControl({ label, value, muted, disabled, onChange, onToggleMute, muteTarget = label }: {
+  label: string;
+  value: number;
+  muted?: boolean;
+  disabled?: boolean;
+  onChange: (value: number) => void;
+  onToggleMute?: () => void;
+  muteTarget?: string;
+}) {
   return (
     <div className={`volumeRow${onToggleMute ? " volumeRowWithMute" : ""}`}>
       {onToggleMute && (
-        <button type="button" className="settingsButton" aria-label={`Mute ${label}`} title={`${muted ? "Unmute" : "Mute"} ${label}`} aria-pressed={muted} disabled={disabled} onClick={onToggleMute}>
+        <button type="button" className="settingsButton" aria-label={`Mute ${muteTarget}`} title={`${muted ? "Unmute" : "Mute"} ${muteTarget}`} aria-pressed={muted} disabled={disabled} onClick={onToggleMute}>
           {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
         </button>
       )}
@@ -2059,7 +2074,13 @@ function VolumeField({ label, value, onChange }: { label: string; value: number;
   );
 }
 
-function SoundEditor({ sound, hotkeyTapFallback, onChange, onClose }: { sound: SoundSlot; hotkeyTapFallback: boolean; onChange: (patch: Partial<SoundSlot>) => void; onClose: () => void }) {
+function SoundEditor({ sound, outputLabels, hotkeyTapFallback, onChange, onClose }: {
+  sound: SoundSlot;
+  outputLabels: Record<SoundSlot["outputTarget"], string>;
+  hotkeyTapFallback: boolean;
+  onChange: (patch: Partial<SoundSlot>) => void;
+  onClose: () => void;
+}) {
   const imageInputRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLElement>(null);
 
@@ -2082,14 +2103,14 @@ function SoundEditor({ sound, hotkeyTapFallback, onChange, onClose }: { sound: S
 
   return (
     <aside className="inspector" ref={panelRef}>
-      <header><strong>Edit sound</strong><button onClick={onClose}><X size={16} /></button></header>
+      <header><strong>Edit sound</strong><button onClick={onClose} aria-label="Close sound editor"><X size={16} /></button></header>
       <label>Title<input value={sound.title} onChange={(event) => onChange({ title: event.target.value })} /></label>
       <label>Color<input type="color" value={sound.color} onChange={(event) => onChange({ color: event.target.value })} /></label>
-      <div className="iconField">
+      <div className="inspectorField">
         <span>Icon</span>
         <div className="iconImageRow">
           <PadIcon sound={sound} />
-          <button onClick={() => imageInputRef.current?.click()}><ImageIcon size={15} /> {sound.image ? "Replace image" : "Use image"}</button>
+          <button onClick={() => imageInputRef.current?.click()}><ImageIcon size={15} /> {sound.image ? "Replace" : "Choose image"}</button>
           {sound.image && <button onClick={() => onChange({ image: undefined })}><X size={15} /> Remove</button>}
           <input
             ref={imageInputRef}
@@ -2104,16 +2125,24 @@ function SoundEditor({ sound, hotkeyTapFallback, onChange, onClose }: { sound: S
         </div>
       </div>
       <VolumeField label="Volume" value={sound.volume} onChange={(volume) => onChange({ volume })} />
-      <label>Fade in ms<input type="number" min="0" value={sound.fadeInMs} onChange={(event) => onChange({ fadeInMs: Number(event.target.value) })} /></label>
-      <label>Fade out ms<input type="number" min="0" value={sound.fadeOutMs} onChange={(event) => onChange({ fadeOutMs: Number(event.target.value) })} /></label>
-      <label>Output<select value={sound.outputTarget} onChange={(event) => onChange({ outputTarget: event.target.value as SoundSlot["outputTarget"] })}><option value="both">Headphones + virtual mic</option><option value="monitor">Headphones</option><option value="virtual">Virtual mic</option></select></label>
-      <label>Trigger<select value={sound.triggerMode} onChange={(event) => onChange({ triggerMode: event.target.value as SoundSlot["triggerMode"] })}><option value="tap">Tap</option><option value="hold">Hold</option></select></label>
-      <label>Retrigger<select disabled={sound.triggerMode === "hold"} value={sound.retriggerMode} onChange={(event) => onChange({ retriggerMode: event.target.value as SoundSlot["retriggerMode"] })}>{RETRIGGER_MODES.map((mode) => <option key={mode.value} value={mode.value}>{mode.label}</option>)}</select></label>
-      {sound.triggerMode === "hold" && <p className="inspectorHint">Hold always starts fresh on press and stops on release.</p>}
+      <label>Fade in (ms)<input type="number" min="0" value={sound.fadeInMs} onChange={(event) => onChange({ fadeInMs: Number(event.target.value) })} /></label>
+      <label>Fade out (ms)<input type="number" min="0" value={sound.fadeOutMs} onChange={(event) => onChange({ fadeOutMs: Number(event.target.value) })} /></label>
+      <label>Play through
+        <select value={sound.outputTarget} onChange={(event) => onChange({ outputTarget: event.target.value as SoundSlot["outputTarget"] })}>
+          <option value="both">{outputLabels.both}</option>
+          <option value="monitor">{outputLabels.monitor}</option>
+          <option value="virtual">{outputLabels.virtual}</option>
+        </select>
+      </label>
+      <label>Playback mode<select value={sound.triggerMode} onChange={(event) => onChange({ triggerMode: event.target.value as SoundSlot["triggerMode"] })}><option value="tap">Tap to play</option><option value="hold">Hold to play</option></select></label>
+      <label>On second press<select disabled={sound.triggerMode === "hold"} value={sound.retriggerMode} onChange={(event) => onChange({ retriggerMode: event.target.value as SoundSlot["retriggerMode"] })}>{RETRIGGER_MODES.map((mode) => <option key={mode.value} value={mode.value}>{mode.label}</option>)}</select></label>
       <label className="check"><input type="checkbox" checked={sound.loop} onChange={(event) => onChange({ loop: event.target.checked })} /> Loop</label>
-      <label className="check"><input type="checkbox" checked={sound.soloPlay} onChange={(event) => onChange({ soloPlay: event.target.checked })} /> Stop other sounds when played</label>
-      <HotkeyCapture value={sound.hotkey} onChange={(hotkey) => onChange({ hotkey })} />
-      {sound.triggerMode === "hold" && hotkeyTapFallback && <p className="inspectorHint">This hotkey cannot report release, so it plays as Tap.</p>}
+      <label className="check"><input type="checkbox" checked={sound.soloPlay} onChange={(event) => onChange({ soloPlay: event.target.checked })} /> Stop other sounds when this plays</label>
+      <div className="inspectorField">
+        <span>Hotkey</span>
+        <HotkeyCapture action={sound.title} value={sound.hotkey} placeholder="Assign hotkey" onChange={(hotkey) => onChange({ hotkey })} />
+      </div>
+      {sound.triggerMode === "hold" && hotkeyTapFallback && <p className="inspectorHint">This hotkey plays on tap. Releasing it won't stop the sound.</p>}
     </aside>
   );
 }
@@ -2291,7 +2320,7 @@ function LiveEffectsEditor({ effects, onChange }: { effects?: SoundEffects; onCh
       <header>
         <div>
           <strong>Live effects</strong>
-          <span>{effectsActive ? chips.join(" · ") : "No live effects"}</span>
+          {effectsActive && <span>{chips.join(" · ")}</span>}
         </div>
         <button onClick={() => void spinReset(() => onChange(getDefaultSoundEffects()))} disabled={!effectsChanged}><RefreshCcw size={14} className={resetting ? "spinCcw" : ""} /> Reset effects</button>
       </header>
@@ -2340,6 +2369,16 @@ function LiveEffectsEditor({ effects, onChange }: { effects?: SoundEffects; onCh
       </div>
     </section>
   );
+}
+
+function clipCutError(reason?: string) {
+  switch (reason) {
+    case "app-is-shutting-down": return "SoundDeck is closing. Try again after reopening it.";
+    case "outside-media-root": return "You can only cut files in the SoundDeck library.";
+    case "ffmpeg-unavailable": return "SoundDeck needs FFmpeg to cut clips. Try reinstalling SoundDeck.";
+    case "unsupported-extension": return "SoundDeck can't cut this file type.";
+    default: return reason || "Couldn't cut this clip.";
+  }
 }
 
 function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
@@ -2523,7 +2562,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
     try {
       const result = await window.sounddeck.cropMedia({ mediaPath: sound.mediaPath, ext: sound.ext, startSec: start, endSec: end, rate, sampleRate: buffer?.sampleRate });
       if (!result.ok || !result.mediaPath) {
-        setCropError(result.reason || "Could not cut clip.");
+        setCropError(clipCutError(result.reason));
         setCropping(false);
         return;
       }
@@ -2534,7 +2573,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
       } catch {
         engine.invalidate(result.mediaPath);
         await window.sounddeck.deleteMedia(result.mediaPath).catch(() => undefined);
-        setCropError("The cut file could not be read; your original clip was kept.");
+        setCropError("Couldn't read the new clip. Your original is unchanged.");
         setCropping(false);
         return;
       }
@@ -2557,7 +2596,8 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
       }
       onClose();
     } catch (error) {
-      setCropError(error instanceof Error ? error.message : "Could not cut clip.");
+      console.error("Clip cut failed", error);
+      setCropError("Couldn't cut this clip.");
       setCropping(false);
     }
   }
@@ -2589,9 +2629,9 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
         <header>
           <strong>Clip editor</strong>
           <span className="clipTitle">{sound.title}</span>
-          <button onClick={onClose}><X size={16} /></button>
+          <button onClick={onClose} aria-label="Close clip editor"><X size={16} /></button>
         </header>
-        {loadError && <p className="clipError">Could not load audio for this clip.</p>}
+        {loadError && <p className="clipError">Couldn't load this clip.</p>}
         <div className={`clipTrack${buffer ? "" : " loading"}`} ref={trackRef} onPointerDown={scrub}>
           <div className="clipWave">
             {(peaks.length ? peaks : Array.from({ length: 120 }, () => 0.2)).map((peak, index, all) => {
@@ -2618,7 +2658,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
             {previewState === "playing" ? <Pause size={15} /> : <Play size={15} />}{previewState === "playing" ? "Pause" : previewState === "paused" ? "Resume" : "Play"}
           </button>
           <button onClick={restartPreview} disabled={!duration}><RotateCcw size={15} /> Restart</button>
-          <button onClick={() => void spinReset(() => onChange({ trimStartSec: 0, trimEndSec: undefined, playbackRate: 1 }))} disabled={!edited}><RefreshCcw size={15} className={resetting ? "spinCcw" : ""} /> Reset</button>
+          <button onClick={() => void spinReset(() => onChange({ trimStartSec: 0, trimEndSec: undefined, playbackRate: 1 }))} disabled={!edited}><RefreshCcw size={15} className={resetting ? "spinCcw" : ""} /> Reset trim and speed</button>
           <button className="clipDone" onClick={openDone} disabled={!duration}><Save size={15} /> Done</button>
         </div>
       </div>
@@ -2629,10 +2669,10 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
               <strong>Finish editing</strong>
               <button onClick={() => setShowDone(false)} disabled={cropping} aria-label="Close"><X size={16} /></button>
             </header>
-            <p>Keep the original file and remember trim, speed, and live effects, or cut the file down on disk to bake only trim and speed? Live effects stay editable on this pad.</p>
+            <p>Both options save your edits. Cutting permanently applies trim and speed to the audio. Live effects stay editable.</p>
             {cropError && <p className="clipError">{cropError}</p>}
             <div className="clipDoneActions">
-              <button onClick={onClose} disabled={cropping}>Save timestamps</button>
+              <button onClick={onClose} disabled={cropping}>Keep original</button>
               <button className="danger" onClick={() => void cutPermanently()} disabled={cropping}>
                 <Scissors size={15} /> {cropping ? "Cutting…" : "Cut clip permanently"}
               </button>
@@ -2759,7 +2799,7 @@ function ExternalControlSettings() {
     void window.sounddeck.getControlSettings().then((next) => {
       receive(next);
       if (mounted) setPort(String(next.port));
-    }).catch(() => { if (mounted) setIssue("Could not load external control settings."); });
+    }).catch(() => { if (mounted) setIssue("Couldn't load external control settings."); });
     return () => { mounted = false; unsubscribe(); };
   }, []);
 
@@ -2769,7 +2809,7 @@ function ExternalControlSettings() {
       const next = await window.sounddeck.setControlSettings(patch);
       setStatus(next);
     } catch {
-      setIssue("Could not save external control settings.");
+      setIssue("Couldn't save external control settings.");
     }
   }
 
@@ -2788,7 +2828,7 @@ function ExternalControlSettings() {
       await navigator.clipboard.writeText(status.token);
       setCopied(true);
     } catch {
-      setIssue("Could not copy the token.");
+      setIssue("Couldn't copy the token.");
     }
   }
 
@@ -2798,43 +2838,43 @@ function ExternalControlSettings() {
     try {
       setStatus(await window.sounddeck.regenerateControlToken());
     } catch {
-      setIssue("Could not regenerate the token.");
+      setIssue("Couldn't regenerate the token.");
     }
   }
 
   const portError = portIssue || status.error?.message;
   return (
-    <SettingsCard title="External control" description="Control SoundDeck from other apps and scripts.">
-      <SettingsRow icon={<Gamepad2 size={16} />} title="Stream Deck plugin" description="Install the bundled plugin, then add its actions in Stream Deck." issue={pluginIssue && <span role="alert">{pluginIssue}</span>}>
-        <button className="settingsButton" disabled={openingPlugin} onClick={() => void openPlugin()}>Install Stream Deck plugin</button>
+    <SettingsCard title="External control">
+      <SettingsRow icon={<Radio size={16} />} title="Enable external control" description="Lets Stream Deck and other apps with your token control SoundDeck." issue={issue && <span role="alert">{issue}</span>}>
+        {status.enabled && <StatusBadge state={status.listening ? "active" : "unavailable"}>{status.listening ? "Listening" : "Offline"}</StatusBadge>}
+        <Switch label="Enable external control" checked={status.enabled} onChange={(enabled) => void apply({ enabled })} />
+      </SettingsRow>
+      <SettingsRow icon={<Gamepad2 size={16} />} title="Stream Deck" issue={pluginIssue && <span role="alert">{pluginIssue}</span>}>
+        <button className="settingsButton" disabled={openingPlugin} onClick={() => void openPlugin()}>Install plugin</button>
       </SettingsRow>
       {pluginStatus?.updateAvailable && dismissedPluginVersion !== pluginStatus.bundledVersion && (
         <SettingsNotice tone="ready" icon={<Download size={16} />} title="Stream Deck plugin update available" action={<>
           <button className="settingsButton" disabled={openingPlugin} onClick={() => void openPlugin()}>Update plugin</button>
           <button className="settingsButton" onClick={dismissPluginNotice}>Dismiss</button>
         </>}>
-          Stream Deck may ask you to confirm. Older versions may require removing the old plugin first.
+          If Stream Deck can't update the plugin, remove the old version first.
         </SettingsNotice>
       )}
-      <SettingsRow icon={<Radio size={16} />} title="Enable external control" description="Allow clients with your token to play sounds and switch boards." issue={issue && <span role="alert">{issue}</span>}>
-        <StatusBadge state={status.listening ? "active" : status.error ? "unavailable" : "idle"}>{status.listening ? "Listening" : status.enabled ? "Offline" : "Off"}</StatusBadge>
-        <Switch label="Enable external control" checked={status.enabled} onChange={(enabled) => void apply({ enabled })} />
-      </SettingsRow>
-      <SettingsRow title="Port" description="Applied when you leave the field." issue={portError && <span id="control-port-error" role="alert">{portError}</span>}>
+      <SettingsRow title="Port" issue={portError && <span id="control-port-error" role="alert">{portError}</span>}>
         <input className="controlPort" type="number" min={1} max={65535} step={1} aria-label="External control port" aria-invalid={Boolean(portError)} aria-describedby={portError ? "control-port-error" : undefined} value={port} onChange={(event) => { setPort(event.target.value); setPortIssue(""); }} onBlur={applyPort} />
       </SettingsRow>
-      <SettingsRow icon={<ShieldCheck size={16} />} title="Token" description="Regenerate to disconnect clients and replace their access token.">
+      <SettingsRow icon={<ShieldCheck size={16} />} title="Access token" description="Regenerating the token disconnects all clients.">
         <button className="settingsButton" onClick={() => void copyToken()}>{copied ? "Copied" : "Copy"}</button>
         <button className="settingsButton" onClick={() => void regenerateToken()}>Regenerate</button>
       </SettingsRow>
-      <SettingsRow title="Allow connections from other devices" description="The token travels unencrypted on your local network.">
+      <SettingsRow title="Allow connections from other devices" description="This sends your token over the network without encryption.">
         <Switch label="Allow connections from other devices" checked={status.allowLan} onChange={(allowLan) => void apply({ allowLan })} />
       </SettingsRow>
-      <SettingsRow title="Connected clients">
+      {status.enabled && <SettingsRow title="Connected clients">
         <div className="controlClients">
-          {status.clients.length ? status.clients.map((client, index) => <span key={`${client.name}:${index}`}>{client.name} <small>{client.version}</small></span>) : <span>No clients connected</span>}
+          {status.clients.length ? status.clients.map((client, index) => <span key={`${client.name}:${index}`}>{client.name} <small>{client.version}</small></span>) : <span>None</span>}
         </div>
-      </SettingsRow>
+      </SettingsRow>}
     </SettingsCard>
   );
 }
@@ -2859,32 +2899,28 @@ function SettingsPanel({ windowsRoute, settings, soundCount, startupSettings, st
   const startupNeedsApproval = startupSettings.status === "requires-approval" || startupSettings.status === "not-approved";
   const hiddenStartupDisabled = disabled || startupNeedsApproval;
   const retriggerMode = settings.defaultRetriggerMode;
-  const retriggerCopy = RETRIGGER_MODES.find((mode) => mode.value === retriggerMode)?.description ?? "";
   const startupCopy = !startupSupported
     ? startupSettings.reason === "portable-build"
-      ? "Not available in portable Windows builds."
-      : "Available on macOS and Windows builds."
-    : startupUpdateStatus === "saving"
-    ? "Saving..."
-    : startupUpdateStatus === "error" || startupSettings.reason
-      ? startupSettings.reason || "Could not update startup preference."
-      : startupNeedsApproval
-        ? "Enabled, but your system still needs to approve it."
-        : "Launch SoundDeck automatically when you sign in.";
-  const hiddenStartupCopy = startupNeedsApproval
-    ? "Approve startup launch first."
-    : "Sign-in launches stay in the tray instead of opening the window.";
+      ? "Install SoundDeck to open it at sign-in."
+      : "Available on Windows and macOS."
+    : startupUpdateStatus === "saving" ? "Saving…"
+    : startupUpdateStatus === "error" ? "Couldn't save startup settings."
+    : startupSettings.reason ? "Couldn't read startup settings."
+    : startupNeedsApproval
+      ? capabilities?.platform === "darwin"
+        ? "Allow SoundDeck to open at login in System Settings."
+        : "Allow SoundDeck in Windows Settings → Apps → Startup."
+      : undefined;
   return (
     <div className="settingsPanel">
-      <SettingsCard title="Sounds" description="Defaults for sounds you import or record. Existing sounds keep their own settings unless you apply the default to all.">
+      <SettingsCard title="New sounds">
         <SettingsRow
           icon={<Repeat size={16} />}
-          title="Default retrigger"
-          description={<>What happens when a sound is triggered while it is already playing. {retriggerCopy}</>}
+          title="On second press"
         >
           <select
             className="settingsSelect"
-            aria-label="Default retrigger"
+            aria-label="On second press"
             value={retriggerMode}
             onChange={(event) => onChangeSettings({ defaultRetriggerMode: event.target.value as RetriggerMode })}
           >
@@ -2894,10 +2930,10 @@ function SettingsPanel({ windowsRoute, settings, soundCount, startupSettings, st
             type="button"
             className="settingsButton"
             disabled={!soundCount}
-            title={soundCount ? `Set retrigger on all ${soundCount} sound${soundCount === 1 ? "" : "s"}` : "No sounds yet"}
+            title={soundCount ? "Apply to every sound on every board" : "No sounds to update"}
             onClick={() => onApplyRetriggerToAll(retriggerMode)}
           >
-            Apply to all
+            Apply to all sounds
           </button>
         </SettingsRow>
       </SettingsCard>
@@ -2906,23 +2942,21 @@ function SettingsPanel({ windowsRoute, settings, soundCount, startupSettings, st
 
       <ExternalControlSettings />
 
-      <SettingsCard title="Startup" description="Control how SoundDeck behaves when you sign in to your computer.">
-        <SettingsRow icon={<Power size={16} />} title="Run on start" description={startupCopy} disabled={disabled}>
-          <Switch label="Run on start" checked={startupSettings.enabled} disabled={disabled} onChange={(enabled) => onChangeStartup(enabled)} />
+      <SettingsCard title="Startup">
+        <SettingsRow icon={<Power size={16} />} title="Open at sign-in" description={startupCopy} disabled={disabled}>
+          <Switch label="Open at sign-in" checked={startupSettings.enabled} disabled={disabled} onChange={(enabled) => onChangeStartup(enabled)} />
         </SettingsRow>
-        <SettingsRow icon={hideOnStartup ? <EyeOff size={16} /> : <Eye size={16} />} title="Start hidden" description={hiddenStartupCopy} disabled={hiddenStartupDisabled}>
-          <Switch label="Start hidden" checked={hideOnStartup} disabled={hiddenStartupDisabled} onChange={(hidden) => onChangeStartup(startupSettings.enabled, hidden)} />
+        <SettingsRow icon={hideOnStartup ? <EyeOff size={16} /> : <Eye size={16} />} title="Start hidden at sign-in" disabled={hiddenStartupDisabled}>
+          <Switch label="Start hidden at sign-in" checked={hideOnStartup} disabled={hiddenStartupDisabled} onChange={(hidden) => onChangeStartup(startupSettings.enabled, hidden)} />
         </SettingsRow>
       </SettingsCard>
 
       {capabilities?.updateChecksSupported && effectiveChannel && (
-        <SettingsCard title="Updates" description="Choose which releases SoundDeck installs.">
+        <SettingsCard title="Updates">
           <SettingsRow
             icon={effectiveChannel === "beta" ? <FlaskConical size={16} /> : <ShieldCheck size={16} />}
             title="Update channel"
-            description={effectiveChannel === "beta"
-              ? "Nightly builds from development. Newer features, rougher edges. Switching back to stable may downgrade the app."
-              : "Tested releases only."}
+            description={effectiveChannel === "beta" && "Switching to Stable may install an older version."}
           >
             <SegmentedRadioGroup
               label="Update channel"
@@ -3114,7 +3148,7 @@ function MicFilterChain({ settings, processingStatus, engine, onChange }: {
       <div className="micChainHead">
         <div className="micChainTitle">
           <strong>Filter chain</strong>
-          <small>{processingStatus.filterChain === "standby" ? "Filters run whenever your mic is in use." : "Runs top to bottom. Drag to reorder."}</small>
+          {chain.length > 1 && <small>Filters run from top to bottom. Drag to reorder.</small>}
         </div>
         <span className="micChainChip" data-active={activeCount > 0}>{chipText}</span>
         <HoldToBypassButton engine={engine} disabled={!canBypass} />
@@ -3125,18 +3159,18 @@ function MicFilterChain({ settings, processingStatus, engine, onChange }: {
       </div>
       {processingStatus.filterChain === "unavailable" && (
         <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="Filters couldn't start">
-          Your mic is going out unfiltered. Switch a filter off and on again to retry.
+          Your mic is unfiltered. Turn a filter off and back on to retry.
         </SettingsNotice>
       )}
       <ol className="micFilterList" ref={listRef} data-dragging={drag ? "true" : undefined}>
         <li className="micFilter">
-          <span className="micFilterIndex" title="Echo cancellation runs while the mic is captured, before every other filter."><Lock size={12} /></span>
+          <span className="micFilterIndex" title="Echo cancellation always runs first"><Lock size={12} /></span>
           <span />
           <div className="micFilterCard" data-pinned="true" data-enabled={settings.echoCancellationEnabled && echoSupported}>
             <span className="micLed" />
             <div className="micFilterName">
               <strong>Echo cancellation</strong>
-              <small>{nativeEcho ? "WebRTC · before voice filters" : echoSupported ? "Capture stage · always first" : "Not supported on this system"}</small>
+              {!echoSupported && <small>Unavailable on this device</small>}
             </div>
             {settings.echoCancellationEnabled && echoSupported && <StatusBadge state={processingStatus.echoCancellation}>{echoStatus}</StatusBadge>}
             <Switch label="Echo cancellation" checked={settings.echoCancellationEnabled} disabled={!echoSupported} onChange={(echoCancellationEnabled) => onChange({ echoCancellationEnabled })} />
@@ -3290,7 +3324,7 @@ function HoldToBypassButton({ engine, disabled }: { engine: AudioEngine | null; 
       data-held={held ? "true" : undefined}
       aria-pressed={held}
       disabled={disabled}
-      title={disabled ? "Turn on Monitor microphone and at least one filter to compare by ear." : "Hold to hear your raw mic in your headphones. Others keep hearing the filtered mic."}
+      title={disabled ? "Turn on a mic filter and make sure you can hear yourself in headphones." : "Only your headphones bypass the filters. Other apps still hear the filtered mic."}
       onPointerDown={(event) => {
         if (event.button !== 0) return;
         capturePointer(event.currentTarget, event.pointerId);
@@ -3310,7 +3344,7 @@ function HoldToBypassButton({ engine, disabled }: { engine: AudioEngine | null; 
       }}
       onBlur={() => setBypass(false)}
     >
-      <Ear size={14} /> {held ? "Hearing raw mic" : "Hold to bypass"}
+      <Ear size={14} /> {held ? "Hearing unfiltered mic" : "Hold to hear unfiltered mic"}
     </button>
   );
 }
@@ -3436,16 +3470,16 @@ function MicFilterEditor({ entry, settings, noiseSuppressionStatus, onChange, on
           {settings.noiseSuppressionModel === "dfn3" ? (
             <>
               <label className="micSlider noiseAttenuationSlider">
-                <span>Max cut</span>
+                <span>Max reduction</span>
                 <input type="range" min={0} max={NOISE_SUPPRESSION_LIMIT_STOPS.length - 1} step={1}
                   value={NOISE_SUPPRESSION_LIMIT_STOPS.indexOf(settings.noiseSuppressionAttenuationDb)}
                   aria-valuetext={formatNoiseSuppressionLimit(settings.noiseSuppressionAttenuationDb)}
                   onChange={(event) => onChange({ noiseSuppressionAttenuationDb: NOISE_SUPPRESSION_LIMIT_STOPS[Number(event.target.value)] })} />
                 <output>{formatNoiseSuppressionLimit(settings.noiseSuppressionAttenuationDb)}</output>
               </label>
-              <p className="micEditorNote">Higher limits remove more noise but can thin your voice.</p>
+              <p className="micEditorNote">Higher settings cut more noise but can make your voice sound thin.</p>
             </>
-          ) : <p className="micEditorNote">Runs at full strength — no limit to set.</p>}
+          ) : <p className="micEditorNote">Only DeepFilterNet 3 has an adjustable limit.</p>}
         </div>
         <MicEditorFooter onReset={() => onChange({ noiseSuppressionModel: "dfn3", noiseSuppressionAttenuationDb: NOISE_SUPPRESSION_UNLIMITED_DB })} onClose={onClose} />
       </>
@@ -3651,6 +3685,29 @@ function MicTransferGraph({ floorDb, thresholdDb, curve }: { floorDb: number; th
   );
 }
 
+function DeviceSwitch({ icon, description, ...control }: React.ComponentProps<typeof Switch> & {
+  icon: React.ReactNode;
+  description?: React.ReactNode;
+}) {
+  return (
+    <SettingsRow icon={icon} title={control.label} description={description} disabled={control.disabled}>
+      <Switch {...control} />
+    </SettingsRow>
+  );
+}
+
+function DeviceVolume({ source, destination, ...control }: Omit<React.ComponentProps<typeof VolumeControl>, "label" | "muteTarget"> & {
+  source: "Mic" | "Soundboard";
+  destination: "in apps" | "in headphones" | "on saved output";
+}) {
+  const label = `${source} volume ${destination}`;
+  return (
+    <SettingsRow icon={<Volume2 size={16} />} title={label} disabled={control.disabled}>
+      <VolumeControl label={label} muteTarget={`${source.toLowerCase()} ${destination}`} {...control} />
+    </SettingsRow>
+  );
+}
+
 function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevices, defaultInputLabel, defaultOutputLabel, virtualOutputLabel, waitingForRecorder, platform, candidate, processingStatus, deviceStatus, preferredMicrophoneLabel, activeMicrophoneLabel, preferredMonitorLabel, activeMonitorLabel, onRefresh, onChange }: {
   windowsRoute: WindowsRoute | null;
   library: SoundLibrary;
@@ -3674,10 +3731,13 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
 }) {
   const settings = library.settings;
   const direct = isDirectMic(settings) && windowsRoute;
+  const manual = settings.virtualOutputMode === "manual";
+  const sendTo = direct ? "apps" : manual ? "saved output" : "virtual mic";
+  const volumeDestination = manual ? "on saved output" : "in apps";
   const managedCable = !direct && settings.virtualOutputMode === "managed" && windowsRoute?.state.backend === "windows-vbcable";
   const localInput = direct && !settings.directMicEndpointId;
+  const microphoneLabel = localInput ? "Mic for recording and monitoring" : "Microphone input";
   const [refreshing, spinRefresh] = useIconSpin();
-  const [repairing, spinRepair] = useIconSpin();
   const defaultInputOption = defaultInputLabel ? `System default (${defaultInputLabel})` : "System default";
   const defaultOutputOption = defaultOutputLabel ? `System default (${defaultOutputLabel})` : "System default";
   const defaultOutputIsVirtual = Boolean(
@@ -3697,11 +3757,11 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
     ? vbCableCaptureName(device.label) === expectedCableInput || device.label.trim().toLowerCase() === expectedCableInput.toLowerCase()
     : route.inputPattern.test(device.label));
   const routeReady = Boolean(candidate && settings.virtualOutputDeviceId === candidate.outputDeviceId && pairedInputVisible);
-  const outputSelected = Boolean(candidate && settings.virtualOutputDeviceId === candidate.outputDeviceId);
+  const outputSelected = candidate && settings.virtualOutputDeviceId === candidate.outputDeviceId;
   const routeStatus = routeReady && candidate
-    ? `${candidate.outputLabel} selected. Target apps should use ${candidate.expectedInputLabel}.`
+    ? <>Choose <b>{candidate.expectedInputLabel}</b> as the microphone in your other apps.</>
     : outputSelected
-      ? `${candidate?.outputLabel || route.title} is selected, but ${candidate?.expectedInputLabel || route.inputLabel} is not visible as an input yet.`
+      ? `Can't find ${candidate.expectedInputLabel} in your inputs. Check your audio settings, then refresh.`
       : route.missing;
   const handleMicrophoneChange = (event: React.ChangeEvent<HTMLSelectElement>) => {
     const microphoneDeviceId = normalizeSelectableDeviceId(event.currentTarget.value);
@@ -3726,22 +3786,20 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
   );
   return (
     <div className="settingsPanel">
-      <SettingsCard title={direct ? "Direct microphone" : "Virtual mic"} description={direct
-        ? "Send your voice and soundboard through the microphone you use in calls."
-        : "Send your voice, the soundboard, or both to a virtual microphone that other apps can pick up."}>
+      <SettingsCard title={direct ? "Direct microphone" : manual ? "Manual output" : "Virtual mic"}>
         {direct ? <DirectMicPicker route={direct} refresh={refreshButton} settings={settings} /> :
-          windowsRoute?.manual ? <SettingsNotice title="Manual output" tone={virtualOutputLabel ? "ready" : "warning"}
+          manual ? <SettingsNotice tone={virtualOutputLabel ? "ready" : "warning"}
             icon={<Radio size={16} />} action={refreshButton}>
-            {virtualOutputLabel ? `Sending to ${virtualOutputLabel}.` : "The saved output is unavailable."}
+            {virtualOutputLabel ? <>Using <b>{virtualOutputLabel}</b></> : "The saved output is unavailable."}
           </SettingsNotice> : <SettingsNotice
           tone={routeReady ? "ready" : "warning"}
           icon={routeReady ? <Radio size={16} /> : <AlertCircle size={16} />}
-          title={route.title}
+          title={routeReady ? undefined : route.title}
           action={
             <>
               {refreshButton}
-              {!routeReady && route.repairUrl && (
-                <button type="button" className="settingsButton" onClick={() => void spinRepair(() => window.sounddeck.openExternal(route.repairUrl!))}><RefreshCcw size={14} className={repairing ? "spinCcw" : ""} /> Repair audio driver</button>
+              {!routeReady && route.downloadsUrl && (
+                <button type="button" className="settingsButton" onClick={() => void window.sounddeck.openExternal(route.downloadsUrl)}><Download size={14} /> View downloads</button>
               )}
             </>
           }
@@ -3749,36 +3807,32 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
           {routeStatus}
         </SettingsNotice>}
         {windowsRoute?.state.setupAvailable && (managedCable || windowsRoute.manual) && <SettingsRow icon={<ArrowRightLeft size={16} />} title="Microphone mode"
-          description={windowsRoute.manual ? "You’re using a manual output." : "VB-CABLE is selected. You can switch to Direct without uninstalling the driver."}>
+          description={!windowsRoute.manual && "Switching to Direct keeps VB-CABLE installed."}>
           <button type="button" className="settingsButton" onClick={windowsRoute.goToSettings}>Change mode</button>
         </SettingsRow>}
-        <SettingsRow icon={<Mic size={16} />} title={direct ? "Send microphone" : "Microphone to virtual mic"} description={direct
-          ? "For clips only, turn this off and keep your mic unmuted in Windows."
-          : waitingForRecorder
-          ? "Ready. Your mic stays idle until an app starts listening to the virtual mic."
-          : "Send your voice through the virtual mic."}>
-          <Switch label={direct ? "Send microphone" : "Microphone to virtual mic"} checked={settings.micPassthrough} onChange={(micPassthrough) => onChange({ micPassthrough })} />
-        </SettingsRow>
+        <DeviceSwitch icon={<Mic size={16} />} label={`Send microphone to ${sendTo}`}
+          description={direct
+            ? settings.soundboardToVirtualMic && !settings.micPassthrough && "Keep your mic unmuted in Windows so apps can hear the soundboard."
+            : waitingForRecorder && "No app is listening to the virtual mic."}
+          checked={settings.micPassthrough} onChange={(micPassthrough) => onChange({ micPassthrough })} />
         {platform === "win32" && (
-          <SettingsRow icon={<Mic size={16} />} title="Keep microphone always on" description={direct ? "Keep voice processing ready between calls. This can prevent automatic sleep." : "Turn this on if an app can't hear you (such as some ASIO or kernel-streaming apps). Keeps Windows from sleeping automatically while SoundDeck is running."} disabled={!settings.micPassthrough}>
-            <Switch label="Keep microphone always on" checked={settings.micPassthroughAlwaysOn} disabled={!settings.micPassthrough} onChange={(micPassthroughAlwaysOn) => onChange({ micPassthroughAlwaysOn })} />
-          </SettingsRow>
+          <DeviceSwitch icon={<Mic size={16} />} label="Keep microphone on between calls"
+            description={direct ? "This can prevent Windows from sleeping." : "Try this if an app can't hear you. It can prevent Windows from sleeping."}
+            checked={settings.micPassthroughAlwaysOn} disabled={!settings.micPassthrough} onChange={(micPassthroughAlwaysOn) => onChange({ micPassthroughAlwaysOn })} />
         )}
-        <SettingsRow icon={<Volume2 size={16} />} title="Mic volume" description={direct ? "How loud your voice is in calls." : "How loud your voice is in the virtual mic."} disabled={!settings.micPassthrough}>
-          <VolumeControl label="Mic volume (virtual mic)" value={settings.micVirtualVolume} muted={settings.micVirtualMuted} onToggleMute={() => onChange({ micVirtualMuted: !settings.micVirtualMuted })} disabled={!settings.micPassthrough} onChange={(micVirtualVolume) => onChange({ micVirtualVolume, micVirtualMuted: false })} />
-        </SettingsRow>
-        <SettingsRow icon={<AudioLines size={16} />} title={direct ? "Send soundboard" : "Soundboard to virtual mic"} description={direct ? "Include sounds routed to the mic in your calls." : "Play sounds through the virtual mic."}>
-          <Switch label={direct ? "Send soundboard" : "Soundboard to virtual mic"} checked={settings.soundboardToVirtualMic} onChange={(soundboardToVirtualMic) => onChange({ soundboardToVirtualMic })} />
-        </SettingsRow>
-        <SettingsRow icon={<Volume2 size={16} />} title="Soundboard volume" description={direct ? "How loud soundboard clips are in calls." : "How loud sounds are in the virtual mic."} disabled={!settings.soundboardToVirtualMic}>
-          <VolumeControl label="Soundboard volume (virtual mic)" value={settings.soundboardVirtualVolume} muted={settings.soundboardVirtualMuted} onToggleMute={() => onChange({ soundboardVirtualMuted: !settings.soundboardVirtualMuted })} disabled={!settings.soundboardToVirtualMic} onChange={(soundboardVirtualVolume) => onChange({ soundboardVirtualVolume, soundboardVirtualMuted: false })} />
-        </SettingsRow>
+        <DeviceVolume source="Mic" destination={volumeDestination} value={settings.micVirtualVolume} muted={settings.micVirtualMuted}
+          onToggleMute={() => onChange({ micVirtualMuted: !settings.micVirtualMuted })} disabled={!settings.micPassthrough}
+          onChange={(micVirtualVolume) => onChange({ micVirtualVolume, micVirtualMuted: false })} />
+        <DeviceSwitch icon={<AudioLines size={16} />} label={`Send soundboard to ${sendTo}`}
+          checked={settings.soundboardToVirtualMic} onChange={(soundboardToVirtualMic) => onChange({ soundboardToVirtualMic })} />
+        <DeviceVolume source="Soundboard" destination={volumeDestination} value={settings.soundboardVirtualVolume} muted={settings.soundboardVirtualMuted}
+          onToggleMute={() => onChange({ soundboardVirtualMuted: !settings.soundboardVirtualMuted })} disabled={!settings.soundboardToVirtualMic}
+          onChange={(soundboardVirtualVolume) => onChange({ soundboardVirtualVolume, soundboardVirtualMuted: false })} />
       </SettingsCard>
 
-      <SettingsCard title={direct ? "Voice processing" : "Microphone"} description={direct ? "Process your voice before it is mixed with soundboard clips." : "Choose which microphone SoundDeck captures and how it's processed."}>
-        {(!direct || localInput) && <SettingsRow icon={<Mic size={16} />} title={localInput ? "Local input" : "Input device"}
-          description={localInput ? "For monitoring and recording until you choose a Direct microphone." : "Used for the virtual mic and for monitoring."}>
-          <select className="settingsSelect" aria-label="Microphone" value={settings.microphoneDeviceId} onChange={handleMicrophoneChange}>
+      <SettingsCard title={direct ? "Voice processing" : "Microphone"}>
+        {(!direct || localInput) && <SettingsRow icon={<Mic size={16} />} title={microphoneLabel}>
+          <select className="settingsSelect" aria-label={microphoneLabel} value={settings.microphoneDeviceId} onChange={handleMicrophoneChange}>
             <option value="" data-device-label="">{defaultInputOption}</option>
             {missingPreferredMicrophone && (
               <option value={settings.microphoneDeviceId} data-device-label={settings.microphoneDeviceLabel || "Selected microphone"}>
@@ -3792,15 +3846,15 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
           </select>
         </SettingsRow>}
         {(!direct || localInput) && deviceStatus.microphone.state === "fallback" && (
-          <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="Selected microphone not available" action={refreshButton}>
-            Using {activeMicrophoneLabel} until {preferredMicrophoneLabel} comes back. SoundDeck switches back automatically.
+          <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="Selected microphone unavailable" action={refreshButton}>
+            Using {activeMicrophoneLabel} until {preferredMicrophoneLabel} is available again.
           </SettingsNotice>
         )}
         {(!direct || localInput) && deviceStatus.microphone.state === "unavailable" && (
           <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="No microphone available" action={refreshButton}>
             {deviceStatus.microphone.requestedDeviceId
-              ? `Neither ${preferredMicrophoneLabel} nor the system default could be opened. Check the device, then refresh.`
-              : "The system default microphone could not be opened. Check the device, then refresh."}
+              ? `Can't open ${preferredMicrophoneLabel} or the system default. Check your mic, then refresh.`
+              : "Can't open the default microphone. Check your mic, then refresh."}
           </SettingsNotice>
         )}
         {direct && settings.directMicEndpointId && settings.echoCancellationEnabled &&
@@ -3808,15 +3862,14 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
         <MicFilterChain settings={settings} processingStatus={processingStatus} engine={engine} onChange={onChange} />
       </SettingsCard>
 
-      <SettingsCard title="Headphones" description="Where you hear the soundboard and your own mic.">
+      <SettingsCard title="Headphones">
         <SettingsRow
           icon={<Headphones size={16} />}
-          title="Output device"
-          description={defaultOutputIsVirtual
-            ? <span className="deviceWarning">Your system default output is the virtual cable. Pick your real headphones.</span>
-            : "Keep this on your real headphones so you hear the soundboard without feedback."}
+          title="Headphone output"
+          description={defaultOutputIsVirtual && (!settings.monitorDeviceId || deviceStatus.monitor.state === "fallback") &&
+            <span className="deviceWarning">Your default output is the virtual cable. Select headphones to avoid feedback.</span>}
         >
-          <select className="settingsSelect" aria-label="Headphones / monitor" value={settings.monitorDeviceId} onChange={handleMonitorChange}>
+          <select className="settingsSelect" aria-label="Headphone output" value={settings.monitorDeviceId} onChange={handleMonitorChange}>
             <option value="" data-device-label="">{defaultOutputOption}</option>
             {missingPreferredMonitor && (
               <option value={settings.monitorDeviceId} data-device-label={settings.monitorDeviceLabel || "Selected headphones"}>
@@ -3830,29 +3883,27 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
           </select>
         </SettingsRow>
         {deviceStatus.monitor.state === "fallback" && (
-          <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="Selected headphones not available" action={refreshButton}>
-            Playing through {activeMonitorLabel} until {preferredMonitorLabel} comes back. SoundDeck switches back automatically.
+          <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="Headphones unavailable" action={refreshButton}>
+            Playing through {activeMonitorLabel} until {preferredMonitorLabel} is available again.
           </SettingsNotice>
         )}
         {deviceStatus.monitor.state === "unavailable" && (
-          <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="Headphones output unavailable" action={refreshButton}>
+          <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="No output available" action={refreshButton}>
             {deviceStatus.monitor.requestedDeviceId
-              ? `Neither ${preferredMonitorLabel} nor the system default could be selected. Check the device, then refresh.`
-              : "The system default output could not be selected. Check the device, then refresh."}
+              ? `Can't use ${preferredMonitorLabel} or the system default. Check your output, then refresh.`
+              : "Can't use the default output. Check your device, then refresh."}
           </SettingsNotice>
         )}
-        <SettingsRow icon={<Speaker size={16} />} title="Monitor soundboard" description="Hear sounds in your headphones when they play.">
-          <Switch label="Monitor soundboard" checked={settings.monitorToHeadphones} onChange={(monitorToHeadphones) => onChange({ monitorToHeadphones })} />
-        </SettingsRow>
-        <SettingsRow icon={<Volume2 size={16} />} title="Soundboard volume" description="How loud sounds are in your headphones." disabled={!settings.monitorToHeadphones}>
-          <VolumeControl label="Soundboard volume (monitoring)" value={settings.soundboardMonitorVolume} muted={settings.soundboardMonitorMuted} onToggleMute={() => onChange({ soundboardMonitorMuted: !settings.soundboardMonitorMuted })} disabled={!settings.monitorToHeadphones} onChange={(soundboardMonitorVolume) => onChange({ soundboardMonitorVolume, soundboardMonitorMuted: false })} />
-        </SettingsRow>
-        <SettingsRow icon={<Ear size={16} />} title="Monitor microphone" description="Hear your own voice in your headphones.">
-          <Switch label="Monitor microphone" checked={settings.monitorMicToHeadphones} onChange={(monitorMicToHeadphones) => onChange({ monitorMicToHeadphones })} />
-        </SettingsRow>
-        <SettingsRow icon={<Volume2 size={16} />} title="Mic volume" description="How loud your voice is in your headphones." disabled={!settings.monitorMicToHeadphones}>
-          <VolumeControl label="Mic volume (monitoring)" value={settings.micMonitorVolume} muted={settings.micMonitorMuted} onToggleMute={() => onChange({ micMonitorMuted: !settings.micMonitorMuted })} disabled={!settings.monitorMicToHeadphones} onChange={(micMonitorVolume) => onChange({ micMonitorVolume, micMonitorMuted: false })} />
-        </SettingsRow>
+        <DeviceSwitch icon={<Speaker size={16} />} label="Hear soundboard in headphones"
+          checked={settings.monitorToHeadphones} onChange={(monitorToHeadphones) => onChange({ monitorToHeadphones })} />
+        <DeviceVolume source="Soundboard" destination="in headphones" value={settings.soundboardMonitorVolume} muted={settings.soundboardMonitorMuted}
+          onToggleMute={() => onChange({ soundboardMonitorMuted: !settings.soundboardMonitorMuted })} disabled={!settings.monitorToHeadphones}
+          onChange={(soundboardMonitorVolume) => onChange({ soundboardMonitorVolume, soundboardMonitorMuted: false })} />
+        <DeviceSwitch icon={<Ear size={16} />} label="Hear microphone in headphones"
+          checked={settings.monitorMicToHeadphones} onChange={(monitorMicToHeadphones) => onChange({ monitorMicToHeadphones })} />
+        <DeviceVolume source="Mic" destination="in headphones" value={settings.micMonitorVolume} muted={settings.micMonitorMuted}
+          onToggleMute={() => onChange({ micMonitorMuted: !settings.micMonitorMuted })} disabled={!settings.monitorMicToHeadphones}
+          onChange={(micMonitorVolume) => onChange({ micMonitorVolume, micMonitorMuted: false })} />
       </SettingsCard>
     </div>
   );
@@ -3861,38 +3912,40 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
 function virtualRouteCopy(platform: SoundDeckPlatform) {
   if (platform === "darwin") {
     return {
-      title: "Managed macOS virtual mic",
-      inputLabel: "BlackHole 2ch (Virtual)",
+      title: "BlackHole 2ch",
       inputPattern: /^blackhole\s+2ch(?:\s+\(virtual\))?$/i,
-      missing: "BlackHole 2ch is not visible. Refresh devices after install, or repair the SoundDeck audio driver.",
-      repairUrl: "https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases/latest"
+      missing: "Driver not found. Run the SoundDeck installer again, then refresh devices.",
+      downloadsUrl: "https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases/latest"
     };
   }
   if (platform === "linux") {
     return {
-      title: "Managed Linux virtual mic",
-      inputLabel: "SoundDeck Mic",
+      title: "SoundDeck Mic",
       inputPattern: /^sounddeck mic$/i,
-      missing: "SoundDeck Sink is not visible. Use the managed Linux repair action after installing the package.",
-      repairUrl: ""
+      missing: "Can't find SoundDeck Sink. Check your system audio settings, then refresh devices.",
+      downloadsUrl: ""
     };
   }
   return {
     title: "VB-CABLE",
-    inputLabel: "CABLE Output (VB-Audio Virtual Cable)",
     inputPattern: /cable output|vb-audio virtual cable/i,
-    missing: "CABLE Input is unavailable. Check Microphone mode in Settings or refresh after restarting Windows.",
-    repairUrl: ""
+    missing: "Can't find CABLE Input. Check Settings → Microphone mode or restart Windows and refresh devices.",
+    downloadsUrl: ""
   };
 }
 
-const corsairStateLabels: Record<CorsairState, string> = {
-  unavailable: "Corsair iCUE SDK not available on this system.",
-  idle: "Connecting to Corsair iCUE...",
-  connecting: "Connecting to Corsair iCUE...",
-  connected: "Corsair iCUE connected — press a G-key while binding to use it.",
-  disconnected: "Corsair iCUE not detected. Start iCUE and enable the SDK (Settings > Software and Games) to bind G-keys."
-};
+function hotkeyIssue(result?: HotkeyResult) {
+  if (!result || result.ok) return;
+  switch (result.reason) {
+    case "duplicate": return "This hotkey is already in use.";
+    case "icue-not-connected": return "Start Corsair iCUE and enable its SDK to use G-keys.";
+    case "macos-input-monitoring-permission": return "Needs Input Monitoring permission.";
+    case "invalid-accelerator":
+    case "advanced-hook-required-on-this-platform": return "This key combination isn't supported.";
+    case "global-shortcut-registration-failed": return "Can't use this hotkey. Try another combination.";
+    default: return "Global hotkeys are unavailable.";
+  }
+}
 
 function HotkeyPanel({ library, results, corsairState, capabilities, onChangeSettings, onChangeSound, onChangeBoard }: {
   library: SoundLibrary;
@@ -3905,97 +3958,97 @@ function HotkeyPanel({ library, results, corsairState, capabilities, onChangeSet
 }) {
   const allSounds = library.boards.flatMap((board) => board.sounds.map((sound) => ({ board, sound })));
   const hasMacPermissionIssue = capabilities?.platform === "darwin" && results.some((result) => result.reason === "macos-input-monitoring-permission");
-  const issueFor = (result: HotkeyResult | undefined) => (result && !result.ok ? result.reason : undefined);
+  const stopResult = results.find((candidate) => candidate.type === "stop-all");
   const cycleResult = results.find((candidate) => candidate.type === "cycle-board");
   const toggleResult = results.find((candidate) => candidate.type === "toggle-hotkeys");
   const enabled = library.settings.hotkeysEnabled;
   return (
     <div className="settingsPanel">
-      <SettingsCard title="Global" description="Shortcuts that work anywhere on your computer, even while SoundDeck is in the background.">
-        <SettingsNotice tone={corsairState === "connected" ? "ready" : "neutral"} icon={<Gamepad2 size={16} />}>
-          {corsairStateLabels[corsairState]}
-        </SettingsNotice>
+      <SettingsCard title="General">
+        {corsairState === "connected" && (
+          <SettingsNotice tone="ready" icon={<Gamepad2 size={16} />}>Corsair G-keys are available.</SettingsNotice>
+        )}
         {hasMacPermissionIssue && (
           <SettingsNotice
             tone="warning"
             icon={<AlertCircle size={16} />}
-            title="Keyboard monitoring blocked"
+            title="Allow Input Monitoring"
             action={
               <button type="button" className="settingsButton" onClick={() => void window.sounddeck.openExternal(capabilities?.hotkeys.permissionHelpUrl || "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")}>
-                Open Settings
+                Open System Settings
               </button>
             }
           >
-            Allow SoundDeck Studio under Privacy &amp; Security, then retry the hotkey.
+            Turn on SoundDeck Studio in Privacy &amp; Security → Input Monitoring, then try again.
           </SettingsNotice>
         )}
-        <SettingsRow icon={<Power size={16} />} title="Hotkeys enabled" description="Turn off to pause every hotkey below, including G-keys. The toggle shortcut keeps working.">
-          <Switch label="Hotkeys enabled" checked={enabled} onChange={(hotkeysEnabled) => onChangeSettings({ hotkeysEnabled })} />
+        <SettingsRow icon={<Power size={16} />} title="Enable global hotkeys">
+          <Switch label="Enable global hotkeys" checked={enabled} onChange={(hotkeysEnabled) => onChangeSettings({ hotkeysEnabled })} />
         </SettingsRow>
-        <SettingsRow icon={<Keyboard size={16} />} title="Toggle hotkeys" description="Turn all hotkeys on or off from anywhere." issue={issueFor(toggleResult)}>
-          <HotkeyCapture value={library.settings.toggleHotkeysHotkey} onChange={(hotkey) => onChangeSettings({ toggleHotkeysHotkey: hotkey })} />
-        </SettingsRow>
-      </SettingsCard>
-
-      <div className={enabled ? "hotkeyGroups" : "hotkeyGroups paused"} aria-disabled={!enabled || undefined}>
-      <SettingsCard title="Actions" description={enabled ? "Stop playback or move between boards." : "Paused. Turn hotkeys back on to use these."}>
-        <SettingsRow icon={<OctagonX size={16} />} tone="danger" title="Emergency stop" description="Stop every sound immediately.">
-          <HotkeyCapture value={library.settings.stopAllHotkey} onChange={(hotkey) => onChangeSettings({ stopAllHotkey: hotkey })} />
-        </SettingsRow>
-        <SettingsRow icon={<ArrowRightLeft size={16} />} title="Next board" description="Cycle through your boards." issue={issueFor(cycleResult)}>
-          <HotkeyCapture value={library.settings.cycleBoardsHotkey} onChange={(hotkey) => onChangeSettings({ cycleBoardsHotkey: hotkey })} />
+        <SettingsRow icon={<Keyboard size={16} />} title="Toggle hotkeys" description="Works even when other hotkeys are off." issue={hotkeyIssue(toggleResult)}>
+          <HotkeyCapture action="Toggle hotkeys" value={library.settings.toggleHotkeysHotkey} onChange={(hotkey) => onChangeSettings({ toggleHotkeysHotkey: hotkey })} />
         </SettingsRow>
       </SettingsCard>
 
-      <SettingsCard title="Boards" description="Jump straight to a board.">
+      <div className={enabled ? "hotkeyGroups" : "hotkeyGroups paused"}>
+      <SettingsCard title="Actions" description={!enabled && "You can edit hotkeys while they're off."}>
+        <SettingsRow icon={<OctagonX size={16} />} tone="danger" title="Stop all sounds" issue={hotkeyIssue(stopResult)}>
+          <HotkeyCapture action="Stop all sounds" value={library.settings.stopAllHotkey} onChange={(hotkey) => onChangeSettings({ stopAllHotkey: hotkey })} />
+        </SettingsRow>
+        <SettingsRow icon={<ArrowRightLeft size={16} />} title="Next board" issue={hotkeyIssue(cycleResult)}>
+          <HotkeyCapture action="Next board" value={library.settings.cycleBoardsHotkey} onChange={(hotkey) => onChangeSettings({ cycleBoardsHotkey: hotkey })} />
+        </SettingsRow>
+      </SettingsCard>
+
+      <SettingsCard title="Switch boards">
         {library.boards.map((board) => {
           const result = results.find((candidate) => candidate.type === "board" && candidate.boardId === board.id);
           return (
             <SettingsRow
               key={board.id}
               icon={<span className="dot" style={{ background: board.color }} />}
-              title={`Switch to ${board.name}`}
-              description={`${board.sounds.length} sound${board.sounds.length === 1 ? "" : "s"}`}
-              issue={issueFor(result)}
+              title={board.name}
+              issue={hotkeyIssue(result)}
             >
-              <HotkeyCapture value={board.switchHotkey || ""} onChange={(switchHotkey) => onChangeBoard(board.id, { switchHotkey })} />
+              <HotkeyCapture action={`Switch to ${board.name}`} value={board.switchHotkey || ""} onChange={(switchHotkey) => onChangeBoard(board.id, { switchHotkey })} />
             </SettingsRow>
           );
         })}
       </SettingsCard>
 
-      <SettingsCard title="Sounds" description="Trigger a sound from any app.">
+      <SettingsCard title="Play sounds" description={library.boards.length > 1 && allSounds.length > 0 && "You can reuse keys across boards. Only the active board responds."}>
         {allSounds.map(({ board, sound }) => {
           const result = results.find((candidate) => candidate.soundId === sound.id);
-          const issues = [issueFor(result), acceleratorLooksReserved(sound.hotkey) ? "This shortcut may be reserved by the system." : undefined].filter(Boolean);
+          const issue = hotkeyIssue(result) || (acceleratorLooksReserved(sound.hotkey) && "Your system may reserve this hotkey.");
           return (
             <SettingsRow
               key={sound.id}
               icon={<span className="dot" style={{ background: board.color }} />}
               title={sound.title}
-              description={board.name}
-              issue={issues.length ? issues.join(" · ") : undefined}
+              description={library.boards.length > 1 && board.name}
+              issue={issue}
             >
-              <HotkeyCapture value={sound.hotkey} onChange={(hotkey) => onChangeSound(sound.id, { hotkey })} />
+              <HotkeyCapture action={sound.title} value={sound.hotkey} onChange={(hotkey) => onChangeSound(sound.id, { hotkey })} />
             </SettingsRow>
           );
         })}
-        {!allSounds.length && <div className="settingsEmpty">Add sounds to bind sound hotkeys.</div>}
+        {!allSounds.length && <div className="settingsEmpty">Add a sound to a board to assign it a hotkey.</div>}
       </SettingsCard>
       </div>
     </div>
   );
 }
 
-function HotkeyCapture({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+function HotkeyCapture({ action, value, onChange, placeholder = "Set hotkey" }: { action: string; value: string; onChange: (value: string) => void; placeholder?: string }) {
   const { capturing, preview, start } = useHotkeyCapture(onChange);
+  const label = capturing ? (preview ? formatAccelerator(preview) : "Press keys…") : value ? formatAccelerator(value) : placeholder;
 
   return (
     <div className={capturing ? "hotkeyCapture active" : "hotkeyCapture"}>
-      <button onPointerDown={(event) => event.stopPropagation()} onClick={start}>
-        {capturing ? (preview ? formatAccelerator(preview) : "Press keys...") : value ? formatAccelerator(value) : "Bind"}
+      <button aria-label={`${label} for ${action}`} title={capturing ? "Press Esc to cancel" : undefined} onPointerDown={(event) => event.stopPropagation()} onClick={start}>
+        {label}
       </button>
-      {value && <button title="Clear" onClick={() => onChange("")}><X size={14} /></button>}
+      {value && <button title={`Clear hotkey for ${action}`} onClick={() => onChange("")}><X size={14} /></button>}
     </div>
   );
 }
@@ -4025,12 +4078,12 @@ function RecorderPanel({ engine, direct, inputDevices, preferredMicrophoneLabel,
       lease = await engine.acquireProcessedMic();
     } catch (error) {
       console.warn("Recording microphone could not be opened", error);
-      onNotice?.(direct ? "Direct microphone is unavailable. Check the selected microphone in Devices."
-        : `Couldn't open ${preferredMicrophoneLabel} for recording.`);
+      onNotice?.(direct ? "Can't record. Check your Direct microphone in Devices."
+        : `Can't record from ${preferredMicrophoneLabel}. Check Devices.`);
       return;
     }
     if (!direct && engine.getDeviceStatus().microphone.state === "fallback") {
-      onNotice?.(`Couldn't open ${preferredMicrophoneLabel}. Recording with the system default microphone.`);
+      onNotice?.(`Couldn't open ${preferredMicrophoneLabel}. Recording with the default mic.`);
     }
     const next = new MediaRecorder(lease.stream, { mimeType: "audio/webm" });
     next.ondataavailable = (event) => chunks.current.push(event.data);
@@ -4056,7 +4109,9 @@ function RecorderPanel({ engine, direct, inputDevices, preferredMicrophoneLabel,
     <div className="panel recorderPanel">
       <section>
         <h2>Recorder</h2>
-        <p>{direct || inputDevices.length ? "Record a quick clip from the selected microphone, through your mic filters, and add it to the current board." : "Microphone permission may be needed before devices appear."}</p>
+        <p>{direct || inputDevices.length || recording
+          ? "SoundDeck applies your mic filters and saves the clip to this board."
+          : "No microphone found. Connect a mic and allow SoundDeck to use it."}</p>
         <button className={recording ? "recording" : ""} onClick={recording ? stop : () => void start()}>{recording ? <Square size={18} /> : <Mic size={18} />}{recording ? "Stop recording" : "Start recording"}</button>
       </section>
     </div>

@@ -88,9 +88,9 @@ describe("play sound inspector", () => {
     await flush();
     ui.receive({ boardId: "a" });
     expect(ui.elements.board.value).toBe("b");
-    expect(ui.elements.status.textContent).toBe("Could not save. Please retry.");
+    expect(ui.elements.status.textContent).toBe("Couldn’t save changes. Try again.");
     ui.message({ event: "status", label });
-    expect(ui.elements.status.textContent).toBe("Could not save. Please retry.");
+    expect(ui.elements.status.textContent).toBe("Couldn’t save changes. Try again.");
     ui.elements.board.value = "c";
     await flush();
     expect(ui.client.setSettings).toHaveBeenLastCalledWith({

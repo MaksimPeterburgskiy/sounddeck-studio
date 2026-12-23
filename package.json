@@ -1,7 +1,7 @@
 {
   "name": "sounddeck-studio",
   "version": "0.1.26",
-  "description": "Desktop soundboard for Windows and macOS with boards, hotkeys, local media, and virtual audio routing.",
+  "description": "A soundboard for Windows and macOS. Play clips with hotkeys and mix them with your microphone.",
   "main": "electron/main.cjs",
   "type": "module",
   "packageManager": "pnpm@12.26.0",
@@ -140,8 +140,8 @@
         "Contents/Resources/native-tools/yt-dlp"
       ],
       "extendInfo": {
-        "NSMicrophoneUsageDescription": "SoundDeck Studio uses your microphone only when mic passthrough or recording is enabled.",
-        "NSInputMonitoringUsageDescription": "SoundDeck Studio uses input monitoring so global hotkeys can trigger sounds while another app is focused."
+        "NSMicrophoneUsageDescription": "SoundDeck uses microphone access to find audio devices, record clips, and mix your voice with sounds.",
+        "NSInputMonitoringUsageDescription": "SoundDeck uses global hotkeys to play sounds and switch boards while you use other apps."
       }
     },
     "pkg": {

@@ -1,3 +1,8 @@
 :root { color-scheme: dark; }
 body { margin: 0; padding: 12px 4px; }
+/* sdpi-item uses a fixed 95px label and 241px control in its shadow DOM. */
+@media (max-width: 343px) {
+  sdpi-item { display: block; overflow-x: clip; }
+  sdpi-select, sdpi-range { display: block; width: calc(100vw - 95px - 8px); }
+}
 #status { margin: 12px 16px; color: #aaa; font: 12px/1.5 system-ui, sans-serif; }

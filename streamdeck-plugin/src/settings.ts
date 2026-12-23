@@ -15,12 +15,12 @@ export type ActionSettings = {
 };
 
 export const settingLabels: Record<ControlSettingKey, string> = {
-  micPassthrough: "Mic\npass-thru",
-  soundboardToVirtualMic: "Virtual\nmic",
+  micPassthrough: "Mic →\nApps",
+  soundboardToVirtualMic: "Board →\nApps",
   noiseSuppressionEnabled: "Noise\nfilter",
   echoCancellationEnabled: "Echo\ncancel",
-  monitorToHeadphones: "Monitor\nphones",
-  hotkeysEnabled: "Hot-\nkeys"
+  monitorToHeadphones: "Board →\nPhones",
+  hotkeysEnabled: "Hotkeys"
 };
 
 export function settingKey(value: unknown): ControlSettingKey | undefined {

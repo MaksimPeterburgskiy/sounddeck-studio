@@ -9,7 +9,7 @@ export function dismissPluginUpdate(version: string): void {
 }
 
 export function pluginInstallError(reason?: string): string {
-  return reason === "no-handler" ? "Stream Deck software not found"
-    : reason === "missing-file" ? "Stream Deck plugin file is unavailable."
-    : "Could not open the Stream Deck plugin.";
+  return reason === "no-handler" ? "Check that the Stream Deck app is installed and try again."
+    : reason === "missing-file" ? "The plugin file is missing. Download it from the SoundDeck Studio releases page."
+    : "Couldn’t open the plugin in Stream Deck.";
 }

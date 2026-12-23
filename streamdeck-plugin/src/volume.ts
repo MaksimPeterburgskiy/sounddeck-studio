@@ -5,9 +5,9 @@ import { keyIcons } from "./render/icons";
 import type { ActionSettings } from "./settings";
 
 export const volumeBuses: Record<ControlVolumeBus, { name: string; short: string }> = {
-  micVirtual: { name: "Mic → virtual mic", short: "Mic →\nVirtual" },
+  micVirtual: { name: "Mic → apps", short: "Mic →\nApps" },
   micMonitor: { name: "Mic → headphones", short: "Mic →\nPhones" },
-  soundboardVirtual: { name: "Soundboard → virtual mic", short: "Board →\nVirtual" },
+  soundboardVirtual: { name: "Soundboard → apps", short: "Board →\nApps" },
   soundboardMonitor: { name: "Soundboard → headphones", short: "Board →\nPhones" },
 };
 

@@ -94,10 +94,10 @@ function cloneEffects(effects: SoundEffects): SoundEffects {
   };
 }
 
-export const RETRIGGER_MODES: { value: RetriggerMode; label: string; description: string }[] = [
-  { value: "restart", label: "Stop then restart", description: "Pressing again cuts the sound off and starts it over." },
-  { value: "overlap", label: "Overlap", description: "Pressing again layers another copy on top." },
-  { value: "stop", label: "Play / stop toggle", description: "Pressing again stops the sound." }
+export const RETRIGGER_MODES: { value: RetriggerMode; label: string }[] = [
+  { value: "restart", label: "Restart" },
+  { value: "overlap", label: "Play another copy" },
+  { value: "stop", label: "Stop" }
 ];
 
 export function normalizeRetriggerMode(value: unknown, fallback: RetriggerMode = defaultSettings.defaultRetriggerMode): RetriggerMode {

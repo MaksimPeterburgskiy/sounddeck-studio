@@ -73,7 +73,7 @@ function fields<Type extends MicFilterType>(...list: MicParamField<Type>[]) {
 const catalog: { [Type in MicFilterType]: MicFilterDefinition<Type> } = {
   highPass: {
     label: "High-pass",
-    description: "Removes rumble, desk thumps, and hum.",
+    description: "Reduces low rumble and desk thumps.",
     defaults: () => ({ frequencyHz: 80, slope: 24 }),
     normalize: (value) => ({ frequencyHz: clamp(value.frequencyHz, 80, 20, 400), slope: value.slope === 12 ? 12 : 24 }),
     summary: (params) => `${formatHz(params.frequencyHz)} · ${params.slope} dB/oct`,
@@ -81,7 +81,7 @@ const catalog: { [Type in MicFilterType]: MicFilterDefinition<Type> } = {
   },
   expander: {
     label: "Downward expander",
-    description: "Turns down room noise and breaths between phrases.",
+    description: "Quiets room noise between words.",
     defaults: () => ({ thresholdDb: -45, ratio: 3, attackMs: 2, holdMs: 60, releaseMs: 150, rangeDb: -30, hysteresisDb: 4 }),
     normalize: (value) => ({
       thresholdDb: clamp(value.thresholdDb, -45, -80, 0),
@@ -106,7 +106,7 @@ const catalog: { [Type in MicFilterType]: MicFilterDefinition<Type> } = {
   },
   deEsser: {
     label: "De-esser",
-    description: "Tames harsh s, sh, and t sounds.",
+    description: "Softens sharp “s” and “sh” sounds.",
     defaults: () => ({ frequencyHz: 6500, thresholdDb: -30, maxReductionDb: 6, mode: "split" }),
     normalize: (value) => ({
       frequencyHz: clamp(value.frequencyHz, 6500, 2000, 12000),
@@ -124,7 +124,7 @@ const catalog: { [Type in MicFilterType]: MicFilterDefinition<Type> } = {
   },
   eq: {
     label: "EQ",
-    description: "Five-band tone shaping.",
+    description: "Boosts or cuts five frequency bands.",
     defaults: () => ({ bands: defaultEqBands.map((band) => ({ ...band })) }),
     normalize: (value) => ({
       bands: defaultEqBands.map((fallback, index) => {
@@ -145,7 +145,7 @@ const catalog: { [Type in MicFilterType]: MicFilterDefinition<Type> } = {
   },
   compressor: {
     label: "Compressor",
-    description: "Evens out your level.",
+    description: "Evens out the volume of your voice.",
     defaults: () => ({ thresholdDb: -18, ratio: 3, kneeDb: 6, attackMs: 5, releaseMs: 120, makeupDb: 3 }),
     normalize: (value) => ({
       thresholdDb: clamp(value.thresholdDb, -18, -60, 0),
@@ -168,7 +168,7 @@ const catalog: { [Type in MicFilterType]: MicFilterDefinition<Type> } = {
   },
   limiter: {
     label: "Limiter",
-    description: "A hard ceiling so your voice never clips.",
+    description: "Caps loud peaks to prevent clipping.",
     defaults: () => ({ ceilingDb: -1, releaseMs: 60, lookaheadMs: 3 }),
     normalize: (value) => ({
       ceilingDb: clamp(value.ceilingDb, -1, -12, 0),
@@ -186,7 +186,7 @@ const catalog: { [Type in MicFilterType]: MicFilterDefinition<Type> } = {
   },
   gain: {
     label: "Gain",
-    description: "Turns the level up or down at this point.",
+    description: "Adjusts volume at this point in the chain.",
     defaults: () => ({ gainDb: 0 }),
     normalize: (value) => ({ gainDb: clamp(value.gainDb, 0, -24, 24) }),
     summary: (params) => formatDb(params.gainDb, 1, true),

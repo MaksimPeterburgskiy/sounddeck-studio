@@ -17,7 +17,7 @@ export abstract class SoundAction extends LiveAction {
   protected override visual(settings: ActionSettings, action: KeyAction<ActionSettings>) {
     const sound = this.sound(settings, action);
     if (sound === null) return { title: "", color: "#11181b", dimmed: true, blank: true };
-    if (!sound) return { title: "Missing", warning: true, dimmed: true };
+    if (!sound) return { title: "No sound", warning: true, dimmed: true };
     const image = this.connection.peekImage(sound.id);
     if (sound.hasImage && image === undefined && this.connection.status === "connected") {
       void this.connection.getImage(sound.id);
