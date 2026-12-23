@@ -23,14 +23,14 @@
         "license": "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/darwin-arm64.LICENSE"
       },
       "yt-dlp": {
-        "version": "2026.11.23",
-        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_macos",
+        "version": "2026.12.12",
+        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_macos",
         "compression": "none",
-        "downloadSha256": "57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb",
-        "sha256": "57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb",
+        "downloadSha256": "1f5896e8d8f6a29c97ce1b9831923284cbe852d086a52b9d7286065e5bbed619",
+        "sha256": "1f5896e8d8f6a29c97ce1b9831923284cbe852d086a52b9d7286065e5bbed619",
         "fileName": "yt-dlp",
         "source": "https://github.com/yt-dlp/yt-dlp",
-        "license": "https://raw.githubusercontent.com/yt-dlp/yt-dlp/2026.11.23/LICENSE"
+        "license": "https://raw.githubusercontent.com/yt-dlp/yt-dlp/2026.12.12/LICENSE"
       }
     },
     "win32-x64": {
@@ -45,14 +45,14 @@
         "license": "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/win32-x64.LICENSE"
       },
       "yt-dlp": {
-        "version": "2026.11.23",
-        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp.exe",
+        "version": "2026.12.12",
+        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe",
         "compression": "none",
-        "downloadSha256": "622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c",
-        "sha256": "622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c",
+        "downloadSha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
+        "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
         "fileName": "yt-dlp.exe",
         "source": "https://github.com/yt-dlp/yt-dlp",
-        "license": "https://raw.githubusercontent.com/yt-dlp/yt-dlp/2026.11.23/LICENSE"
+        "license": "https://raw.githubusercontent.com/yt-dlp/yt-dlp/2026.12.12/LICENSE"
       }
     }
   }
