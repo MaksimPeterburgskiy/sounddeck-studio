@@ -70,6 +70,7 @@ import { SettingsCard, SettingsNotice, SettingsRow, Switch } from "./settingsCon
 import { DirectMicPicker, WindowsAudioSettings, EchoReference, openMicSettings, type WindowsRoute } from "./windowsAudioSettings";
 import { applyWindowsAudioState, isDirectMic, managedBackendForPlatform, windowsCableCandidate } from "./lib/windowsAudio";
 import type { WindowsAudioState, WindowsAudioAction, DirectMicStatus } from "./types";
+import "./fonts";
 import "./styles.css";
 
 installDevBridge();
