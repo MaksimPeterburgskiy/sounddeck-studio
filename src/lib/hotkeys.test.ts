@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, normalizeAccelerator, orderTokens } from "./hotkeys";
+import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, getHotkeyBindings, normalizeAccelerator, orderTokens, sameHotkeyBindings } from "./hotkeys";
+import { makeBoard } from "./model";
+import { makeAudioSettings, makeSound } from "./testing/webAudioFakes";
+import type { SoundLibrary } from "../types";
 
 describe("eventToToken", () => {
   const tokenFor = (code: string) => eventToToken({ code } as KeyboardEvent);
@@ -58,6 +61,40 @@ describe("accelerator normalization", () => {
   it("formats numpad tokens for display", () => {
     expect(formatAccelerator("Ctrl+NumAdd")).toBe("Ctrl+Num+");
     expect(formatAccelerator("num1")).toBe("Num1");
+  });
+});
+
+describe("global hotkey registration", () => {
+  const library: SoundLibrary = {
+    version: 1,
+    activeBoardId: "first",
+    settings: makeAudioSettings({ stopAllHotkey: "", toggleHotkeysHotkey: "Ctrl+H" }),
+    boards: [
+      { ...makeBoard(1), id: "first", sounds: [makeSound({ id: "a", hotkey: "X" }), makeSound({ id: "b", hotkey: "X" })] },
+      { ...makeBoard(2), id: "second", switchHotkey: "F2", sounds: [makeSound({ id: "c", hotkey: "X" })] }
+    ]
+  };
+
+  it("ignores volume edits but detects a new key or a different winner of a duplicate", () => {
+    const before = getHotkeyBindings(library);
+    const edited = structuredClone(library);
+    edited.boards[0].sounds[0].volume = 0.5;
+    expect(sameHotkeyBindings(before, getHotkeyBindings(edited))).toBe(true);
+    edited.boards[0].sounds.reverse();
+    expect(sameHotkeyBindings(before, getHotkeyBindings(edited))).toBe(false);
+    edited.boards[0].sounds.reverse();
+    edited.boards[0].sounds[0].hotkey = "Y";
+    expect(sameHotkeyBindings(before, getHotkeyBindings(edited))).toBe(false);
+  });
+
+  it("keeps board shortcuts global, limits sound keys to the active board and preserves the toggle when disabled", () => {
+    const toggle = { type: "toggle-hotkeys", accelerator: "Ctrl+H" };
+    expect(getHotkeyBindings({ ...library, activeBoardId: "second" })).toEqual([
+      toggle,
+      { type: "board", boardId: "second", accelerator: "F2" },
+      { type: "sound", boardId: "second", soundId: "c", accelerator: "X" }
+    ]);
+    expect(getHotkeyBindings({ ...library, settings: { ...library.settings, hotkeysEnabled: false } })).toEqual([toggle]);
   });
 });
 
