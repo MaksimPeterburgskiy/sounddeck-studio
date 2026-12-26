@@ -184,6 +184,7 @@ const externalControl = createExternalControlBridge({
 });
 
 let micRestoration;
+let quittingDocument;
 const shutdownLifecycle = createShutdownLifecycle({
   onShutdown: (reason) => {
     isQuitting = true;
@@ -191,6 +192,8 @@ const shutdownLifecycle = createShutdownLifecycle({
     // An intentional exit releases the original mic, including during a
     // call. Updates, crashes and renderer reloads must preserve the latch.
     const restore = !allowWindowCloseForUpdate && (reason === "quit" || reason === "session-end");
+    // The current document can still flush its last edit during beforeunload.
+    quittingDocument = controlRendererToken;
     micRestoration = resetControlRenderer(restore);
     hotkeyEngine.stop();
     corsairPressTracker.releaseAll();
@@ -903,7 +906,11 @@ async function createWindow() {
   mainWindow = window;
   resetControlRenderer();
   const clearControlRendererState = () => {
-    if (mainWindow === window) resetControlRenderer();
+    if (mainWindow === window) {
+      quittingDocument = undefined;
+      startupRead = undefined;
+      resetControlRenderer();
+    }
   };
   window.webContents.on("did-start-navigation", (details) => {
     if (details.isMainFrame && !details.isSameDocument) clearControlRendererState();
@@ -1159,7 +1166,7 @@ function setupAutoUpdates() {
 app.whenReady().then(async () => {
   await createWindow();
   if (shutdownLifecycle.isShuttingDown() || !mainWindow) return;
-  void externalControl.start(() => librarySaveQueue.load());
+  void externalControl.start(loadLibrary);
   app.on("activate", () => {
     if (shutdownLifecycle.isShuttingDown()) return;
     if (mainWindow) {
@@ -1195,8 +1202,13 @@ app.on("before-quit", (event) => {
   });
 });
 
-app.on("will-quit", () => {
+app.on("will-quit", (event) => {
   shutdownLifecycle.beginShutdown();
+  // All windows have now unloaded. The last queued save covers earlier writes.
+  if (lastLibrarySave) {
+    event.preventDefault();
+    void lastLibrarySave.catch(error => console.error("Library save failed on quit", error)).finally(() => app.quit());
+  }
 });
 
 app.on("window-all-closed", () => {
@@ -1213,19 +1225,38 @@ const librarySaveQueue = createLibrarySaveQueue({
   save: createAtomicLibrarySave(libraryFile(), { fileSystem: fs, replace: renameSync })
 });
 
+let startupRead;
+let lastLibrarySave;
+
+// Share the startup read until the renderer consumes it. A save, reload or
+// failed read ends the revision so the next request observes the queue barrier.
+function loadLibrary() {
+  if (!startupRead) {
+    const read = librarySaveQueue.load();
+    startupRead = read;
+    void read.catch(() => { if (startupRead === read) startupRead = undefined; });
+  }
+  return startupRead;
+}
+
 handleTrustedIpc("library:load", (_event, token) => {
   const owner = token && externalControl.beginUpdate(token);
   if (!owner) throw new Error("Obsolete library document");
-  return librarySaveQueue.load().then((library) => {
+  const read = loadLibrary();
+  return read.then((library) => {
+    if (startupRead === read) startupRead = undefined;
     externalControl.updateLibrary(library, owner);
     return library;
   });
 });
 handleTrustedIpc("library:save", (_event, library, token) => {
   const owner = token && externalControl.beginUpdate(token);
-  if (!owner) return { ok: false };
-  externalControl.updateLibrary(library, owner);
-  return librarySaveQueue.save(library);
+  if (!owner && (!token || token !== quittingDocument)) return { ok: false };
+  if (owner) externalControl.updateLibrary(library, owner);
+  startupRead = undefined;
+  const saving = librarySaveQueue.save(library);
+  lastLibrarySave = saving;
+  return saving.finally(() => { if (lastLibrarySave === saving) lastLibrarySave = undefined; });
 });
 
 handleTrustedIpc("library:reveal", async () => {
@@ -1523,6 +1554,10 @@ handleTrustedIpc("control:ready", (_event, token) => {
   if (!controlRendererToken || token !== controlRendererToken) return { ok: false };
   controlRendererReady = true;
   return { ok: true };
+});
+handleTrustedIpc("control:audio", (_event, settings, token) => {
+  const owner = token && externalControl.beginUpdate(token);
+  return { ok: Boolean(owner && externalControl.updateAudio(settings, owner)) };
 });
 handleTrustedIpc("control:state", (_event, state, token) => {
   const owner = token && externalControl.beginUpdate(token);

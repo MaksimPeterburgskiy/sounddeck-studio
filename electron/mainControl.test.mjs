@@ -261,9 +261,37 @@ describe("main-process external control lifecycle", () => {
     await reveal;
     expect(libraries[0]).toMatchObject({ activeBoardId: "board-default", boards: [{ id: "board-default" }] });
     expect(libraries[1]).toEqual(libraries[0]);
+    expect(app.fileSystem.readFile.mock.calls.filter(([file]) => file.endsWith("library.json"))).toHaveLength(1);
     expect(app.fileSystem.writeFile.mock.calls.filter(([file]) => file.endsWith("library.json"))).toHaveLength(1);
     await app.invoke("control:getSettings");
     expect(app.bridge.getSnapshot().activeBoardId).toBe("board-default");
+    await app.bridge.stop();
+  });
+
+  it("shares the completed startup read only until the next accepted save", async () => {
+    const app = await boot();
+    await app.loaded();
+    await app.invoke("control:getSettings");
+    const before = app.bridge.getSnapshot().library;
+    const edited = { version: 1, ...before, settings: { micVirtualVolume: 0.4 } };
+    await app.invoke("library:save", undefined, edited);
+    expect(await app.invoke("library:load")).toEqual(edited);
+    expect(app.bridge.getSnapshot().volumes.micVirtual.value).toBe(0.4);
+    await app.bridge.stop();
+  });
+
+  it("publishes live mixer changes without letting a delayed load revert them", async () => {
+    const app = await boot();
+    app.documentLoaded();
+    const loading = app.invoke("library:load");
+    const settings = { micVirtualVolume: 0.3 };
+    expect(app.invoke("control:audio", app.event, settings, "obsolete")).toEqual({ ok: false });
+    expect(app.invoke("control:audio", app.event, settings, app.token())).toEqual({ ok: true });
+    expect(app.bridge.getSnapshot().volumes.micVirtual.value).toBe(0.3);
+    await loading;
+    await app.loaded();
+    await app.invoke("control:getSettings");
+    expect(app.bridge.getSnapshot()).toMatchObject({ activeBoardId: "board-default", volumes: { micVirtual: { value: 0.3 } } });
     await app.bridge.stop();
   });
 
@@ -662,6 +690,27 @@ describe("main-process external control lifecycle", () => {
     app.application.emit("before-quit", event);
     expect(event.preventDefault).toHaveBeenCalledTimes(2);
     await app.bridge.stop();
+  });
+
+  it("drains the current document's final save after before-quit", async () => {
+    const app = await boot();
+    await app.loaded();
+    const library = await app.invoke("library:load");
+    await app.invoke("control:getSettings");
+    const release = deferred();
+    app.fileSystem.writeFile.mockImplementationOnce(() => release.promise);
+    const event = { preventDefault: vi.fn() };
+    app.application.emit("before-quit", event);
+    expect(app.invoke("library:save", app.event, library, "obsolete")).toEqual({ ok: false });
+    const saving = app.invoke("library:save", app.event, library);
+    app.application.emit("will-quit", event);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    expect(app.application.quit).not.toHaveBeenCalled();
+    release.resolve();
+    expect(await saving).toEqual({ ok: true });
+    await vi.waitFor(() => expect(app.application.quit).toHaveBeenCalledOnce());
+    app.application.emit("will-quit", event);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
   });
 
   it("quits immediately when no mic worker needs to finish", async () => {

@@ -45,7 +45,8 @@ import {
   Zap
 } from "lucide-react";
 import { NOISE_SUPPRESSION_LIMIT_STOPS, NOISE_SUPPRESSION_MODELS, NOISE_SUPPRESSION_UNLIMITED_DB, formatNoiseSuppressionLimit, noiseSuppressionSummary } from "./lib/noiseSuppressionModels";
-import { createAudioControlQueue, persistControlLibrary } from "./lib/audioControlQueue";
+import { createLibraryPersistence } from "./lib/libraryPersistence";
+import { createAudioControlQueue } from "./lib/audioControlQueue";
 import { AudioEngine, disabledMicrophoneProcessingStatus } from "./lib/audioEngine";
 import { CONTROL_DEFAULT_PORT } from "./lib/controlProtocol";
 import { beginAudioConfiguration, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
@@ -115,8 +116,7 @@ async function enumerateAudioDevices(direct: boolean) {
 function App() {
   const [library, setLibrary] = useState<SoundLibrary | null>(null);
   const libraryRef = useRef<SoundLibrary | null>(null);
-  const controlSavedLibrariesRef = useRef(new WeakSet<SoundLibrary>());
-  const [persistenceRevision, setPersistenceRevision] = useState(0);
+  const persistence = useMemo(() => createLibraryPersistence(() => libraryRef.current, window.sounddeck.saveLibrary), []);
   const [view, setView] = useState<View>("board");
   const [selectedSoundId, setSelectedSoundId] = useState<string>("");
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -170,7 +170,7 @@ function App() {
   const audioControlQueue = useMemo(() => createAudioControlQueue({
     getSettings: () => libraryRef.current?.settings ?? null,
     writeSettings: (settings) => updateLibrary((current) => ({ ...current, settings })),
-    persist: (deadlineSignal) => persistControlLibrary(libraryRef.current!, controlSavedLibrariesRef.current, window.sounddeck.saveLibrary, deadlineSignal, () => setPersistenceRevision((revision) => revision + 1)),
+    persist: persistence.persistControl,
     waitForConfiguration: () => waitForAudioConfiguration(() => audioConfigurationRef.current)
   }), []);
   const soundTriggers = useMemo(() => new SoundTriggers(() => engineRef.current, () => audioConfigurationRef.current), []);
@@ -320,6 +320,7 @@ function App() {
         library.settings.directMicEndpointId = "";
       }
       libraryRef.current = library;
+      persistence.initialize(loaded);
       setLibrary(library);
       if (!backup) {
         const scan = audioScan.current;
@@ -337,10 +338,21 @@ function App() {
   }, [platform]);
 
   useEffect(() => {
-    // External mutations own their save; UI edits and rollback snapshots use this path.
-    if (!library || library !== libraryRef.current || draggingSoundId || controlSavedLibrariesRef.current.has(library)) return;
-    void window.sounddeck.saveLibrary(library).catch(() => undefined);
-  }, [library, draggingSoundId, persistenceRevision]);
+    const finishInput = () => {
+      if (!dragCleanupRef.current) void persistence.flush();
+    };
+    window.addEventListener("pointerup", finishInput, true);
+    window.addEventListener("pointercancel", finishInput, true);
+    window.addEventListener("blur", finishInput, true);
+    window.addEventListener("beforeunload", persistence.flush);
+    return () => {
+      window.removeEventListener("pointerup", finishInput, true);
+      window.removeEventListener("pointercancel", finishInput, true);
+      window.removeEventListener("blur", finishInput, true);
+      window.removeEventListener("beforeunload", persistence.flush);
+      void persistence.flush();
+    };
+  }, [persistence]);
 
   const { virtualOutputMode, virtualOutputDeviceId, virtualBackend } = library?.settings || {};
   const managedBackup = platform === "win32" && virtualOutputMode === "managed" && virtualBackend === "windows-vbcable";
@@ -779,8 +791,13 @@ function App() {
     if (!current) return;
     const next = updater(current);
     libraryRef.current = next;
-    if (next.settings !== current.settings) configureAudio(next.settings);
+    if (next.settings !== current.settings) {
+      configureAudio(next.settings);
+      void window.sounddeck.pushControlAudio(next.settings).catch(() => undefined);
+    }
     setLibrary(next);
+    if (next.activeBoardId !== current.activeBoardId) void persistence.flush();
+    else if (next !== current && !dragCleanupRef.current) persistence.schedule();
   }
 
   function updateBoard(boardId: string, patch: Partial<SoundBoard>) {
@@ -947,6 +964,7 @@ function App() {
     const grid = gridRef.current;
     const pad = grid?.querySelector(`.pad[data-sound-id="${CSS.escape(soundId)}"]`) as HTMLElement | null;
     if (!pad || !library) return;
+    void persistence.flush();
     event.preventDefault();
     const handle = event.currentTarget as HTMLElement;
     const pointerId = event.pointerId;
@@ -1090,6 +1108,7 @@ function App() {
       setDragOverBoardId("");
       if (!commit) restorePadOrder(startBoardId, originalOrder);
       else if (dropBoardId) moveSound(soundId, dropBoardId);
+      void persistence.flush();
     };
 
     const onUp = (upEvent: PointerEvent) => {
@@ -1465,9 +1484,9 @@ function App() {
           )}
           {view === "board" && (
             <div className="topActions">
-              <button title="Open the library folder" onClick={() => void window.sounddeck.revealLibrary()}><FolderOpen size={16} /> Library</button>
+              <button title="Open the library folder" onClick={async () => { await persistence.flush(); await window.sounddeck.revealLibrary(); }}><FolderOpen size={16} /> Library</button>
               <button onClick={() => setUrlImportOpen(true)}><Link size={16} /> Import from URL</button>
-              <button title={`Save ${activeBoard.name} and its sounds to a .sdboard file`} onClick={() => void window.sounddeck.exportBoard(activeBoard)}><Upload size={16} /> Export board</button>
+              <button title={`Save ${activeBoard.name} and its sounds to a .sdboard file`} onClick={async () => { await persistence.flush(); await window.sounddeck.exportBoard(activeBoard); }}><Upload size={16} /> Export board</button>
               <button title={`Import a .sdboard file to replace ${activeBoard.name} and its sounds`} onClick={() => void restoreBoard()}><Download size={16} /> Import board</button>
             </div>
           )}

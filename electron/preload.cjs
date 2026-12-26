@@ -117,6 +117,7 @@ contextBridge.exposeInMainWorld("sounddeck", {
   getStreamDeckStatus: () => ipcRenderer.invoke("streamdeck:status"),
   setControlSettings: (patch) => ipcRenderer.invoke("control:setSettings", patch),
   regenerateControlToken: () => ipcRenderer.invoke("control:regenerateToken"),
+  pushControlAudio: (settings) => audioRequest("control:audio", settings),
   pushControlState: (state) => controlReadyToken.then((token) => ipcRenderer.invoke("control:state", state, token)),
 
   controlReady: () => controlReadyToken.then((token) => ipcRenderer.invoke("control:ready", token)),

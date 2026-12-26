@@ -80,7 +80,7 @@ export async function persistControlLibrary(
   cancellation?: AbortSignal,
   requestPersistence?: () => void
 ) {
-  // Reserve the snapshot while saving so the UI persistence effect skips it.
+  // Reserve the snapshot while saving so UI flushes skip it.
   savedLibraries.add(snapshot);
   try {
     const result = await waitForControlOperation(saveLibrary(snapshot), cancellation);
@@ -89,7 +89,6 @@ export async function persistControlLibrary(
     // An unconfirmed (including timed-out) save must remain eligible for the
     // UI's normal persistence. Late completion cannot mark it saved again.
     savedLibraries.delete(snapshot);
-    // Releasing the reservation does not change React's library dependency.
     // Retry once through normal UI persistence; its failures do not requeue.
     if (cancellation?.reason === "operation-timeout") requestPersistence?.();
     throw error;

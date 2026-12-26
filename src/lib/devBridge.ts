@@ -183,6 +183,9 @@ export function installDevBridge() {
     async regenerateControlToken() {
       return this.setControlSettings({});
     },
+    async pushControlAudio() {
+      return { ok: true };
+    },
     async pushControlState() {
       return { ok: true };
     },
