@@ -1,6 +1,6 @@
 {
   "name": "sounddeck-studio",
-  "version": "0.1.26",
+  "version": "0.1.27",
   "description": "A soundboard for Windows and macOS. Play clips with hotkeys and mix them with your microphone.",
   "main": "electron/main.cjs",
   "type": "module",
@@ -44,7 +44,9 @@
     ],
     "win": {
       "signtoolOptions": {
-        "signingHashAlgorithms": ["sha256"]
+        "signingHashAlgorithms": [
+          "sha256"
+        ]
       },
       "icon": "build/icon.ico",
       "extraResources": [
@@ -74,7 +76,11 @@
         {
           "from": "tmp/native-tools/win32-x64",
           "to": "native-tools",
-          "filter": ["SoundDeckHost.exe", "audio-cable-capture-demand.exe", "WebRTC-NOTICES.txt"]
+          "filter": [
+            "SoundDeckHost.exe",
+            "audio-cable-capture-demand.exe",
+            "WebRTC-NOTICES.txt"
+          ]
         }
       ],
       "target": [
