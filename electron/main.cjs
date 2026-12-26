@@ -14,6 +14,7 @@ const { createExternalControlBridge, launcherPath } = require("./externalControl
 const { createStreamDeckInstaller } = require("./streamdeckInstall.cjs");
 const { createControlRenderer } = require("./controlRenderer.cjs");
 const { createLibrarySaveQueue, createAtomicLibrarySave } = require("./librarySaveQueue.cjs");
+const { createBoardArchive } = require("./boardArchive.cjs");
 const { createHotkeyEngine, isSameHotkeyTarget } = require("./hotkeys.cjs");
 const { buildCropArgs } = require("./ffmpegArgs.cjs");
 const {
@@ -35,7 +36,6 @@ const {
   inferMime,
   allowedAudioExtensions,
   safeAudioExtension,
-  storedAudioExtension,
   isHttpUrl,
   isInsideMediaRoot
 } = require("./mediaFiles.cjs");
@@ -183,6 +183,7 @@ const externalControl = createExternalControlBridge({
   }
 });
 
+const boardArchive = createBoardArchive();
 let micRestoration;
 const shutdownLifecycle = createShutdownLifecycle({
   onShutdown: (reason) => {
@@ -196,6 +197,7 @@ const shutdownLifecycle = createShutdownLifecycle({
     corsairPressTracker.releaseAll();
     corsair.stop();
     void externalControl.stop();
+    boardArchive.cancel();
     if (updateCheckTimer) {
       clearInterval(updateCheckTimer);
       updateCheckTimer = undefined;
@@ -1242,17 +1244,7 @@ handleTrustedIpc("board:export", async (_event, board) => {
   });
   if (target.canceled || !target.filePath) return { ok: false, canceled: true };
   // Audio bytes are embedded so the backup stays valid after the originals are deleted.
-  const media = {};
-  for (const sound of board?.sounds || []) {
-    if (!sound.storedName || media[sound.storedName]) continue;
-    try {
-      media[sound.storedName] = (await fs.readFile(sound.mediaPath)).toString("base64");
-    } catch {
-      // Missing source audio: keep the slot in the backup, restore will skip it.
-    }
-  }
-  await fs.writeFile(target.filePath, JSON.stringify({ format: "sounddeck-board", version: 1, board, media }));
-  return { ok: true, filePath: target.filePath };
+  return boardArchive.exportBoard(board, target.filePath);
 });
 
 handleTrustedIpc("board:import", async () => {
@@ -1264,36 +1256,8 @@ handleTrustedIpc("board:import", async () => {
     filters: [{ name: "SoundDeck Board", extensions: ["sdboard"] }]
   });
   if (picked.canceled || !picked.filePaths[0]) return { ok: false, canceled: true };
-  let payload;
-  try {
-    payload = await readJson(picked.filePaths[0]);
-  } catch {
-    return { ok: false, reason: "unreadable-file" };
-  }
-  if (payload?.format !== "sounddeck-board" || !payload.board || !Array.isArray(payload.board.sounds)) {
-    return { ok: false, reason: "not-a-board-backup" };
-  }
   await ensureLibrary();
-  // Fresh ids and media files so a restored board never collides with the original.
-  const restoredPaths = new Map();
-  const sounds = [];
-  for (const sound of payload.board.sounds) {
-    if (!sound || typeof sound !== "object") continue;
-    const data = payload.media?.[sound.storedName];
-    if (typeof data !== "string") continue;
-    let mediaPath = restoredPaths.get(sound.storedName);
-    if (!mediaPath) {
-      const ext = storedAudioExtension(sound.storedName, sound.ext);
-      if (!ext) continue;
-      const storedName = `${crypto.randomUUID()}${ext}`;
-      mediaPath = path.join(mediaRoot(), storedName);
-      if (!isInsideMediaRoot(mediaRoot(), mediaPath)) continue;
-      await fs.writeFile(mediaPath, Buffer.from(data, "base64"), { flag: "wx" });
-      restoredPaths.set(sound.storedName, mediaPath);
-    }
-    sounds.push({ ...sound, id: crypto.randomUUID(), mediaPath, storedName: path.basename(mediaPath) });
-  }
-  return { ok: true, board: { ...payload.board, sounds } };
+  return boardArchive.importBoard(picked.filePaths[0], mediaRoot());
 });
 
 handleTrustedIpc("media:import", async (_event, filePaths) => {

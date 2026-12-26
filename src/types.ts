@@ -390,8 +390,8 @@ declare global {
     sounddeck: {
       loadLibrary: () => Promise<SoundLibrary>;
       saveLibrary: (library: SoundLibrary) => Promise<{ ok: boolean }>;
-      exportBoard: (board: SoundBoard) => Promise<{ ok: boolean; canceled?: boolean; filePath?: string }>;
-      importBoard: () => Promise<{ ok: boolean; canceled?: boolean; reason?: string; board?: SoundBoard }>;
+      exportBoard: (board: SoundBoard) => Promise<{ ok: boolean; canceled?: boolean; reason?: string; filePath?: string; missing?: number }>;
+      importBoard: () => Promise<{ ok: boolean; canceled?: boolean; reason?: string; board?: SoundBoard; missing?: number }>;
       revealLibrary: () => Promise<{ ok: boolean }>;
       importMedia: (paths: string[]) => Promise<MediaImportResult[]>;
       downloadMedia: (urls: string[]) => Promise<MediaImportResult[]>;

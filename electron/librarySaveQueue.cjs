@@ -3,6 +3,27 @@ const { renameSync } = require("node:fs");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 
+// Replaces `file` with `temporary`, retrying while a Windows antivirus or
+// indexer briefly holds a lock.
+async function replaceFile(temporary, file, { replace = renameSync, platform = process.platform, signal }) {
+  const retryUntil = Date.now() + 1000;
+  let backoff = 10;
+  for (;;) {
+    // No async gap between checking ownership and replacing the file,
+    // including retries.
+    signal.throwIfAborted();
+    try {
+      replace(temporary, file);
+      return;
+    } catch (error) {
+      const delay = Math.min(backoff, retryUntil - Date.now());
+      if (platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error.code) || delay <= 0) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      backoff = Math.min(backoff + 10, 100);
+    }
+  }
+}
+
 function createAtomicLibrarySave(file, { fileSystem = fs, replace = renameSync, platform = process.platform } = {}) {
   return async (library, signal) => {
     const temporary = `${file}.${randomUUID()}.tmp`;
@@ -10,22 +31,7 @@ function createAtomicLibrarySave(file, { fileSystem = fs, replace = renameSync, 
       await fileSystem.mkdir(path.dirname(file), { recursive: true });
       signal.throwIfAborted();
       await fileSystem.writeFile(temporary, JSON.stringify(library, null, 2), { flag: "wx", signal });
-      const retryUntil = Date.now() + 1000;
-      let backoff = 10;
-      for (;;) {
-        // No async gap between checking ownership and replacing the file,
-        // including retries after a Windows antivirus/indexer releases a lock.
-        signal.throwIfAborted();
-        try {
-          replace(temporary, file);
-          break;
-        } catch (error) {
-          const delay = Math.min(backoff, retryUntil - Date.now());
-          if (platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error.code) || delay <= 0) throw error;
-          await new Promise((resolve) => setTimeout(resolve, delay));
-          backoff = Math.min(backoff + 10, 100);
-        }
-      }
+      await replaceFile(temporary, file, { replace, platform, signal });
       return { ok: true };
     } finally {
       // Cleanup must not hold the save queue if the filesystem is stalled.
@@ -81,4 +87,4 @@ function createLibrarySaveQueue({ load, save, timeoutMs = 60000 }) {
   };
 }
 
-module.exports = { createLibrarySaveQueue, createAtomicLibrarySave };
+module.exports = { createLibrarySaveQueue, createAtomicLibrarySave, replaceFile };
