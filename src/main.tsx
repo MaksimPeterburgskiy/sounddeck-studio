@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import {
   AlertCircle,
@@ -57,6 +57,8 @@ import { findVirtualAudioCandidates, getDefaultDeviceLabel, isSelectableMediaDev
 import type { VirtualAudioCandidate } from "./lib/devices";
 import { acceleratorLooksReserved, formatBytes, formatDuration, getDefaultSoundEffects, makeBoard, nextBoard, normalizeLibrary, normalizeSoundEffects, now, RETRIGGER_MODES, retriggerModeLabel, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./lib/model";
 import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, getHotkeyBindings, orderTokens, sameHotkeyBindings } from "./lib/hotkeys";
+import { mountedPads, padAnchorAt, padAnchorTop, padIndexAt, padPosition, padRowCount, samePadLayout, visiblePadRows } from "./lib/padGrid";
+import type { PadLayout, PadRows } from "./lib/padGrid";
 import { fitPeaks, makeWaveform } from "./lib/waveform";
 import { compressorCurveDb, eqResponseDb, expanderCurveDb, highPassResponseDb, limiterCurveDb } from "./lib/micCurves";
 import { activeMicChainCount, addMicFilter, EQ_BAND_FIELDS, EQ_BAND_KINDS, EQ_BAND_LABELS, formatDb, formatParamValue, MIC_FILTER_TYPES, micChainEntryEnabled, micFilterDefinition, micFilterSummary, moveMicChainEntry, removeMicFilter, updateMicFilter } from "./lib/micFilters";
@@ -141,8 +143,7 @@ function App() {
   const [dragOverBoardId, setDragOverBoardId] = useState<string>("");
   const [lastMessage, setMessage] = useState<string | { audio: string }>("");
   const gridRef = useRef<HTMLDivElement>(null);
-  const padRectsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
-  const flipAnimsRef = useRef<Map<string, Animation>>(new Map());
+  const padLayoutRef = useRef<PadLayout | null>(null);
   // Tears down an in-flight pad drag (listeners, ghost, capture) if the
   // component unmounts mid-drag so global listeners never leak.
   const dragCleanupRef = useRef<(() => void) | null>(null);
@@ -552,41 +553,6 @@ function App() {
 
   const selectedSound = useMemo(() => activeBoard?.sounds.find((sound) => sound.id === selectedSoundId) || null, [activeBoard, selectedSoundId]);
   const editingClipSound = useMemo(() => activeBoard?.sounds.find((sound) => sound.id === editingClipId) || null, [activeBoard, editingClipId]);
-
-  // FLIP: smoothly slide pads to their new slots whenever the order changes.
-  // Positions are read from offsetLeft/offsetTop (layout coords, immune to any
-  // in-flight transform) so rapid reorders don't compound into jumpy deltas,
-  // and each slide is a fresh Web-Animations tween that replaces the last.
-  const padOrderKey = activeBoard ? `${activeBoard.id}:${activeBoard.sounds.map((sound) => sound.id).join(",")}` : "";
-  useLayoutEffect(() => {
-    const grid = gridRef.current;
-    if (!grid) return;
-    const previous = padRectsRef.current;
-    const anims = flipAnimsRef.current;
-    const next = new Map<string, { x: number; y: number }>();
-    const pads = grid.querySelectorAll<HTMLElement>(".pad");
-    pads.forEach((el) => {
-      const id = el.dataset.soundId;
-      if (!id) return;
-      const pos = { x: el.offsetLeft, y: el.offsetTop };
-      next.set(id, pos);
-      const old = previous.get(id);
-      if (!old) return;
-      const dx = old.x - pos.x;
-      const dy = old.y - pos.y;
-      if (!dx && !dy) return;
-      anims.get(id)?.cancel();
-      const anim = el.animate(
-        [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "translate(0px, 0px)" }],
-        { duration: 260, easing: "cubic-bezier(0.25, 0.8, 0.25, 1)" }
-      );
-      anims.set(id, anim);
-      anim.onfinish = () => {
-        if (anims.get(id) === anim) anims.delete(id);
-      };
-    });
-    padRectsRef.current = next;
-  }, [padOrderKey]);
 
   const refreshDevicesAndRetryPreferredDevices = useCallback(async (manual = false) => {
     if (audioSetupPending.current || !libraryRef.current) return;
@@ -1006,50 +972,21 @@ function App() {
     // Move the dragged pad to the grid cell its centre currently overlaps.
     const placeAtPointer = () => {
       const grid = gridRef.current;
-      if (!grid) return;
+      const layout = padLayoutRef.current;
+      const count = libraryRef.current?.boards.find((board) => board.id === startBoardId)?.sounds.length;
+      if (!grid || !layout || !count) return;
       // Treat the whole grid (including the dragged pad's own cell) as a
       // uniform row x column matrix and resolve the card to a target cell,
       // then move the pad there. Including the dragged cell keeps the grid
       // hole-free, so "end of a row" is a real cell and the corners are stable.
-      // Layout coords (offset*) are used so in-flight slide animations don't
-      // skew the boxes.
-      const pads = Array.from(grid.querySelectorAll<HTMLElement>(".pad[data-sound-id]"));
-      if (!pads.length) return;
-      const origin = (pads[0].offsetParent ?? document.body).getBoundingClientRect();
-      const boxes = pads.map((padEl) => ({
-        top: origin.top + padEl.offsetTop,
-        bottom: origin.top + padEl.offsetTop + padEl.offsetHeight,
-        right: origin.left + padEl.offsetLeft + padEl.offsetWidth
-      }));
-      const total = boxes.length;
+      // Cells come from the layout rather than the DOM: off-screen pads aren't
+      // mounted, and in-flight slide animations would skew the boxes.
+      const origin = grid.getBoundingClientRect();
       // Resolve placement from the dragged card's centre (not the grab point,
       // which sits in a corner) — it tracks where the card visually sits.
       const pointX = lastX - offsetX + rect.width / 2;
       const pointY = lastY - offsetY + rect.height / 2;
-      // Column count = pads sharing the first row's top.
-      let cols = 0;
-      while (cols < total && boxes[cols].top <= boxes[0].top + 4) cols += 1;
-      cols = Math.max(1, cols);
-      const colRights = boxes.slice(0, cols).map((box) => box.right);
-      // Distinct rows, top to bottom.
-      const rows: { top: number; bottom: number }[] = [];
-      for (const box of boxes) {
-        const last = rows[rows.length - 1];
-        if (!last || box.top > last.top + 4) rows.push({ top: box.top, bottom: box.bottom });
-        else last.bottom = Math.max(last.bottom, box.bottom);
-      }
-      let target: number;
-      if (pointY > rows[rows.length - 1].bottom) {
-        target = total - 1; // below everything → end of the list
-      } else {
-        // Both axes use the cell's far edge (bottom / right) so the card's
-        // centre maps into whichever cell it visually overlaps.
-        let rowIdx = rows.findIndex((row) => pointY <= row.bottom);
-        if (rowIdx < 0) rowIdx = 0; // above the grid → first row
-        let col = colRights.findIndex((right) => pointX <= right);
-        if (col < 0) col = cols - 1; // right of the last column
-        target = Math.min(rowIdx * cols + col, total - 1);
-      }
+      const target = padIndexAt(layout, count, pointX - origin.left, pointY - origin.top);
       movePadToIndex(startBoardId, soundId, target);
     };
 
@@ -1497,28 +1434,25 @@ function App() {
                 <input type="file" multiple accept=".wav,.mp3,.ogg,.flac,.m4a,.aac,.webm,audio/*" onChange={(event) => void importFiles(Array.from(event.currentTarget.files || []))} />
               </label>
             </div>
-            <div className="soundGrid" ref={gridRef}>
-              {activeBoard.sounds.map((sound) => (
-                <SoundPad
-                  key={sound.id}
-                  sound={sound}
-                  outputLabel={soundOutputs[sound.outputTarget]}
-                  engine={engineRef.current}
-                  selected={selectedSoundId === sound.id}
-                  playing={playingIds.includes(sound.id)}
-                  hotkeyProblem={failedHotkeys.has(sound.id)}
-                  onPlay={triggerSound}
-                  onStop={stopSound}
-                  onRelease={onPadRelease}
-                  onEditClip={setEditingClipId}
-                  onSelect={setSelectedSoundId}
-                  onDelete={onPadDelete}
-                  onChange={onPadChange}
-                  dragging={draggingSoundId === sound.id}
-                  onGrabStart={onPadGrab}
-                />
-              ))}
-            </div>
+            <PadGrid
+              gridRef={gridRef}
+              layoutRef={padLayoutRef}
+              sounds={activeBoard.sounds}
+              outputLabels={soundOutputs}
+              engine={engineRef.current}
+              selectedId={selectedSoundId}
+              playingIds={playingIds}
+              failedHotkeys={failedHotkeys}
+              draggingId={draggingSoundId}
+              onPlay={triggerSound}
+              onStop={stopSound}
+              onRelease={onPadRelease}
+              onEditClip={setEditingClipId}
+              onSelect={setSelectedSoundId}
+              onDelete={onPadDelete}
+              onChange={onPadChange}
+              onGrabStart={onPadGrab}
+            />
             {selectedSound && <SoundEditor sound={selectedSound} outputLabels={soundOutputs} hotkeyTapFallback={hotkeyFallsBackToTap(selectedSound.hotkey, hotkeyResults, capabilities?.hotkeys)} onChange={(patch) => updateSound(selectedSound.id, patch)} onClose={() => setSelectedSoundId("")} />}
             {editingClipSound && (
               <ClipEditor
@@ -1774,13 +1708,7 @@ function BoardTitle({ name, onRename }: { name: string; onRename: (name: string)
   );
 }
 
-const SoundPad = React.memo(function SoundPad(props: {
-  sound: SoundSlot;
-  outputLabel: string;
-  engine: AudioEngine | null;
-  selected: boolean;
-  playing: boolean;
-  hotkeyProblem: boolean;
+type PadActions = {
   onPlay: (sound: SoundSlot, pressId?: string) => void;
   onStop: (soundId: string) => void;
   onRelease: (pressId: string) => void;
@@ -1788,8 +1716,201 @@ const SoundPad = React.memo(function SoundPad(props: {
   onSelect: (soundId: string) => void;
   onDelete: (soundId: string) => void;
   onChange: (soundId: string, patch: Partial<SoundSlot>) => void;
-  dragging: boolean;
   onGrabStart: (soundId: string, event: React.PointerEvent) => void;
+};
+
+function measurePadLayout(ruler: HTMLElement, grid: HTMLElement): PadLayout | null {
+  const pad = grid.querySelector<HTMLElement>(".pad");
+  if (!pad) return null;
+  const { gridTemplateColumns, columnGap, rowGap } = getComputedStyle(ruler);
+  const columns = gridTemplateColumns.split(" ");
+  // Rows stretch pads to the last measured height, so read this one unstretched.
+  pad.style.alignSelf = "start";
+  const rowHeight = parseFloat(getComputedStyle(pad).height);
+  pad.style.alignSelf = "";
+  return { columns: columns.length, columnWidth: parseFloat(columns[0]), columnGap: parseFloat(columnGap), rowHeight, rowGap: parseFloat(rowGap) };
+}
+
+// Mounts only the rows near the viewport. The grid keeps a track for every row,
+// so mounted pads sit in their real cells and the page keeps its full height.
+function PadGrid({ gridRef, layoutRef, sounds, outputLabels, engine, selectedId, playingIds, failedHotkeys, draggingId, onPlay, onRelease, ...actions }: PadActions & {
+  gridRef: React.RefObject<HTMLDivElement | null>;
+  layoutRef: React.RefObject<PadLayout | null>;
+  sounds: SoundSlot[];
+  outputLabels: Record<SoundSlot["outputTarget"], string>;
+  engine: AudioEngine | null;
+  selectedId: string;
+  playingIds: string[];
+  failedHotkeys: Set<string>;
+  draggingId: string;
+}) {
+  // Empty until the first pad has been measured.
+  const [view, setView] = useState<{ layout: PadLayout; rows: PadRows } | null>(null);
+  const [focusedId, setFocusedId] = useState("");
+  const [heldPresses, setHeldPresses] = useState<ReadonlyMap<string, string>>(new Map());
+  const rulerRef = useRef<HTMLDivElement>(null);
+  const anchorRef = useRef<{ index: number; offset: number } | null>(null);
+  const anchoredScrollRef = useRef(-1);
+  const orderRef = useRef<SoundSlot[]>([]);
+  const slidesRef = useRef(new WeakMap<Element, Animation>());
+
+  const showRows = (layout: PadLayout, top: number) => {
+    layoutRef.current = layout;
+    const rows = visiblePadRows(layout, sounds.length, top, window.innerHeight);
+    setView((current) => current?.layout === layout && current.rows.first === rows.first && current.rows.last === rows.last ? current : { layout, rows });
+  };
+
+  const updateRows = useEventCallback(() => {
+    const grid = gridRef.current;
+    const layout = view?.layout ?? (grid && rulerRef.current && measurePadLayout(rulerRef.current, grid));
+    if (grid && layout) showRows(layout, -grid.getBoundingClientRect().top);
+  });
+
+  // Reflowing the columns moves every pad to a different row. Scroll with the
+  // pad that was at the top, and keep it until the user scrolls so that
+  // resizing back and forth returns to the same place.
+  const updateLayout = useEventCallback(() => {
+    const grid = gridRef.current;
+    const previous = view?.layout;
+    const layout = grid && rulerRef.current && measurePadLayout(rulerRef.current, grid);
+    if (!grid || !previous || !layout || samePadLayout(previous, layout)) return;
+    const top = -grid.getBoundingClientRect().top;
+    if (top > 0) anchorRef.current ??= padAnchorAt(previous, top);
+    const anchor = anchorRef.current;
+    const nextTop = anchor ? padAnchorTop(layout, anchor) : top;
+    flushSync(() => showRows(layout, nextTop));
+    if (!anchor) return;
+    window.scrollBy(0, grid.getBoundingClientRect().top + nextTop);
+    anchoredScrollRef.current = window.scrollY;
+  });
+
+  useLayoutEffect(updateRows, [sounds.length, updateRows]);
+
+  useEffect(() => {
+    // Render in the same frame as the scroll so fast scrolling doesn't outrun the pads.
+    const onScroll = () => {
+      if (Math.abs(window.scrollY - anchoredScrollRef.current) >= 1) anchorRef.current = null;
+      flushSync(updateRows);
+    };
+    const observer = new ResizeObserver(updateLayout);
+    observer.observe(rulerRef.current!);
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", updateRows);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", updateRows);
+    };
+  }, [updateLayout, updateRows]);
+
+  // Fade in pads that are new to the board, and slide the others to their new
+  // slots whenever the order changes. Pads that only scroll into view do neither.
+  // Slides start from the previous slot rather than the on-screen position, so
+  // rapid reorders don't compound into jumpy deltas.
+  const layout = view?.layout;
+  useLayoutEffect(() => {
+    const previous = orderRef.current;
+    if (!layout || (previous.length === sounds.length && previous.every((sound, index) => sound.id === sounds[index].id))) return;
+    orderRef.current = sounds;
+    const previousIndexes = new Map(previous.map((sound, index) => [sound.id, index]));
+    const indexes = new Map(sounds.map((sound, index) => [sound.id, index]));
+    gridRef.current?.querySelectorAll<HTMLElement>(".pad").forEach((pad, order) => {
+      const from = previousIndexes.get(pad.dataset.soundId!);
+      const to = indexes.get(pad.dataset.soundId!)!;
+      if (from === to) return;
+      if (from === undefined) {
+        pad.animate(
+          { opacity: [0, 1], transform: ["translateY(14px) scale(0.97)", "none"] },
+          { duration: 400, delay: Math.min(order, 6) * 40, easing: "cubic-bezier(0.2, 0.9, 0.3, 1)", fill: "backwards" }
+        );
+        return;
+      }
+      const start = padPosition(layout, from);
+      const end = padPosition(layout, to);
+      slidesRef.current.get(pad)?.cancel();
+      slidesRef.current.set(pad, pad.animate(
+        [{ transform: `translate(${start.x - end.x}px, ${start.y - end.y}px)` }, { transform: "translate(0px, 0px)" }],
+        { duration: 260, easing: "cubic-bezier(0.25, 0.8, 0.25, 1)" }
+      ));
+    });
+  }, [sounds, layout, gridRef]);
+
+  const playPad = useEventCallback((sound: SoundSlot, pressId?: string) => {
+    if (pressId) setHeldPresses((current) => new Map(current).set(pressId, sound.id));
+    onPlay(sound, pressId);
+  });
+  const releasePad = useEventCallback((pressId: string) => {
+    setHeldPresses((current) => {
+      const next = new Map(current);
+      return next.delete(pressId) ? next : current;
+    });
+    onRelease(pressId);
+  });
+
+  // Unmounting a held, dragged or focused pad would end the hold, the pointer
+  // capture or the focus. The focused pad's neighbours and both ends of the
+  // board stay too, so Tab reaches the same pads as if all were mounted.
+  const pinned = [0, sounds.length - 1];
+  if (draggingId || focusedId || heldPresses.size) {
+    const kept = new Set([draggingId, ...heldPresses.values()]);
+    sounds.forEach((sound, index) => {
+      if (kept.has(sound.id)) pinned.push(index);
+      if (sound.id === focusedId) pinned.push(index - 1, index, index + 1);
+    });
+  }
+  const mounted = view ? mountedPads(view.layout, sounds.length, view.rows, pinned) : sounds.length ? [0] : [];
+
+  return (
+    <>
+      <div className="soundGrid padRuler" ref={rulerRef} aria-hidden="true" />
+      <div
+        className="soundGrid"
+        ref={gridRef}
+        style={view && sounds.length ? { gridTemplateRows: `repeat(${padRowCount(view.layout, sounds.length)}, ${view.layout.rowHeight}px)` } : undefined}
+        onFocus={(event) => setFocusedId(event.target.closest<HTMLElement>(".pad")?.dataset.soundId ?? "")}
+        onBlur={(event) => {
+          // Moving to another pad is handled by its focus event. Unpinning here
+          // would unmount that pad first. The element also stays active when the
+          // whole window loses focus.
+          if (event.currentTarget.contains(event.relatedTarget) || document.activeElement === event.target) return;
+          setFocusedId("");
+        }}
+      >
+        {mounted.map((index) => {
+          const sound = sounds[index];
+          return (
+            <SoundPad
+              key={sound.id}
+              {...actions}
+              sound={sound}
+              row={view ? Math.floor(index / view.layout.columns) + 1 : undefined}
+              column={view ? index % view.layout.columns + 1 : undefined}
+              outputLabel={outputLabels[sound.outputTarget]}
+              engine={engine}
+              selected={selectedId === sound.id}
+              playing={playingIds.includes(sound.id)}
+              hotkeyProblem={failedHotkeys.has(sound.id)}
+              dragging={draggingId === sound.id}
+              onPlay={playPad}
+              onRelease={releasePad}
+            />
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
+const SoundPad = React.memo(function SoundPad(props: PadActions & {
+  sound: SoundSlot;
+  row?: number;
+  column?: number;
+  outputLabel: string;
+  engine: AudioEngine | null;
+  selected: boolean;
+  playing: boolean;
+  hotkeyProblem: boolean;
+  dragging: boolean;
 }) {
   const { sound } = props;
   const heldPointers = useRef(new Map<number, string>());
@@ -1830,7 +1951,7 @@ const SoundPad = React.memo(function SoundPad(props: {
     <article
       className={`pad${props.selected ? " selected" : ""}${props.playing ? " playing" : ""}${props.dragging ? " dragging" : ""}`}
       data-sound-id={sound.id}
-      style={{ "--pad": sound.color } as React.CSSProperties}
+      style={{ "--pad": sound.color, gridRow: props.row, gridColumn: props.column } as React.CSSProperties}
     >
       <div
         className="padDrag"
