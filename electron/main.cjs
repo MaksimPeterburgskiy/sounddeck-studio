@@ -632,6 +632,7 @@ const urlImporter = createUrlImporter({
   fs,
   spawn,
   tmpdir: () => os.tmpdir(),
+  mediaRoot,
   candidates: ytDlpCandidates,
   startFailureGuidance: app.isPackaged
     ? "Reinstall SoundDeck Studio and try again."

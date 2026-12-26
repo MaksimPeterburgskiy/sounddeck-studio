@@ -32,6 +32,7 @@ function setup(run, options = {}) {
   const importer = createUrlImporter({
     fs,
     tmpdir: () => temp,
+    mediaRoot: () => library,
     candidates: (args) => [{ command: "yt-dlp", args, env: {} }],
     spawn: (_command, args, { cwd, env }) => {
       const child = Object.assign(new EventEmitter(), {
@@ -97,6 +98,7 @@ describe("createUrlImporter", () => {
     ]);
     expect(terminate).toHaveBeenCalledExactlyOnceWith(children[0]);
     expect(await fs.readdir(temp)).toEqual([]);
+    expect(await fs.readdir(library)).toEqual([]);
 
     expect(await importer.download(["https://example.com/next"], "next")).toEqual([
       expect.objectContaining({ ok: true, sourceUrl: "https://example.com/next" })
@@ -118,6 +120,47 @@ describe("createUrlImporter", () => {
 
     expect(await importer.download(["https://example.com/a"], "job")).toEqual([
       expect.objectContaining({ ok: false, canceled: true })
+    ]);
+    expect(await fs.readdir(library)).toEqual([]);
+  });
+
+  it("moves the download into the library without copying it", async () => {
+    let inode;
+    const copyFile = vi.fn();
+    const { importer } = setup(async (child) => {
+      await fs.writeFile(path.join(child.cwd, "clip.wav"), "audio");
+      inode = (await fs.stat(path.join(child.cwd, "clip.wav"))).ino;
+      child.emit("close", 0);
+    }, { fs: { ...fs, copyFile } });
+    const [result] = await importer.download(["https://example.com/a"], "job");
+
+    expect(copyFile).not.toHaveBeenCalled();
+    expect((await fs.stat(result.mediaPath)).ino).toBe(inode);
+  });
+
+  it("copies when the library is on another volume and never overwrites", async () => {
+    const rename = vi.fn(async () => { throw Object.assign(new Error("cross-device link"), { code: "EXDEV" }); });
+    const { importer } = setup(finishDownload, { fs: { ...fs, rename } });
+    const [result] = await importer.download(["https://example.com/a"], "job");
+    expect(await fs.readFile(result.mediaPath, "utf8")).toBe("audio");
+    expect(await fs.readdir(library)).toEqual([path.basename(result.mediaPath)]);
+
+    await fs.writeFile(result.mediaPath, "existing");
+    expect(await importer.download(["https://example.com/a"], "job")).toEqual([expect.objectContaining({ ok: false })]);
+    expect(await fs.readFile(result.mediaPath, "utf8")).toBe("existing");
+  });
+
+  it("removes a partial copy when publishing fails", async () => {
+    const { importer } = setup(finishDownload, { fs: {
+      ...fs,
+      rename: async () => { throw Object.assign(new Error("cross-device link"), { code: "EXDEV" }); },
+      copyFile: async (_source, dest) => {
+        await fs.writeFile(dest, "au");
+        throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+      }
+    } });
+    expect(await importer.download(["https://example.com/a"], "job")).toEqual([
+      expect.objectContaining({ ok: false, reason: "no space left on device" })
     ]);
     expect(await fs.readdir(library)).toEqual([]);
   });
@@ -152,17 +195,21 @@ describe("createUrlImporter", () => {
 
   it("reclaims only old job folders", async () => {
     const { importer } = setup(() => undefined);
-    const abandoned = path.join(temp, "sounddeck-ytdlp-old");
-    await fs.mkdir(abandoned);
-    await fs.writeFile(path.join(abandoned, "clip.wav.part"), "aud");
+    for (const abandoned of [path.join(temp, "sounddeck-ytdlp-old"), path.join(library, ".download-old")]) {
+      await fs.mkdir(abandoned);
+      await fs.writeFile(path.join(abandoned, "clip.wav.part"), "aud");
+    }
+    await fs.writeFile(path.join(library, "sound.wav"), "audio");
     await fs.mkdir(path.join(temp, "unrelated"));
     await fs.writeFile(path.join(temp, "sounddeck-ytdlp-file"), "");
 
     await importer.reclaimAbandoned();
     expect(await fs.readdir(temp)).toContain("sounddeck-ytdlp-old");
+    expect(await fs.readdir(library)).toContain(".download-old");
 
     await importer.reclaimAbandoned(Date.now() + 2 * 60 * 60 * 1000);
     expect((await fs.readdir(temp)).sort()).toEqual(["sounddeck-ytdlp-file", "unrelated"]);
+    expect(await fs.readdir(library)).toEqual(["sound.wav"]);
   });
 });
 

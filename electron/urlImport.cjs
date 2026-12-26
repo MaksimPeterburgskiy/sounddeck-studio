@@ -1,8 +1,11 @@
 // URL audio import: runs yt-dlp as cancellable jobs and publishes the audio
 // they download. Kept out of main.cjs so it can be tested without Electron.
 const path = require("node:path");
+const { constants } = require("node:fs");
 
 const WORK_PREFIX = "sounddeck-ytdlp-";
+// Downloads are staged inside the media folder, so publishing one is a rename.
+const STAGING_PREFIX = ".download-";
 const PROGRESS_TAG = "sounddeck-progress";
 
 // Per-connection limit for a server that sends nothing at all. yt-dlp's own
@@ -59,6 +62,7 @@ function createUrlImporter({
   fs,
   spawn,
   tmpdir,
+  mediaRoot,
   candidates,
   startFailureGuidance = "",
   detached = false,
@@ -209,17 +213,34 @@ function createUrlImporter({
     }
   }
 
+  // Moves a finished download into the library. When a rename isn't possible
+  // (the folders are on different volumes, or a virus scanner still holds the
+  // file) it copies instead, and the job's cleanup removes the source.
+  async function publishFile(source, dest) {
+    if (await fs.lstat(dest).then(() => true, () => false)) throw new Error("The library already has this file.");
+    try {
+      await fs.rename(source, dest);
+    } catch {
+      try {
+        await fs.copyFile(source, dest, constants.COPYFILE_EXCL);
+      } catch (error) {
+        if (error.code !== "EEXIST") await fs.rm(dest, { force: true });
+        throw error;
+      }
+    }
+  }
+
   async function importUrl(url, signal) {
     const failed = (reason, extra) => [{ ok: false, sourceUrl: url, sourcePath: url, reason, ...extra }];
     if (!isUrl(url)) return failed("Enter an HTTP or HTTPS URL.");
 
     const published = [];
     let scratchDir = "";
+    let downloadDir = "";
     try {
       throwIfStopped(signal);
       scratchDir = await fs.mkdtemp(path.join(tmpdir(), WORK_PREFIX));
-      const downloadDir = path.join(scratchDir, "audio");
-      await fs.mkdir(downloadDir);
+      downloadDir = await fs.mkdtemp(path.join(mediaRoot(), STAGING_PREFIX));
       await runYtDlp([
         "--no-playlist",
         "--socket-timeout", String(SOCKET_TIMEOUT_SECONDS),
@@ -228,15 +249,17 @@ function createUrlImporter({
         "--no-quiet", "--progress", "--newline",
         "--progress-template", `download:${PROGRESS_TAG} %(progress.status)s %(progress.downloaded_bytes)s`,
         "--format", "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-        "--output", "%(title).180B.%(ext)s",
+        // The library keeps 80 characters of a title. Trimming here too keeps
+        // the longer staging path within the Windows path limit.
+        "--output", "%(title).180B.%(ext)s", "--trim-filenames", "80",
         url
       ], { cwd: downloadDir, scratchDir, signal });
       const downloaded = (await listFilesRecursive(downloadDir)).filter(isAudioFile);
       if (!downloaded.length) return failed("No supported audio found at this URL.");
       const imported = await importFiles(downloaded, async (source, dest) => {
         throwIfStopped(signal);
+        await publishFile(source, dest);
         published.push(dest);
-        await fs.copyFile(source, dest);
       });
       throwIfStopped(signal);
       return imported.map((result) => ({ ...result, sourceUrl: url }));
@@ -245,7 +268,7 @@ function createUrlImporter({
       await Promise.all(published.map((file) => fs.rm(file, { force: true }).catch(() => undefined)));
       return failed(error?.message || "Download failed.", signal.aborted ? { canceled: true } : undefined);
     } finally {
-      await removeDir(scratchDir);
+      await Promise.all([removeDir(downloadDir), removeDir(scratchDir)]);
     }
   }
 
@@ -292,15 +315,16 @@ function createUrlImporter({
 
   // Removes job folders left behind by a crash or a forced shutdown.
   async function reclaimAbandoned(now = Date.now()) {
-    const root = tmpdir();
-    try {
-      for (const name of await fs.readdir(root)) {
-        if (!name.startsWith(WORK_PREFIX)) continue;
-        const dir = path.join(root, name);
-        if (await isAbandoned(dir, now).catch(() => false)) await removeDir(dir);
+    for (const [root, prefix] of [[tmpdir(), WORK_PREFIX], [mediaRoot(), STAGING_PREFIX]]) {
+      try {
+        for (const name of await fs.readdir(root)) {
+          if (!name.startsWith(prefix)) continue;
+          const dir = path.join(root, name);
+          if (await isAbandoned(dir, now).catch(() => false)) await removeDir(dir);
+        }
+      } catch {
+        // Best effort: the next launch tries again.
       }
-    } catch {
-      // Best effort: the next launch tries again.
     }
   }
 
