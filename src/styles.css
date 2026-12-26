@@ -779,8 +779,6 @@ small { color: var(--text-dim); font-size: 12px; }
 .padDrag:hover { color: var(--text); background: var(--surface-3); border-color: var(--line-bright); }
 .padDrag:active { cursor: grabbing; }
 
-body.draggingPad, body.draggingPad * { cursor: grabbing !important; user-select: none; }
-
 /* The dragged card stays as a faded placeholder so its ghost reads clearly. */
 .pad.dragging {
   opacity: 0.25;
@@ -796,6 +794,8 @@ body.draggingPad, body.draggingPad * { cursor: grabbing !important; user-select:
   z-index: 1000;
   margin: 0;
   pointer-events: none;
+  /* Holds pointer capture while dragging, so this is the cursor everywhere. */
+  cursor: grabbing;
   opacity: 1;
   animation: none;
   /* No transition: the clone must snap to the cursor, not ease toward it. */
