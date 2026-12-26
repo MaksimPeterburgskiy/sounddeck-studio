@@ -1,6 +1,15 @@
-const toDb = (value) => 20 * Math.log10(Math.max(1e-12, value));
+const MIN_LEVEL = 1e-12;
+const toDb = (value) => 20 * Math.log10(Math.max(MIN_LEVEL, value));
 const toGain = (db) => 10 ** (db / 20);
 const timeCoefficient = (ms) => Math.exp(-1 / (sampleRate * ms * 0.001));
+// Keep the original dB comparisons near boundaries where a linear conversion can round differently.
+const FAST_PATH_MARGIN_DB = 1;
+
+function readSample(input, index) {
+  if (!input) return 0;
+  const sample = input[index];
+  return Number.isFinite(sample) ? sample : 0;
+}
 
 function updateNumbers(target, params, ranges) {
   if (!params || typeof params !== "object") return;
@@ -12,14 +21,15 @@ function updateNumbers(target, params, ranges) {
 }
 
 class DynamicsProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor({ linearMeter = false } = {}) {
     super();
     this.disposed = false;
     this.reductionDb = 0;
     this.smoothCoefficient = timeCoefficient(10);
+    this.linearMeter = linearMeter;
     this.meterEnabled = false;
     this.meterSamples = 0;
-    this.meterMinimum = 0;
+    this.meterMinimum = this.linearMeter ? 1 : 0;
     this.meterInterval = Math.max(1, Math.round(sampleRate * 0.05));
     this.meterMessage = { type: "gr", db: 0 };
     this.port.onmessage = (event) => {
@@ -29,7 +39,7 @@ class DynamicsProcessor extends AudioWorkletProcessor {
       if (message?.type === "meter" && typeof message.enabled === "boolean") {
         this.meterEnabled = message.enabled;
         this.meterSamples = 0;
-        this.meterMinimum = 0;
+        this.meterMinimum = this.linearMeter ? 1 : 0;
       }
     };
   }
@@ -38,22 +48,24 @@ class DynamicsProcessor extends AudioWorkletProcessor {
     if (this.disposed) return false;
     const input = inputs[0]?.[0];
     const output = outputs[0]?.[0];
-    if (!output) return true;
-    for (let index = 0; index < output.length; index += 1) {
-      const raw = input?.[index] ?? 0;
-      const processed = this.processSample(Number.isFinite(raw) ? raw : 0);
-      output[index] = input ? processed : 0;
-      if (!this.meterEnabled) continue;
-      this.meterMinimum = Math.min(this.meterMinimum, this.reductionDb);
-      this.meterSamples += 1;
-      if (this.meterSamples >= this.meterInterval) {
-        this.meterMessage.db = Math.round(this.meterMinimum * 10) / 10 || 0;
-        this.port.postMessage(this.meterMessage);
-        this.meterSamples = 0;
-        this.meterMinimum = 0;
-      }
+    if (output) {
+      // Advance filter history through silence, but don't emit delayed samples during a gap.
+      this.processBlock(input, output);
+      if (!input) output.fill(0);
     }
     return true;
+  }
+
+  meter(value) {
+    this.meterMinimum = Math.min(this.meterMinimum, value);
+    this.meterSamples += 1;
+    if (this.meterSamples < this.meterInterval) return;
+    // The limiter already works in linear gain. Convert just the minimum once per interval.
+    const db = this.linearMeter ? toDb(this.meterMinimum) : this.meterMinimum;
+    this.meterMessage.db = Math.round(db * 10) / 10 || 0;
+    this.port.postMessage(this.meterMessage);
+    this.meterSamples = 0;
+    this.meterMinimum = this.linearMeter ? 1 : 0;
   }
 }
 
@@ -73,20 +85,33 @@ class CompressorProcessor extends DynamicsProcessor {
     this.attackCoefficient = timeCoefficient(this.params.attackMs);
     this.releaseCoefficient = timeCoefficient(this.params.releaseMs);
     this.makeupTarget = toGain(this.params.makeupDb);
+    this.slope = 1 / this.params.ratio - 1;
+    this.halfKnee = this.params.kneeDb / 2;
+    this.belowKnee = toGain(this.params.thresholdDb - this.halfKnee - FAST_PATH_MARGIN_DB);
   }
 
-  processSample(input) {
-    const { thresholdDb, ratio, kneeDb } = this.params;
-    const over = toDb(Math.abs(input)) - thresholdDb;
-    const slope = 1 / ratio - 1;
-    let target = 0;
-    if (over >= kneeDb / 2) target = slope * over;
-    else if (over > -kneeDb / 2) target = slope * (over + kneeDb / 2) ** 2 / (2 * kneeDb);
-    // Smooth branching peak detector in the gain computer's log domain.
-    const coefficient = target < this.reductionDb ? this.attackCoefficient : this.releaseCoefficient;
-    this.reductionDb = target + coefficient * (this.reductionDb - target);
-    this.makeupGain = this.makeupTarget + this.smoothCoefficient * (this.makeupGain - this.makeupTarget);
-    return input * toGain(this.reductionDb) * this.makeupGain;
+  processBlock(input, output) {
+    const { thresholdDb, kneeDb } = this.params;
+    const { slope, halfKnee, belowKnee, attackCoefficient, releaseCoefficient, makeupTarget, smoothCoefficient } = this;
+    let { reductionDb, makeupGain } = this;
+    for (let i = 0; i < output.length; i += 1) {
+      const sample = readSample(input, i);
+      const magnitude = Math.abs(sample);
+      let target = 0;
+      if (magnitude >= belowKnee) {
+        const over = toDb(magnitude) - thresholdDb;
+        if (over >= halfKnee) target = slope * over;
+        else if (over > -halfKnee) target = slope * (over + halfKnee) ** 2 / (2 * kneeDb);
+      }
+      // Smooth branching peak detector in the gain computer's log domain.
+      const coefficient = target < reductionDb ? attackCoefficient : releaseCoefficient;
+      reductionDb = target + coefficient * (reductionDb - target);
+      makeupGain = makeupTarget + smoothCoefficient * (makeupGain - makeupTarget);
+      output[i] = (reductionDb === 0 ? sample : sample * toGain(reductionDb)) * makeupGain;
+      if (this.meterEnabled) this.meter(reductionDb);
+    }
+    this.reductionDb = reductionDb;
+    this.makeupGain = makeupGain;
   }
 }
 
@@ -111,24 +136,50 @@ class ExpanderProcessor extends DynamicsProcessor {
     this.releaseCoefficient = timeCoefficient(this.params.releaseMs);
     this.holdSamples = Math.round(this.params.holdMs * sampleRate * 0.001);
     this.holdRemaining = Math.min(this.holdRemaining, this.holdSamples);
+    const { thresholdDb, hysteresisDb, ratio, rangeDb } = this.params;
+    this.aboveThreshold = toGain(thresholdDb + FAST_PATH_MARGIN_DB);
+    this.holdThresholdDb = thresholdDb - hysteresisDb;
+    this.slope = ratio - 1;
+    const belowRange = this.slope > 0 ? toGain(thresholdDb + rangeDb / this.slope - FAST_PATH_MARGIN_DB) : 0;
+    // A shallow slope can put the range limit below the detector's -240 dB floor.
+    this.belowRange = belowRange > MIN_LEVEL ? belowRange : 0;
   }
 
-  processSample(input) {
-    const magnitude = Math.abs(input);
-    const detectorCoefficient = magnitude > this.envelope ? this.detectorAttack : this.detectorRelease;
-    this.envelope = magnitude + detectorCoefficient * (this.envelope - magnitude);
-    const level = toDb(this.envelope);
-    const { thresholdDb, hysteresisDb, ratio, rangeDb } = this.params;
-    if (level >= thresholdDb) this.open = true;
-    if (this.open) {
-      if (level >= thresholdDb - hysteresisDb) this.holdRemaining = this.holdSamples;
-      else if (this.holdRemaining > 0) this.holdRemaining -= 1;
-      else this.open = false;
+  processBlock(input, output) {
+    const { thresholdDb, rangeDb } = this.params;
+    const { detectorAttack, detectorRelease, attackCoefficient, releaseCoefficient, holdSamples } = this;
+    const { aboveThreshold, holdThresholdDb, slope, belowRange } = this;
+    let { envelope, open, holdRemaining, reductionDb } = this;
+    for (let i = 0; i < output.length; i += 1) {
+      const sample = readSample(input, i);
+      const magnitude = Math.abs(sample);
+      const detectorCoefficient = magnitude > envelope ? detectorAttack : detectorRelease;
+      envelope = magnitude + detectorCoefficient * (envelope - magnitude);
+      let target = 0;
+      if (envelope > aboveThreshold) {
+        open = true;
+        holdRemaining = holdSamples;
+      } else if (!open && envelope < belowRange) {
+        target = rangeDb;
+      } else {
+        const level = toDb(envelope);
+        if (level >= thresholdDb) open = true;
+        if (open) {
+          if (level >= holdThresholdDb) holdRemaining = holdSamples;
+          else if (holdRemaining > 0) holdRemaining -= 1;
+          else open = false;
+        }
+        if (!open) target = Math.max(rangeDb, Math.min(0, slope * (level - thresholdDb)));
+      }
+      const coefficient = target > reductionDb ? attackCoefficient : releaseCoefficient;
+      reductionDb = target + coefficient * (reductionDb - target);
+      output[i] = reductionDb === 0 ? sample : sample * toGain(reductionDb);
+      if (this.meterEnabled) this.meter(reductionDb);
     }
-    const target = this.open ? 0 : Math.max(rangeDb, Math.min(0, (ratio - 1) * (level - thresholdDb)));
-    const coefficient = target > this.reductionDb ? this.attackCoefficient : this.releaseCoefficient;
-    this.reductionDb = target + coefficient * (this.reductionDb - target);
-    return input * toGain(this.reductionDb);
+    this.envelope = envelope;
+    this.open = open;
+    this.holdRemaining = holdRemaining;
+    this.reductionDb = reductionDb;
   }
 }
 
@@ -188,17 +239,27 @@ class DeesserProcessor extends DynamicsProcessor {
     }
   }
 
-  processSample(input) {
-    const level = toDb(Math.abs(this.bandPass.processSample(input)));
-    const coefficient = level > this.envelopeDb ? this.detectorAttack : this.detectorRelease;
-    this.envelopeDb = level + coefficient * (this.envelopeDb - level);
-    const target = -Math.min(this.params.maxReductionDb, Math.max(0, (this.envelopeDb - this.params.thresholdDb) * 0.75));
-    this.reductionDb = target + this.detectorAttack * (this.reductionDb - target);
-    const gain = toGain(this.reductionDb);
-    const high = this.highPass.processSample(input);
-    this.wideMix = this.wideTarget + this.smoothCoefficient * (this.wideMix - this.wideTarget);
-    // input - high reconstructs perfectly at unity gain, including phase.
-    return input + (high + (input - high) * this.wideMix) * (gain - 1);
+  processBlock(input, output) {
+    const { thresholdDb, maxReductionDb } = this.params;
+    const { bandPass, highPass, detectorAttack, detectorRelease, wideTarget, smoothCoefficient } = this;
+    let { envelopeDb, reductionDb, wideMix } = this;
+    for (let i = 0; i < output.length; i += 1) {
+      const sample = readSample(input, i);
+      const level = toDb(Math.abs(bandPass.processSample(sample)));
+      const coefficient = level > envelopeDb ? detectorAttack : detectorRelease;
+      envelopeDb = level + coefficient * (envelopeDb - level);
+      const target = -Math.min(maxReductionDb, Math.max(0, (envelopeDb - thresholdDb) * 0.75));
+      reductionDb = target + detectorAttack * (reductionDb - target);
+      const gain = reductionDb === 0 ? 1 : toGain(reductionDb);
+      const high = highPass.processSample(sample);
+      wideMix = wideTarget + smoothCoefficient * (wideMix - wideTarget);
+      // sample - high reconstructs perfectly at unity gain, including phase.
+      output[i] = sample + (high + (sample - high) * wideMix) * (gain - 1);
+      if (this.meterEnabled) this.meter(reductionDb);
+    }
+    this.envelopeDb = envelopeDb;
+    this.reductionDb = reductionDb;
+    this.wideMix = wideMix;
   }
 }
 
@@ -216,16 +277,21 @@ const TRUE_PEAK_PHASES = [0.25, 0.5, 0.75].map((fraction) => {
   return Float64Array.from(weights, (weight) => weight / sum);
 });
 
+// Keep the original summation order, with the oldest sample first.
+function interpolate(weights, a, b, c, d, e, f, g, h) {
+  return weights[0] * a + weights[1] * b + weights[2] * c + weights[3] * d
+    + weights[4] * e + weights[5] * f + weights[6] * g + weights[7] * h;
+}
+
 class LimiterProcessor extends DynamicsProcessor {
   constructor(options) {
-    super();
+    super({ linearMeter: true });
     this.params = { ceilingDb: -1, releaseMs: 60, lookaheadMs: 3 };
     this.capacity = Math.ceil(sampleRate * 0.005) + 2;
     this.delay = new Float32Array(this.capacity);
     this.dequeGains = new Float64Array(this.capacity);
     this.dequeIndices = new Float64Array(this.capacity);
-    this.history = new Float64Array(TRUE_PEAK_TAPS);
-    this.historyPosition = 0;
+    this.history = new Float64Array(TRUE_PEAK_TAPS - 1);
     this.previousSegmentPeak = 0;
     this.setParams(options?.processorOptions?.params);
   }
@@ -251,57 +317,83 @@ class LimiterProcessor extends DynamicsProcessor {
     }
   }
 
-  /** Peak of the sample TRUE_PEAK_DELAY back and the reconstructed signal on either side of it. */
-  detectPeak(input) {
-    const history = this.history;
-    history[this.historyPosition] = input;
-    this.historyPosition = (this.historyPosition + 1) % TRUE_PEAK_TAPS;
-    let segmentPeak = 0;
-    for (const weights of TRUE_PEAK_PHASES) {
-      let value = 0;
-      for (let tap = 0; tap < TRUE_PEAK_TAPS; tap += 1) value += weights[tap] * history[(this.historyPosition + tap) % TRUE_PEAK_TAPS];
-      segmentPeak = Math.max(segmentPeak, Math.abs(value));
-    }
-    const sample = Math.abs(history[(this.historyPosition + TRUE_PEAK_DELAY - 1) % TRUE_PEAK_TAPS]);
-    const peak = Math.max(sample, segmentPeak, this.previousSegmentPeak);
-    this.previousSegmentPeak = segmentPeak;
-    return peak;
-  }
+  processBlock(input, output) {
+    const { delay, dequeGains, dequeIndices, capacity, lookahead, ceiling, releaseCoefficient, history } = this;
+    const attackSamples = lookahead - TRUE_PEAK_DELAY + 1;
+    let { delayPosition, sequence, head, count, gain, previousSegmentPeak } = this;
+    let a = history[0], b = history[1], c = history[2], d = history[3];
+    let e = history[4], f = history[5], g = history[6];
 
-  processSample(input) {
-    const delayed = this.delay[this.delayPosition];
-    this.delay[this.delayPosition] = input;
-    this.delayPosition = (this.delayPosition + 1) % this.lookahead;
-    const earliest = this.sequence - this.lookahead;
-    while (this.count > 0 && this.dequeIndices[this.head] < earliest) {
-      this.head = (this.head + 1) % this.capacity;
-      this.count -= 1;
+    for (let i = 0; i < output.length; i += 1) {
+      const sample = readSample(input, i);
+      const delayed = delay[delayPosition];
+      delay[delayPosition] = sample;
+      delayPosition += 1;
+      if (delayPosition === lookahead) delayPosition = 0;
+
+      // The centre sample d is four samples behind the input. Include both adjacent segments.
+      const segmentPeak = Math.max(
+        Math.abs(interpolate(TRUE_PEAK_PHASES[0], a, b, c, d, e, f, g, sample)),
+        Math.abs(interpolate(TRUE_PEAK_PHASES[1], a, b, c, d, e, f, g, sample)),
+        Math.abs(interpolate(TRUE_PEAK_PHASES[2], a, b, c, d, e, f, g, sample))
+      );
+      const peak = Math.max(Math.abs(d), segmentPeak, previousSegmentPeak);
+      previousSegmentPeak = segmentPeak;
+      a = b;
+      b = c;
+      c = d;
+      d = e;
+      e = f;
+      f = g;
+      g = sample;
+
+      // Maintain the minimum required gain over the lookahead window.
+      const earliest = sequence - lookahead;
+      while (count > 0 && dequeIndices[head] < earliest) {
+        head += 1;
+        if (head === capacity) head = 0;
+        count -= 1;
+      }
+      const required = peak > ceiling ? ceiling / peak : 1;
+      while (count > 0) {
+        let tail = head + count - 1;
+        if (tail >= capacity) tail -= capacity;
+        if (dequeGains[tail] <= required) break;
+        count -= 1;
+      }
+      let next = head + count;
+      if (next >= capacity) next -= capacity;
+      dequeGains[next] = required;
+      dequeIndices[next] = sequence;
+      count += 1;
+      sequence += 1;
+
+      const target = dequeGains[head];
+      if (target < gain) {
+        // A fixed slope reaches each target within the delay, even if a later,
+        // stronger peak replaces it at the front of the deque.
+        gain = Math.max(target, gain - (1 - target) / attackSamples);
+      } else {
+        gain = Math.min(target, 1 + releaseCoefficient * (gain - 1));
+      }
+      const limited = Math.max(-ceiling, Math.min(ceiling, delayed * gain));
+      output[i] = limited;
+      if (this.meterEnabled) this.meter(delayed === 0 ? gain : Math.min(gain, Math.abs(limited / delayed)));
     }
-    // Detection runs TRUE_PEAK_DELAY samples behind the input, still well ahead of the output.
-    const required = Math.min(1, this.ceiling / Math.max(1e-12, this.detectPeak(input)));
-    while (this.count > 0) {
-      const tail = (this.head + this.count - 1) % this.capacity;
-      if (this.dequeGains[tail] <= required) break;
-      this.count -= 1;
-    }
-    const next = (this.head + this.count) % this.capacity;
-    this.dequeGains[next] = required;
-    this.dequeIndices[next] = this.sequence;
-    this.count += 1;
-    const target = this.dequeGains[this.head];
-    if (target < this.gain) {
-      // A fixed slope reaches each target within the delay, even if a later,
-      // stronger peak replaces it at the front of the deque.
-      this.gain = Math.max(target, this.gain - (1 - target) / (this.lookahead - TRUE_PEAK_DELAY + 1));
-    } else {
-      this.gain = Math.min(target, 1 + this.releaseCoefficient * (this.gain - 1));
-    }
-    this.sequence += 1;
-    const scaled = delayed * this.gain;
-    const output = Math.max(-this.ceiling, Math.min(this.ceiling, scaled));
-    const appliedGain = delayed === 0 ? this.gain : Math.min(this.gain, Math.abs(output / delayed));
-    this.reductionDb = toDb(appliedGain);
-    return output;
+
+    this.delayPosition = delayPosition;
+    this.sequence = sequence;
+    this.head = head;
+    this.count = count;
+    this.gain = gain;
+    this.previousSegmentPeak = previousSegmentPeak;
+    history[0] = a;
+    history[1] = b;
+    history[2] = c;
+    history[3] = d;
+    history[4] = e;
+    history[5] = f;
+    history[6] = g;
   }
 }
 
