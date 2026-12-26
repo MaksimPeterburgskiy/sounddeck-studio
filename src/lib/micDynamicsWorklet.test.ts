@@ -57,6 +57,15 @@ describe("Microphone dynamics audio worklets", () => {
   beforeEach(() => vi.resetModules());
   afterEach(() => vi.unstubAllGlobals());
 
+  it.each(["compressor", "expander", "deesser", "limiter"])("stops the %s after disposal", async (name) => {
+    const create = await loadProcessors();
+    const processor = create(name);
+    const output = new Float32Array(128);
+    expect(processor.process([[]], [[output]])).toBe(true);
+    message(processor, { type: "dispose" });
+    expect(processor.process([[]], [[output]])).toBe(false);
+  });
+
   it("registers all four processors and handles missing input and invalid params", async () => {
     const create = await loadProcessors();
     expect(create.names).toEqual([
