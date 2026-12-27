@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomBytes, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import archiveModule from "./boardArchive.cjs";
+import formatsModule from "./boardFormats.cjs";
 
 const { createBoardArchive } = archiveModule;
+const { readBoardFile } = formatsModule;
 
 // Every board fits in version 1, or none does.
 const formats = [["version 1", undefined], ["version 2", 0]];
@@ -28,8 +29,8 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
-function createArchive(version1MaxBytes, chunkBytes) {
-  return createBoardArchive({ root, mediaRoot, libraryFile: path.join(root, "library.json"), version1MaxBytes, chunkBytes });
+function createArchive(version1MaxBytes) {
+  return createBoardArchive({ root, mediaRoot, libraryFile: path.join(root, "library.json"), version1MaxBytes });
 }
 
 async function addSound(name, bytes) {
@@ -191,19 +192,27 @@ describe("board file compatibility", () => {
   it("reads version 1 files wherever the read chunks end", async () => {
     // One clip per padding length, an empty one, and names with escaped and multibyte characters.
     const clips = { "a.wav": randomBytes(12), 'b":".wav': randomBytes(13), "c.wav": randomBytes(14), "🎧.wav": randomBytes(0) };
-    const sounds = Object.keys(clips).map((storedName) => ({ storedName, ext: ".wav" }));
-    const text = version1({ sounds }, Object.fromEntries(Object.entries(clips).map(([name, bytes]) => [name, bytes.toString("base64")])));
-    await fs.writeFile(file, text);
-    const parse = vi.spyOn(fs, "readFile");
+    const board = { sounds: Object.keys(clips).map((storedName) => ({ storedName })) };
+    const bytes = Buffer.from(version1(board, Object.fromEntries(Object.entries(clips).map(([name, clip]) => [name, clip.toString("base64")]))));
+    // In memory, because creating the audio files for every position is slow on Windows.
+    const input = {
+      stat: async () => ({ size: bytes.length }),
+      read: async (target, offset, length, position) => ({ bytesRead: bytes.copy(target, offset, position, position + length) })
+    };
+    const signal = new AbortController().signal;
     // Every position in the file becomes a chunk boundary for some size.
-    for (let chunkBytes = 1; chunkBytes <= Buffer.byteLength(text); chunkBytes++) {
-      const result = await createArchive(undefined, chunkBytes).importBoard(file);
-      expect(result).toMatchObject({ ok: true, missing: 0 });
-      for (const [index, sound] of result.board.sounds.entries()) {
-        expect(readFileSync(sound.mediaPath).equals(Object.values(clips)[index])).toBe(true);
-      }
+    for (let chunkBytes = 1; chunkBytes <= bytes.length; chunkBytes++) {
+      // Reading the whole file instead of streaming it would fail, since this path doesn't exist.
+      const reader = await readBoardFile(input, file, { signal, chunkBytes });
+      const restored = {};
+      await reader.extract(async (name, copy) => {
+        const chunks = [];
+        await copy({ writeFile: async (chunk) => { chunks.push(chunk); } });
+        restored[name] = Buffer.concat(chunks);
+      });
+      expect(reader.board).toEqual(board);
+      expect(restored).toEqual(clips);
     }
-    expect(parse).not.toHaveBeenCalled();
   });
 
   it("imports version 1 files that were edited or reformatted", async () => {

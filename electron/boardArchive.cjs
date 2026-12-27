@@ -24,8 +24,8 @@ async function removeFile(file) {
   }
 }
 
-// `root` holds the library and its media. `version1MaxBytes` and `chunkBytes` are for tests.
-function createBoardArchive({ root, mediaRoot, libraryFile, version1MaxBytes, chunkBytes }) {
+// `root` holds the library and its media. `version1MaxBytes` is for tests.
+function createBoardArchive({ root, mediaRoot, libraryFile, version1MaxBytes }) {
   const shutdown = new AbortController();
   const { signal } = shutdown;
   const activeJournals = new Set();
@@ -119,7 +119,7 @@ function createBoardArchive({ root, mediaRoot, libraryFile, version1MaxBytes, ch
     importBoard: (filePath) => transfer(async ({ begin, finish }) => {
       const input = await fs.open(filePath, "r");
       try {
-        const reader = await readBoardFile(input, filePath, { signal, chunkBytes });
+        const reader = await readBoardFile(input, filePath, { signal });
         const restored = await restoreBoard(reader, begin).catch(async (error) => {
           if (!reader.fallback || !(error instanceof BoardFileError)) throw error;
           return restoreBoard(await reader.fallback(), begin);
