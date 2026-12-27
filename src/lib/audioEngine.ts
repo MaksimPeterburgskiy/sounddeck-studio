@@ -132,6 +132,7 @@ export class AudioEngine {
   private recorderLeases = 0;
   private cableCaptureDemand: boolean | null = null;
   private monitorBypass = false;
+  private playbackSubscribers = new Set<() => void>();
   private meterSubscribers = new Set<(reading: MicMeterReading | null) => void>();
   private meterTimer?: ReturnType<typeof setInterval>;
   private meterFallback?: { analyser: AnalyserNode; route: MicRoute; buffer: Float32Array<ArrayBuffer> };
@@ -428,6 +429,25 @@ export class AudioEngine {
     const elapsed = this.voiceElapsed(voice);
     if (voice.loop) return voice.trimStart + (elapsed % voice.clipDuration);
     return voice.trimStart + Math.min(elapsed, voice.clipDuration);
+  }
+
+  /** How the newest voice of a sound is moving through its clip, or null when not playing. */
+  getPlayhead(soundId: string) {
+    const voice = this.active.get(soundId)?.at(-1);
+    if (!voice) return null;
+    return {
+      position: this.getPosition(soundId)!,
+      start: voice.trimStart,
+      end: voice.trimStart + voice.clipDuration,
+      rate: voice.rate,
+      loop: voice.loop
+    };
+  }
+
+  /** Runs the callback whenever a voice starts, stops or changes speed. */
+  subscribePlayback(callback: () => void) {
+    this.playbackSubscribers.add(callback);
+    return () => { this.playbackSubscribers.delete(callback); };
   }
 
   /**
@@ -1656,5 +1676,6 @@ export class AudioEngine {
       loop: voice.loop
     }));
     this.statusCallback(this.active.size ? "playing" : "idle", [...this.active.keys()], playback);
+    for (const subscriber of this.playbackSubscribers) subscriber();
   }
 }

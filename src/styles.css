@@ -612,14 +612,19 @@ small { color: var(--text-dim); font-size: 12px; }
 }
 .pad:hover { transform: translateY(-3px); border-color: var(--line-bright); }
 .pad.selected { border-color: var(--pad); box-shadow: 0 0 0 1px var(--pad), var(--pad-shadow); }
-.pad.playing {
-  border-color: var(--pad);
-  animation: padIn 0.4s cubic-bezier(0.2, 0.9, 0.3, 1) both, padGlow 1.2s ease-in-out infinite;
+.pad.playing { border-color: var(--pad); box-shadow: 0 0 0 1px var(--pad), var(--pad-shadow); }
+/* The glow pulses by crossfading two still shadows. Animating box-shadow itself repaints the pad every frame. */
+.padGlow::before, .padGlow::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: var(--radius);
+  pointer-events: none;
+  animation: padGlow 1.2s ease-in-out infinite;
 }
-@keyframes padGlow {
-  0%, 100% { box-shadow: 0 0 0 1px var(--pad), 0 0 22px color-mix(in srgb, var(--pad) 35%, transparent), var(--pad-shadow); }
-  50% { box-shadow: 0 0 0 1px var(--pad), 0 0 8px color-mix(in srgb, var(--pad) 20%, transparent), var(--pad-shadow); }
-}
+.padGlow::before { box-shadow: 0 0 22px color-mix(in srgb, var(--pad) 35%, transparent); }
+.padGlow::after { box-shadow: 0 0 8px color-mix(in srgb, var(--pad) 20%, transparent); animation-delay: -0.6s; }
+@keyframes padGlow { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
 
 .padMain {
   display: grid;
@@ -666,12 +671,13 @@ small { color: var(--text-dim); font-size: 12px; }
   color: var(--text-faint);
 }
 
-.wave { display: flex; align-items: center; gap: 2px; height: 36px; margin-top: 10px; overflow: hidden; opacity: 0.55; transition: opacity 0.2s ease; }
+.wave { display: grid; grid-template-rows: 100%; gap: 2px; height: 36px; margin-top: 10px; overflow: hidden; opacity: 0.55; transition: opacity 0.2s ease; }
 .pad:hover .wave, .pad.playing .wave { opacity: 0.95; }
-.wave i { flex: 1; min-width: 1px; border-radius: 99px; transition: height 0.3s ease; }
-.pad.playing .wave i { animation: waveBob 0.9s ease-in-out infinite; }
-.pad.playing .wave i:nth-child(odd) { animation-delay: 0.15s; }
-.pad.playing .wave i:nth-child(3n) { animation-delay: 0.3s; }
+.wave > div { display: grid; grid-area: 1 / 1; grid-template-rows: 100%; align-items: center; gap: inherit; }
+.wave i { grid-row: 1; border-radius: 99px; transition: height 0.3s ease; }
+.pad.playing .wave > div { animation: waveBob 0.9s ease-in-out infinite; }
+.pad.playing .wave > div:nth-child(2) { animation-delay: 0.15s; }
+.pad.playing .wave > div:nth-child(3) { animation-delay: 0.3s; }
 @keyframes waveBob { 50% { transform: scaleY(0.55); } }
 
 .padControls {
@@ -803,7 +809,7 @@ body.draggingPad, body.draggingPad * { cursor: grabbing !important; user-select:
   border-color: var(--pad);
   box-shadow: 0 24px 50px rgba(0, 0, 0, 0.7);
 }
-.padDragImage .padDrag { display: none; }
+.padDragImage .padDrag, .padDragImage .padGlow, .padDragImage .playhead { display: none; }
 
 .padVolume { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .padVolume svg { flex: 0 0 auto; }
@@ -924,18 +930,20 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
 
 /* ---------- playhead ---------- */
 
-.waveWrap { position: relative; min-width: 0; }
-.playhead {
+/* The clip margin leaves room for the line's glow. */
+.waveWrap { position: relative; min-width: 0; overflow: clip; overflow-clip-margin: 8px; }
+/* As wide as the waveform, so a percentage translation moves the line on it along the clip. */
+.playhead { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+.playhead::before {
+  content: "";
   position: absolute;
   top: 0;
   bottom: 0;
+  left: -1px;
   width: 2px;
-  margin-left: -1px;
   border-radius: 99px;
   background: #fff;
   box-shadow: 0 0 8px rgba(255, 255, 255, 0.65);
-  pointer-events: none;
-  z-index: 2;
 }
 
 .check { display: flex !important; align-items: center; gap: 9px; }
