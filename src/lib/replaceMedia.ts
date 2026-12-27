@@ -1,25 +1,39 @@
 import type { SoundLibrary } from "../types";
 
-/**
- * Move a sound to a new file and delete the one it replaces. The original goes only once the library
- * on disk points to the new file, so a crash or a failed save never leaves a sound without its audio.
- */
-export async function replaceMedia(originalPath: string, { update, save, getLibrary, deleteMedia }: {
-  update: () => void;
-  /** Rejects unless the updated library is on disk. */
+interface MediaStore {
+  /** Rejects unless the current library is on disk. */
   save: () => Promise<void>;
   getLibrary: () => SoundLibrary | null;
   deleteMedia: (mediaPath: string) => Promise<unknown>;
-}) {
-  update();
+}
+
+/**
+ * Delete files that sounds stopped using. They go only once the library on disk doesn't point to them
+ * either, so a crash or a failed save never leaves a sound without its audio.
+ */
+export async function deleteUnusedMedia(mediaPaths: string[], { save, getLibrary, deleteMedia }: MediaStore) {
+  if (!mediaPaths.length) return;
   const snapshot = getLibrary();
   await save();
-  // A later edit may remove the last reference in memory but fail to reach disk.
-  // Also keep files newly referenced while this save was in flight.
   const live = getLibrary();
-  const usesOriginal = (library: SoundLibrary) =>
-    library.boards.some((board) => board.sounds.some((sound) => sound.mediaPath === originalPath));
-  if (!snapshot || !live || usesOriginal(snapshot) || (live !== snapshot && usesOriginal(live))) return;
+  if (!snapshot || !live) return;
+
+  // A later edit can remove the last reference in memory but fail to reach disk.
+  // Also keep files newly referenced while this save was in flight.
+  const unused = new Set(mediaPaths);
+  function keepReferenced(library: SoundLibrary) {
+    for (const board of library.boards) {
+      for (const sound of board.sounds) unused.delete(sound.mediaPath);
+    }
+  }
+  keepReferenced(snapshot);
+  if (live !== snapshot) keepReferenced(live);
   // A file that can't be deleted only takes up space.
-  await deleteMedia(originalPath).catch(() => undefined);
+  await Promise.allSettled(Array.from(unused, (mediaPath) => deleteMedia(mediaPath)));
+}
+
+/** Move a sound to a new file and delete the one it replaces. */
+export async function replaceMedia(originalPath: string, { update, ...store }: MediaStore & { update: () => void }) {
+  update();
+  await deleteUnusedMedia([originalPath], store);
 }

@@ -65,7 +65,7 @@ import type { MicParamField } from "./lib/micFilters";
 import { installDevBridge } from "./lib/devBridge";
 import { dismissPluginUpdate, isPluginUpdateDismissed, pluginInstallError } from "./lib/streamdeckPrompts";
 import { TitleBar } from "./titleBar";
-import { replaceMedia } from "./lib/replaceMedia";
+import { deleteUnusedMedia, replaceMedia } from "./lib/replaceMedia";
 import { cancelTopLevelDrag } from "./lib/drop";
 import type { AppCapabilities, AudioSettings, CorsairState, HotkeyBinding, HotkeyResult, MediaImportResult, MicChainEntry, MicEqBand, MicFilter, RetriggerMode, SoundBoard, SoundDeckPlatform, SoundEffects, SoundLibrary, SoundSlot, StartupSettings, StreamDeckStatus, UpdateChannel, UpdateChannelState, UpdateStatus, VirtualBackend } from "./types";
 import { SettingsCard, SettingsNotice, SettingsRow, SettingsRowList, Switch } from "./settingsControls";
@@ -822,16 +822,18 @@ function App() {
     }));
   }
 
+  const mediaStore = {
+    save: () => persistControlLibrary(libraryRef.current!, controlSavedLibrariesRef.current, window.sounddeck.saveLibrary),
+    getLibrary: () => libraryRef.current,
+    deleteMedia: (mediaPath: string) => {
+      engineRef.current?.invalidate(mediaPath);
+      return window.sounddeck.deleteMedia(mediaPath);
+    }
+  };
+
   function replaceSoundMedia(sound: SoundSlot, patch: Partial<SoundSlot>) {
-    replaceMedia(sound.mediaPath, {
-      update: () => updateSound(sound.id, patch),
-      save: () => persistControlLibrary(libraryRef.current!, controlSavedLibrariesRef.current, window.sounddeck.saveLibrary),
-      getLibrary: () => libraryRef.current,
-      deleteMedia: (mediaPath) => {
-        engineRef.current?.invalidate(mediaPath);
-        return window.sounddeck.deleteMedia(mediaPath);
-      }
-    }).catch(() => setMessage("Couldn't save the library"));
+    replaceMedia(sound.mediaPath, { ...mediaStore, update: () => updateSound(sound.id, patch) })
+      .catch(() => setMessage("Couldn't save the library"));
   }
 
   function addImportedSounds(results: MediaImportResult[]) {
@@ -887,26 +889,20 @@ function App() {
     setView("board");
   }
 
-  function deleteMediaFiles(removedSounds: SoundSlot[], remainingBoards: SoundBoard[]) {
-    const stillReferenced = new Set(remainingBoards.flatMap((board) => board.sounds.map((sound) => sound.mediaPath)));
-    const mediaPaths = new Set(removedSounds.map((sound) => sound.mediaPath).filter((mediaPath) => mediaPath && !stillReferenced.has(mediaPath)));
-    for (const mediaPath of mediaPaths) {
-      void window.sounddeck.deleteMedia(mediaPath).catch(() => undefined);
-    }
+  // Call this after removing the sounds from the library.
+  function deleteMediaFiles(removedSounds: SoundSlot[]) {
+    deleteUnusedMedia(removedSounds.map((sound) => sound.mediaPath).filter(Boolean), mediaStore)
+      .catch(() => setMessage("Couldn't save the library"));
   }
 
   function deleteSound(soundId: string) {
     stopSound(soundId);
-    if (library) {
-      const board = library.boards.find((candidate) => candidate.id === library.activeBoardId);
-      const removed = board?.sounds.filter((sound) => sound.id === soundId) || [];
-      const remaining = library.boards.map((candidate) => ({ ...candidate, sounds: candidate.sounds.filter((sound) => sound.id !== soundId) }));
-      deleteMediaFiles(removed, remaining);
-    }
+    const removed = activeBoard?.sounds.filter((sound) => sound.id === soundId) || [];
     updateLibrary((current) => ({
       ...current,
       boards: current.boards.map((board) => board.id === current.activeBoardId ? { ...board, sounds: board.sounds.filter((sound) => sound.id !== soundId), updatedAt: now() } : board)
     }));
+    deleteMediaFiles(removed);
     if (selectedSoundId === soundId) setSelectedSoundId("");
     if (editingClipId === soundId) setEditingClipId("");
   }
@@ -1152,10 +1148,7 @@ function App() {
   }
 
   function deleteBoard(boardId: string) {
-    if (library && library.boards.length > 1) {
-      const boardToDelete = library.boards.find((board) => board.id === boardId);
-      if (boardToDelete) deleteMediaFiles(boardToDelete.sounds, library.boards.filter((board) => board.id !== boardId));
-    }
+    let removed: SoundSlot[] = [];
     updateLibrary((current) => {
       if (current.boards.length <= 1) {
         setMessage("Keep at least one board");
@@ -1164,6 +1157,7 @@ function App() {
 
       const boardToDelete = current.boards.find((board) => board.id === boardId);
       boardToDelete?.sounds.forEach((sound) => stopSound(sound.id));
+      removed = boardToDelete?.sounds ?? [];
       const remaining = current.boards.filter((board) => board.id !== boardId);
       const deletedIndex = current.boards.findIndex((board) => board.id === boardId);
       const fallback = remaining[Math.max(0, Math.min(deletedIndex, remaining.length - 1))];
@@ -1174,28 +1168,36 @@ function App() {
         boards: remaining
       };
     });
+    deleteMediaFiles(removed);
   }
 
   async function restoreBoard() {
+    // Switching boards while the import runs must not redirect the replacement.
+    const boardId = activeBoard?.id;
     const result = await window.sounddeck.importBoard();
     if (!result.ok || !result.board) {
       if (!result.canceled) setMessage("Couldn't read the board file");
       return;
     }
-    const imported = normalizeLibrary({ ...library!, boards: [result.board], activeBoardId: result.board.id }).boards[0];
-    if (library) {
-      const boardId = library.activeBoardId;
-      const current = library.boards.find((board) => board.id === boardId);
-      current?.sounds.forEach((sound) => stopSound(sound.id));
-      if (current) deleteMediaFiles(current.sounds, library.boards.map((board) => board.id === boardId ? { ...imported, id: boardId } : board));
+    const latest = libraryRef.current!;
+    const imported = normalizeLibrary({ ...latest, boards: [result.board], activeBoardId: result.board.id }).boards[0];
+    const replaced = latest.boards.find((board) => board.id === boardId);
+    if (!replaced) {
+      deleteMediaFiles(imported.sounds);
+      setMessage("The board was deleted before the import finished");
+      return;
     }
+    replaced.sounds.forEach((sound) => stopSound(sound.id));
     updateLibrary((current) => ({
       ...current,
-      boards: current.boards.map((board) => board.id === current.activeBoardId ? { ...imported, id: board.id, createdAt: board.createdAt, updatedAt: now() } : board)
+      boards: current.boards.map((board) => board.id === boardId ? { ...imported, id: board.id, createdAt: board.createdAt, updatedAt: now() } : board)
     }));
-    setSelectedSoundId("");
-    setEditingClipId("");
-    setMessage(activeBoard?.name === imported.name ? `Restored ${imported.name}` : `Replaced board with ${imported.name}`);
+    if (latest.activeBoardId === boardId) {
+      setSelectedSoundId("");
+      setEditingClipId("");
+    }
+    deleteMediaFiles(replaced.sounds);
+    setMessage(replaced.name === imported.name ? `Restored ${imported.name}` : `Replaced board with ${imported.name}`);
   }
 
   function changeSettings(patch: Partial<SoundLibrary["settings"]>) {
