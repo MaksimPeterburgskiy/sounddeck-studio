@@ -133,6 +133,16 @@ const PRIVATE_REVERB_TAPS = 2;
 // Bound the work to rebalance a group when one copy changes volume.
 const MAX_REVERB_SENDS = 16;
 
+function hasPlainInput(effects: SoundEffects) {
+  return !effects.eq.enabled && !effects.compressor.enabled && !effects.limiter.enabled && !effects.pitchEnabled;
+}
+
+// Reserve the same render quantum for private and shared taps. Delaying
+// only the shared copies makes their dry signal comb-filter the others.
+function reverbStartTime(context: BaseAudioContext) {
+  return context.currentTime + (context.state === "running" ? 128 / context.sampleRate : 0);
+}
+
 export class AudioEngine {
   private monitorContext: AudioContext;
   private virtualContext: AudioContext;
@@ -356,12 +366,12 @@ export class AudioEngine {
       // Only plain, simultaneous copies can use the same wet input. Each
       // copy keeps its own dry source, mix and final volume envelope.
       const canShare = !fresh && sound.triggerMode === "tap" && sound.retriggerMode === "overlap" && !sound.loop && !sound.soloPlay;
-      const tap = canShare && effects.reverb.enabled && effects.reverb.mix > 0
+      const tap = canShare && effects.reverb.enabled && effects.reverb.mix > 0 && hasPlainInput(effects)
         ? { destination: route.bus, trimStart, duration: clipDuration, rate, volume: totalGain }
         : undefined;
       const chain = this.connectEffectChain(source, gain, effects, rate, tap);
       gain.connect(route.bus);
-      const startTime = chain.reverb?.bus?.startTime;
+      const startTime = chain.reverb?.bus?.startTime ?? (tap ? reverbStartTime(context) : undefined);
       const now = startTime ?? context.currentTime;
       // A stop can cancel automation before the scheduled start. Give the
       // gain its initial value immediately so it never fades from unity.
@@ -747,9 +757,7 @@ export class AudioEngine {
     input.buffer = chain.source.buffer;
     input.playbackRate.value = chain.baseRate;
     input.connect(convolver).connect(gain);
-    // Allow one render quantum for the dry sources to be scheduled with
-    // the wet input. A suspended context has no advancing clock.
-    const startTime = context.currentTime + (context.state === "running" ? 128 / context.sampleRate : 0);
+    const startTime = reverbStartTime(context);
     input.start(startTime, trimStart, duration);
     const bus: ReverbBus = { tap, input, startTime, decaySec, convolver, gain, users: new Set([chain]) };
     this.joinableReverbs.add(bus);
@@ -835,12 +843,11 @@ export class AudioEngine {
     if (effects.compressor.enabled) chain.compressor ??= context.createDynamicsCompressor();
     if (effects.limiter.enabled) chain.limiter ??= context.createDynamicsCompressor();
     const mix = effects.reverb.enabled ? effects.reverb.mix : 0;
-    const plain = !chain.eq && !effects.compressor.enabled && !effects.limiter.enabled && !effects.pitchEnabled;
     // Editing the input of one copy must not change its siblings. A live
     // edit always uses that copy's own source from its current position.
-    if ((mix > 0 && chain.reverb?.decaySec !== effects.reverb.decaySec) || (chain.reverb?.bus && !plain)) {
+    if ((mix > 0 && chain.reverb?.decaySec !== effects.reverb.decaySec) || (chain.reverb?.bus && !hasPlainInput(effects))) {
       const { decaySec } = effects.reverb;
-      const bus = !smooth && plain && chain.tap ? this.acquireReverbBus(chain, chain.tap, decaySec) : undefined;
+      const bus = !smooth && chain.tap ? this.acquireReverbBus(chain, chain.tap, decaySec) : undefined;
       // A lone copy can keep its impulse history when adding input effects.
       const existing = chain.reverb?.bus?.users.size === 1 && chain.reverb.decaySec === decaySec
         ? chain.reverb.convolver : undefined;

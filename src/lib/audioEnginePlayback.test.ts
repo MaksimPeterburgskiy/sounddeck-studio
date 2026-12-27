@@ -983,6 +983,10 @@ describe("AudioEngine reverb overlap", () => {
       const sound = { ...wetSound("tap", 0.5, 1), outputTarget: "monitor" as const };
       for (let i = 0; i < 50; i++) await engine.play(sound);
       const context = monitorContext();
+      // A one-quantum offset between private and grouped sources can
+      // cancel the dry signal even when all taps arrive on the same frame.
+      const starts = context.bufferSources.map((source) => source.start.mock.calls[0][0]);
+      expect(new Set(starts).size).toBe(1);
       const groups = context.convolvers.slice(2).map((node) => outputs(context, node)[0]);
       expect(groups.map((gain) => gain.connections.length)).toEqual([16, 16, 16]);
       const powers = groups.map((gain) => (gain.gain.value * gain.connections.length) ** 2);
