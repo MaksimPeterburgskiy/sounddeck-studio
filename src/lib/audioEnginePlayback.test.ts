@@ -1802,6 +1802,165 @@ describe("AudioEngine lifecycle and cache", () => {
     await engine.dispose();
   });
 
+  it("waits for the last rendered frame and cancels a pending suspend on replay", async () => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const context = monitorContext();
+    let played = 0.02;
+    Object.assign(context, { getOutputTimestamp: () => ({ contextTime: played }) });
+    const sound = makeSound({ outputTarget: "monitor" });
+    try {
+      await engine.play(sound);
+      context.currentTime = 0.06;
+      context.bufferSources[0].onended!();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(engine.isPlaying(sound.id)).toBe(false);
+      expect(context.state).toBe("running");
+
+      await engine.play(sound);
+      played = 0.06;
+      await vi.advanceTimersByTimeAsync(300);
+      expect(context.state).toBe("running");
+
+      context.currentTime = 0.12;
+      context.bufferSources[1].onended!();
+      await vi.advanceTimersByTimeAsync(25);
+      expect(context.state).toBe("running");
+      context.currentTime = 0.16;
+      played = 0.12;
+      await vi.advanceTimersByTimeAsync(50);
+      expect(context.state).toBe("suspended");
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["finished", "stalled"])("lets the slower output render its own ending before draining (%s)", async (result) => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(dualRouteSettings, vi.fn());
+    try {
+      await engine.configure(dualRouteSettings, "cable-device");
+      const monitor = monitorContext();
+      const cable = virtualContext();
+      let played = 0.03;
+      Object.assign(cable, { getOutputTimestamp: () => ({ contextTime: played }) });
+      const sound = makeSound({ outputTarget: "both" });
+      await engine.play(sound);
+      monitor.currentTime = 0.064;
+      cable.currentTime = 0.053;
+      monitor.bufferSources[0].onended!();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(engine.isPlaying(sound.id)).toBe(false);
+      expect(cable.bufferSources[0].stop).not.toHaveBeenCalled();
+
+      if (result === "finished") {
+        cable.currentTime = 0.064;
+        cable.bufferSources[0].onended!();
+        played = 0.053;
+        await vi.advanceTimersByTimeAsync(25);
+        expect(cable.state).toBe("running");
+        played = 0.064;
+        await vi.advanceTimersByTimeAsync(20);
+      } else {
+        await vi.advanceTimersByTimeAsync(550);
+      }
+      expect(cable.bufferSources[0].disconnect).toHaveBeenCalledOnce();
+      expect(cable.state).toBe("suspended");
+      expect(monitor.state).toBe("suspended");
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the compressor and limiter connected after the slower source ends", async () => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(dualRouteSettings, vi.fn());
+    try {
+      await engine.configure(dualRouteSettings, "cable-device");
+      const effects = getDefaultSoundEffects();
+      effects.compressor.enabled = effects.limiter.enabled = true;
+      await engine.play(makeSound({ outputTarget: "both", effects }));
+      virtualContext().bufferSources[0].onended!();
+      await vi.advanceTimersByTimeAsync(30);
+      monitorContext().bufferSources[0].onended!();
+      await vi.advanceTimersByTimeAsync(11);
+      expect(monitorContext().state).toBe("running");
+      expect(monitorContext().bufferSources[0].disconnect).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(monitorContext().state).toBe("suspended");
+      expect(virtualContext().state).toBe("suspended");
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds the wait for an output whose playback timestamp stops advancing", async () => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const context = monitorContext();
+    Object.assign(context, { getOutputTimestamp: () => ({ contextTime: 0 }) });
+    try {
+      await engine.play(makeSound({ outputTarget: "monitor" }));
+      context.currentTime = 0.06;
+      context.bufferSources[0].onended!();
+      await vi.advanceTimersByTimeAsync(249);
+      expect(context.state).toBe("running");
+      // The first 20 ms check after the 250 ms deadline must end the wait.
+      await vi.advanceTimersByTimeAsync(11);
+      expect(context.state).toBe("suspended");
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("drains Stop All independently across a sink switch and cancels pending work on disposal", async () => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(dualRouteSettings, vi.fn());
+    try {
+      await engine.configure(dualRouteSettings, "cable-device");
+      const monitor = monitorContext();
+      const cable = virtualContext();
+      let played = 0.02;
+      Object.assign(monitor, { getOutputTimestamp: () => ({ contextTime: played }) });
+      Object.assign(cable, { getOutputTimestamp: () => ({ contextTime: 0 }) });
+      await engine.play(makeSound({ outputTarget: "both" }));
+      engine.stopAll();
+      monitor.currentTime = cable.currentTime = 0.05;
+      await vi.advanceTimersByTimeAsync(51);
+      expect(monitor.state).toBe("running");
+      expect(cable.state).toBe("running");
+
+      await engine.configure({ ...dualRouteSettings, monitorDeviceId: "replacement" }, "cable-device");
+      engine.stopAll();
+      played = 0.05;
+      await vi.advanceTimersByTimeAsync(20);
+      expect(monitor.sinkId).toBe("replacement");
+      expect(monitor.state).toBe("suspended");
+      expect(cable.state).toBe("running");
+
+      await engine.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(cable.state).toBe("closed");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("dispose closes all contexts and makes configure a no-op", async () => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     const monitor = monitorContext();

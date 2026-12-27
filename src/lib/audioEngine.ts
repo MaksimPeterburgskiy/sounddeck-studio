@@ -135,6 +135,7 @@ const IMPORT_CONCURRENCY = 6;
 const WAV_IMPORT_CACHE_BYTES = 192 * 1024 * 1024;
 const BULK_IMPORT_CACHE_BYTES = 32 * 1024 * 1024;
 const METER_INTERVAL_MS = 33;
+const OUTPUT_TIMEOUT_MS = 250;
 const EFFECT_BYPASS_MS = 200;
 // Two private taps followed by bounded groups, per output and decay.
 // The first three taps therefore have independent tails without moving a live voice.
@@ -160,6 +161,7 @@ export class AudioEngine {
   private waitingImports: (() => void)[] = [];
   private outputUsers = new Map<AudioContext, number>();
   private interruptedOutputs = new Set<AudioContext>();
+  private outputDrains = new Map<AudioContext, ReturnType<typeof setTimeout>>();
   private monitorBus: GainNode;
   private previewBus: GainNode;
   private isolatedTaps = new Set<ActiveEffectChain>();
@@ -431,7 +433,7 @@ export class AudioEngine {
         gain.gain.setValueAtTime(0.0001, now);
         gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, totalGain), now + sound.fadeInMs / 1000);
       }
-      source.onended = () => this.finishVoice(sound.id, voice);
+      source.onended = () => this.finishVoice(sound.id, voice, source);
       if (sound.loop) source.start(0, trimStart);
       else if (startTime !== undefined) source.start(startTime, trimStart, clipDuration);
       else source.start(0, trimStart, clipDuration);
@@ -678,6 +680,8 @@ export class AudioEngine {
 
   async dispose() {
     this.disposed = true;
+    for (const timer of this.outputDrains.values()) clearTimeout(timer);
+    this.outputDrains.clear();
     this.configureGeneration += 1;
     this.direct?.dispose();
     this.direct = undefined;
@@ -1088,8 +1092,16 @@ export class AudioEngine {
       if (remaining > 0) voice.cleanupHandle = window.setTimeout(finish, Math.max(20, remaining * 1000));
       else cleanup();
     };
-    const decay = Math.max(0, ...voice.effects.map(({ reverb }) => reverb && reverb.fadeEndsAt === undefined ? reverb.decaySec : 0));
-    voice.cleanupHandle = window.setTimeout(finish, decay * 1000);
+    voice.cleanupHandle = window.setTimeout(finish, this.effectTailMs(voice.effects));
+  }
+
+  private effectTailMs(effects: ActiveEffectChain[]) {
+    return Math.max(0, ...effects.map(({ reverb, nodes, compressor, limiter }) => {
+      const decay = reverb && reverb.fadeEndsAt === undefined ? reverb.decaySec * 1000 : 0;
+      // Allow for dynamics lookahead and a final render block when in the path.
+      const dynamics = (compressor && nodes?.includes(compressor)) || (limiter && nodes?.includes(limiter));
+      return Math.max(decay, dynamics ? 20 : 0);
+    }));
   }
 
   private getReverbImpulse(context: BaseAudioContext, decaySec: number) {
@@ -1110,6 +1122,8 @@ export class AudioEngine {
   // Count pending starts as well as connected sources. A fade or reverb tail owns
   // its output until its nodes are cleaned up, even after it leaves the playing list.
   private retainOutput(context: AudioContext) {
+    clearTimeout(this.outputDrains.get(context));
+    this.outputDrains.delete(context);
     this.outputUsers.set(context, (this.outputUsers.get(context) ?? 0) + 1);
     return context.resume();
   }
@@ -1127,8 +1141,27 @@ export class AudioEngine {
       this.outputUsers.set(context, remaining);
     } else {
       this.outputUsers.delete(context);
-      this.suspendUnusedOutput(context);
+      this.drainOutput(context);
     }
+  }
+
+  private drainOutput(context: AudioContext) {
+    if (this.disposed) return;
+    // Suspending discards queued audio. Capture the render position once,
+    // then wait for the device to play it, even as currentTime advances.
+    const end = context.currentTime;
+    const deadline = performance.now() + OUTPUT_TIMEOUT_MS;
+    const check = () => {
+      const played = context.getOutputTimestamp?.().contextTime;
+      // A disconnected sink can leave the playback clock frozen.
+      if (context.state === "running" && played !== undefined && played < end && performance.now() < deadline) {
+        this.outputDrains.set(context, setTimeout(check, 20));
+        return;
+      }
+      this.outputDrains.delete(context);
+      this.suspendUnusedOutput(context);
+    };
+    check();
   }
 
   private suspendUnusedOutput(context: AudioContext) {
@@ -1906,14 +1939,26 @@ export class AudioEngine {
     voice.cleanupHandle = window.setTimeout(finish, delayMs);
   }
 
-  private finishVoice(soundId: string, voice: ActiveVoice) {
+  private finishVoice(soundId: string, voice: ActiveVoice, ended: AudioBufferSourceNode) {
     if (voice.cleanupHandle !== undefined || voice.cleanedUp) return;
     this.removeVoice(soundId, voice.id);
     this.addTail(soundId, voice);
-    this.scheduleTailCleanup(voice, () => {
+    const cleanup = () => {
       this.cleanupVoice(voice);
       this.removeTail(soundId, voice.id);
-    });
+    };
+    const tailMs = this.effectTailMs(voice.effects);
+    const other = voice.sources.find((source) => source !== ended);
+    // The devices render independently. Start the effect tail after both
+    // sources finish, with a fallback if the other device stops rendering.
+    if (!other) return this.scheduleTailCleanup(voice, cleanup);
+    const timer = window.setTimeout(cleanup, Math.max(OUTPUT_TIMEOUT_MS, tailMs));
+    voice.cleanupHandle = timer;
+    other.onended = () => {
+      if (voice.cleanupHandle !== timer) return;
+      window.clearTimeout(timer);
+      this.scheduleTailCleanup(voice, cleanup);
+    };
   }
 
   private addTail(soundId: string, voice: ActiveVoice) {
