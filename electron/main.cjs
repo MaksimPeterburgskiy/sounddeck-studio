@@ -1219,7 +1219,7 @@ app.on("will-quit", (event) => {
   // All windows have now unloaded. The last queued save covers earlier writes.
   if (lastLibrarySave) {
     event.preventDefault();
-    void lastLibrarySave.catch(error => console.error("Library save failed on quit", error)).finally(() => app.quit());
+    void lastLibrarySave.promise.catch(error => console.error("Library save failed on quit", error)).finally(() => app.quit());
   }
 });
 
@@ -1234,6 +1234,7 @@ function requestLibraryFlush() {
 let startupSnapshot = {};
 let lastLibrarySave;
 let pendingSessionAudio;
+const writeLibrary = createAtomicLibrarySave(libraryFile(), { fileSystem: fs, replace: renameSync });
 
 // Both startup readers enter the disk queue. They can reuse a parse only
 // within the same save barrier and while the file on disk is unchanged.
@@ -1250,7 +1251,16 @@ const librarySaveQueue = createLibrarySaveQueue({
     }
     return snapshot.library;
   },
-  save: createAtomicLibrarySave(libraryFile(), { fileSystem: fs, replace: renameSync })
+  save: async (library, signal) => {
+    try {
+      return await writeLibrary(library, signal);
+    } catch (error) {
+      // On quit the renderer can disappear before it can retry. Give only
+      // the latest snapshot one more attempt within the same queue timeout.
+      if (!isQuitting || signal.aborted || lastLibrarySave?.library !== library) throw error;
+      return writeLibrary(library, signal);
+    }
+  }
 });
 
 handleTrustedIpc("library:load", (_event, token) => {
@@ -1269,8 +1279,8 @@ handleTrustedIpc("library:save", (_event, library, token) => {
   startupSnapshot = undefined;
   pendingSessionAudio = undefined;
   const saving = librarySaveQueue.save(library);
-  lastLibrarySave = saving;
-  return saving.finally(() => { if (lastLibrarySave === saving) lastLibrarySave = undefined; });
+  lastLibrarySave = { promise: saving, library };
+  return saving.finally(() => { if (lastLibrarySave?.promise === saving) lastLibrarySave = undefined; });
 });
 
 handleTrustedIpc("library:reveal", async () => {

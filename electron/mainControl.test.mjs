@@ -722,13 +722,16 @@ describe("main-process external control lifecycle", () => {
     await app.bridge.stop();
   });
 
-  it("drains the current document's final save after before-quit", async () => {
+  it("drains the current document's final save and retries a transient failure after before-quit", async () => {
     const app = await boot();
     await app.loaded();
     const library = await app.invoke("library:load");
     await app.invoke("control:getSettings");
     const release = deferred();
-    app.fileSystem.writeFile.mockImplementationOnce(() => release.promise);
+    app.fileSystem.writeFile.mockClear().mockImplementationOnce(async () => {
+      await release.promise;
+      throw Object.assign(new Error("Temporary write failure"), { code: "EBUSY" });
+    });
     const event = { preventDefault: vi.fn() };
     app.application.emit("before-quit", event);
     expect(app.window.webContents.send).toHaveBeenCalledWith("library:flush", undefined);
@@ -739,6 +742,7 @@ describe("main-process external control lifecycle", () => {
     expect(app.application.quit).not.toHaveBeenCalled();
     release.resolve();
     expect(await saving).toEqual({ ok: true });
+    expect(app.fileSystem.writeFile.mock.calls.map(([, data]) => JSON.parse(data))).toEqual([library, library]);
     await vi.waitFor(() => expect(app.application.quit).toHaveBeenCalledOnce());
     app.application.emit("will-quit", event);
     expect(event.preventDefault).toHaveBeenCalledOnce();
