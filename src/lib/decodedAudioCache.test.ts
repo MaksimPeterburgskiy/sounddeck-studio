@@ -5,7 +5,7 @@ import { deferred } from "./testing/webAudioFakes";
 /** A cache with a 100-byte budget whose clips have the given decoded sizes. */
 function makeCache(sizes: Record<string, number>) {
   const decode = vi.fn(async (mediaPath: string) => ({ length: sizes[mediaPath] / 4, numberOfChannels: 1 }) as AudioBuffer);
-  const cache = new DecodedAudioCache(decode, 100);
+  const cache = new DecodedAudioCache(path => decode(path), 100);
   /** Whether each clip replays without another decode. A miss reloads the clip. */
   const isCached = async (mediaPath: string) => {
     const before = decode.mock.calls.length;
@@ -30,16 +30,15 @@ describe("DecodedAudioCache", () => {
 
   it("limits idle reads by both estimated and actual bytes, yielding space to playback first", async () => {
     const { cache, decode, isCached } = makeCache({ a: 60, b: 40, large: 40, underestimated: 32, fits: 20, extra: 12 });
-    const candidates = new Map([["large", 40], ["underestimated", 20], ["fits", 20], ["extra", 12]]).entries();
-    const signal = new AbortController().signal;
+    const candidates = new Map([["large", 40], ["underestimated", 20], ["fits", 20], ["extra", 12]]);
     await cache.load("a");
-    await cache.prefetchNext(candidates, signal);
-    await cache.prefetchNext(candidates, signal);
-    await cache.prefetchNext(candidates, signal);
+    await cache.prefetchNext(candidates);
+    await cache.prefetchNext(candidates);
+    await cache.prefetchNext(candidates);
     expect(decode.mock.calls.flat()).toEqual(["a", "underestimated", "fits"]);
 
     await cache.load("b");
-    await cache.prefetchNext(new Map([["extra", 12]]).entries(), signal);
+    await cache.prefetchNext(new Map([["extra", 12]]));
     expect(decode).toHaveBeenCalledTimes(4);
     expect(await isCached("a")).toBe(true);
     expect(await isCached("b")).toBe(true);

@@ -1353,12 +1353,19 @@ handleTrustedIpc("media:delete", async (_event, mediaPath) => {
   }
 });
 
-handleTrustedIpc("media:read", async (_event, mediaPath) => {
+let foregroundRead = 0;
+handleTrustedIpc("media:read", async (_event, mediaPath, speculative = false) => {
   const resolved = path.resolve(String(mediaPath || ""));
   if (!isInsideMediaRoot(mediaRoot(), resolved)) {
     throw new Error("outside-media-root");
   }
-  return toArrayBuffer(await fs.readFile(resolved));
+  // A large IPC reply can delay the key that arrived while we were reading.
+  // Drop speculative bytes before copying them across processes in that case.
+  if (!speculative) foregroundRead++;
+  const generation = foregroundRead;
+  const data = await fs.readFile(resolved);
+  if (speculative && generation !== foregroundRead) return null;
+  return toArrayBuffer(data);
 });
 
 handleTrustedIpc("audio:getNoiseSuppressionAssets", async (_event, modelId) => {

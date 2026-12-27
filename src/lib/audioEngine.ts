@@ -121,9 +121,12 @@ export class AudioEngine {
   private disarming?: "required" | Promise<void>;
   // Keyed by media path (not sound id) so a late decode of an old path can't overwrite
   // the buffer for a path the slot has since been re-pointed at (e.g. after a permanent cut).
-  private cache = new DecodedAudioCache(async (mediaPath) =>
-    this.decodeContext.decodeAudioData(await window.sounddeck.readMedia(mediaPath))
-  );
+  private cache = new DecodedAudioCache(async (mediaPath, beforeDecode) => {
+    const data = await window.sounddeck.readMedia(mediaPath, !!beforeDecode);
+    beforeDecode?.(data === null);
+    // If a press joined a speculative read that yielded to another key, retry on demand.
+    return this.decodeContext.decodeAudioData(data ?? await window.sounddeck.readMedia(mediaPath));
+  });
   private hotkeyPreloader: HotkeyPreloader;
   private active = new Map<string, ActiveVoice[]>();
   private tails = new Map<string, ActiveVoice[]>();

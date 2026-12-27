@@ -395,7 +395,10 @@ declare global {
       revealLibrary: () => Promise<{ ok: boolean }>;
       importMedia: (paths: string[]) => Promise<MediaImportResult[]>;
       downloadMedia: (urls: string[]) => Promise<MediaImportResult[]>;
-      readMedia: (mediaPath: string) => Promise<ArrayBuffer>;
+      readMedia: {
+        (mediaPath: string): Promise<ArrayBuffer>;
+        (mediaPath: string, speculative: boolean): Promise<ArrayBuffer | null>;
+      };
       onCableCaptureDemand: (outputLabel: string, callback: (demand: boolean | null) => void) => () => void;
       getWindowsAudio: () => Promise<WindowsAudioState>;
       changeWindowsAudio: (action: WindowsAudioAction, endpointId?: string) => Promise<WindowsAudioResult>;

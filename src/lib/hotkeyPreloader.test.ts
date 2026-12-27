@@ -10,7 +10,7 @@ function setup() {
   const hasPreloadMemory = vi.fn(() => true);
   vi.stubGlobal("window", { sounddeck: { hasPreloadMemory } });
   const decode = vi.fn(async (_path: string) => buffer);
-  const cache = new DecodedAudioCache(decode, 512 * 1024 ** 2);
+  const cache = new DecodedAudioCache(path => decode(path), 512 * 1024 ** 2);
   return { cache, decode, hasPreloadMemory, preloader: new HotkeyPreloader(cache, 48000) };
 }
 
@@ -95,6 +95,26 @@ describe("idle hotkey preloading", () => {
     await cache.load("new");
     await cache.load("old");
     expect(decode.mock.calls.flat()).toEqual(["old", "new", "old"]);
+  });
+
+  it("keeps an eligible read across edits but never makes a press join a discarded read", async () => {
+    const { preloader, decode, cache } = setup();
+    const first = deferred<AudioBuffer>();
+    const stale = deferred<AudioBuffer>();
+    decode.mockReturnValueOnce(first.promise).mockReturnValueOnce(stale.promise);
+    preloader.setSounds([clip("a"), clip("b")]);
+    await vi.runAllTimersAsync();
+    preloader.setSounds([{ ...clip("a"), volume: 0.5 }, clip("b")]);
+    first.resolve(buffer);
+    await vi.runAllTimersAsync();
+    expect(decode.mock.calls.flat()).toEqual(["a", "b"]);
+
+    preloader.setSounds([]);
+    const press = cache.load("b");
+    expect(decode.mock.calls.flat()).toEqual(["a", "b", "b"]);
+    expect(await press).toBe(buffer);
+    stale.resolve(buffer);
+    await vi.runAllTimersAsync();
   });
 
   it("shares an in-flight decode with a press and postpones the next read", async () => {

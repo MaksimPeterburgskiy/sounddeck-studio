@@ -22,7 +22,7 @@ interface Load {
   mediaPath: string;
   buffer: Promise<AudioBuffer>;
   joinable: boolean;
-  prefetch?: AbortSignal;
+  prefetch: boolean;
 }
 
 /**
@@ -37,7 +37,7 @@ export class DecodedAudioCache {
   private longClipTimer?: ReturnType<typeof setTimeout>;
 
   constructor(
-    private decode: (mediaPath: string) => Promise<AudioBuffer>,
+    private decode: (mediaPath: string, beforeDecode?: (interrupted: boolean) => void) => Promise<AudioBuffer>,
     private budgetBytes = decodedAudioBudget()
   ) {}
 
@@ -55,7 +55,7 @@ export class DecodedAudioCache {
       return entry.buffer;
     }
     const load = [...this.loads].find((candidate) => candidate.joinable && candidate.mediaPath === mediaPath) ?? this.startLoad(mediaPath);
-    load.prefetch = undefined; // A press takes ownership, even if the board changes.
+    load.prefetch = false; // A press takes ownership, even if the board changes.
     const abandon = () => { load.joinable = false; };
     signal?.addEventListener("abort", abandon, { once: true });
     try {
@@ -76,17 +76,24 @@ export class DecodedAudioCache {
     return Math.min(free, allowance);
   }
 
-  prefetchNext(candidates: Iterator<[string, number]>, signal: AbortSignal) {
+  prefetchNext(candidates: Map<string, number>) {
     // A cancelled load may be hung. Only live foreground work should postpone the queue.
     for (const load of this.loads) {
       if (load.joinable) return "busy" as const;
     }
     const room = this.prefetchRoom();
     if (room <= 0) return;
-    for (let item = candidates.next(); !item.done; item = candidates.next()) {
-      const [mediaPath, estimatedBytes] = item.value;
+    for (const [mediaPath, estimatedBytes] of candidates) {
+      candidates.delete(mediaPath);
       if (this.entries.has(mediaPath) || estimatedBytes > room) continue;
-      return this.startLoad(mediaPath, signal).buffer;
+      return this.startLoad(mediaPath, () => candidates.set(mediaPath, estimatedBytes)).buffer;
+    }
+  }
+
+  /** Detach obsolete work immediately so a press won't join a cancelled read. */
+  cancelPrefetchUnless(keep: (mediaPath: string) => boolean) {
+    for (const load of this.loads) {
+      if (load.prefetch && !keep(load.mediaPath)) this.loads.delete(load);
     }
   }
 
@@ -137,8 +144,19 @@ export class DecodedAudioCache {
     clearTimeout(this.longClipTimer);
   }
 
-  private startLoad(mediaPath: string, prefetch?: AbortSignal) {
-    const load: Load = { mediaPath, prefetch, joinable: true, buffer: this.decode(mediaPath) };
+  private startLoad(mediaPath: string, retry?: () => void) {
+    // The read can take long enough for another key to arrive. Yield before starting
+    // non-cancellable Web Audio work, unless a press has claimed this very clip.
+    const beforeDecode = (interrupted: boolean) => {
+      if (!load.prefetch) return;
+      if (!this.loads.has(load)) throw new DOMException("Preload cancelled", "AbortError");
+      if (interrupted || [...this.loads].some(other => other !== load && other.joinable)) {
+        this.loads.delete(load);
+        retry?.();
+        throw new DOMException("Playback takes priority", "AbortError");
+      }
+    };
+    const load: Load = { mediaPath, prefetch: !!retry, joinable: true, buffer: this.decode(mediaPath, retry && beforeDecode) };
     this.loads.add(load);
     load.buffer = load.buffer.then((buffer) => {
       // Deleting the path meanwhile drops this load, so a stale decode can't fill the cache.
@@ -147,8 +165,8 @@ export class DecodedAudioCache {
       if (existing) return existing.buffer;
       const bytes = buffer.length * buffer.numberOfChannels * 4;
       // Duration and channel count are estimates. Recheck after decoding and any intervening plays.
-      if (load.prefetch && (load.prefetch.aborted || bytes > this.prefetchRoom())) return buffer;
-      const entry = { buffer, bytes, prefetched: !!load.prefetch };
+      if (load.prefetch && bytes > this.prefetchRoom()) return buffer;
+      const entry = { buffer, bytes, prefetched: load.prefetch };
       this.entries.set(mediaPath, entry);
       this.used(entry);
       return buffer;

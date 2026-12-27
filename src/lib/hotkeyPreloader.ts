@@ -16,8 +16,7 @@ function eligible(sound: SoundSlot): sound is SoundSlot & { duration: number } {
 export class HotkeyPreloader {
   private timer?: ReturnType<typeof setTimeout>;
   private idle?: number;
-  private controller = new AbortController();
-  private queue?: Iterator<[string, number]>;
+  private queue?: Map<string, number>;
   private sounds?: SoundSlot[];
   private busy = false;
   private starting = true;
@@ -27,8 +26,7 @@ export class HotkeyPreloader {
   constructor(private cache: DecodedAudioCache, private sampleRate: number) {}
 
   setSounds(sounds: SoundSlot[]) {
-    this.controller.abort();
-    this.controller = new AbortController();
+    if (this.busy) this.cache.cancelPrefetchUnless(path => sounds.some(sound => sound.mediaPath === path && eligible(sound)));
     this.sounds = sounds.length ? sounds : undefined;
     this.queue = undefined;
     this.defer();
@@ -71,7 +69,7 @@ export class HotkeyPreloader {
       paths.set(mediaPath, Math.ceil(duration * this.sampleRate) * 2 * 4);
     }
     this.cache.discardPrefetchesExcept(new Set(paths.keys()));
-    return paths.entries();
+    return paths;
   }
 
   /** Editing or playing postpones the next read. A decode already running is still joinable. */
@@ -109,7 +107,7 @@ export class HotkeyPreloader {
       this.queue = this.candidates(this.sounds);
       this.sounds = undefined;
     }
-    const load = this.queue && this.cache.prefetchNext(this.queue, this.controller.signal);
+    const load = this.queue && this.cache.prefetchNext(this.queue);
     if (load === "busy") {
       this.defer();
       return;

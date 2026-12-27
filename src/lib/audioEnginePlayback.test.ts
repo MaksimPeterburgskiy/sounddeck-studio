@@ -55,6 +55,41 @@ afterEach(() => {
 });
 
 describe("AudioEngine output routing", () => {
+  it.each([false, true])("prioritizes a cold press during an idle read (idle clip also pressed: %s)", async (joined) => {
+    vi.useFakeTimers();
+    vi.stubGlobal("requestIdleCallback", (callback: IdleRequestCallback) =>
+      setTimeout(() => callback({ didTimeout: false, timeRemaining: () => 10 }), 1));
+    vi.stubGlobal("cancelIdleCallback", clearTimeout);
+    vi.stubGlobal("localStorage", { getItem: () => null });
+    window.sounddeck.hasPreloadMemory = () => true;
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const idle = deferred<ArrayBuffer | null>();
+      const foreground = deferred<ArrayBuffer>();
+      const read = vi.mocked(window.sounddeck.readMedia);
+      read.mockReturnValueOnce(idle.promise).mockReturnValueOnce(foreground.promise);
+      const clip = makeSound({ id: "idle", mediaPath: "idle", hotkey: "A", duration: 15 });
+      engine.preloadHotkeys([clip]);
+      await vi.advanceTimersByTimeAsync(4100);
+      const play = engine.play(makeSound({ mediaPath: "foreground" }));
+      // The main process can suppress an idle IPC reply. A press that already
+      // joined it must then get a foreground read without waiting for idle time.
+      const second = joined && engine.play(clip);
+      idle.resolve(joined ? null : new ArrayBuffer(8));
+      await vi.advanceTimersByTimeAsync(100);
+      if (joined) expect(await second).toEqual(expect.any(String));
+      else expect(decodeContext().decodeAudioData).not.toHaveBeenCalled();
+      foreground.resolve(new ArrayBuffer(16));
+      await play;
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(read.mock.calls.map(([path]) => path)).toEqual(["idle", "foreground", "idle"]);
+      expect(decodeContext().decodeAudioData).toHaveBeenCalledTimes(2);
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([["decode", false], ["resume", false], ["decode", true], ["resume", true]])("waits for routing requested during %s before starting an external voice (cancelled: %s)", async (stage, cancelled) => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     const configuration = { current: engine.configure(playbackSettings, "") };
