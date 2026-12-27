@@ -573,6 +573,20 @@ small { color: var(--text-dim); font-size: 12px; }
   gap: 16px;
   padding-bottom: 32px;
 }
+/* PadGrid keeps its own scroll position when the columns reflow. */
+.soundGrid.windowed { overflow-anchor: none; }
+/* Empty cards behind the pads, for scrolling that outruns the next render. The
+   element never changes while scrolling and has its own layer, so the browser
+   doesn't repaint it as pads mount. Cards are 4px smaller on each side than a
+   pad, so a pad that lifts on hover still covers its own. */
+.padPlaceholders {
+  --gap: 16px;
+  grid-column: 1 / -1;
+  will-change: transform;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Crect x='4.5' y='4.5' rx='8' style='width:calc(100%25 - 25px);height:calc(100%25 - 25px)' fill='%23121419' stroke='%23262b34'/%3E%3C/svg%3E") 0 0 / calc(var(--pad-w) + var(--gap)) calc(var(--pad-h) + var(--gap));
+}
+/* An empty copy of the grid: reports its columns without any pads in the way. */
+.soundGrid.padRuler { height: 0; padding: 0; }
 
 .pad {
   --pad: var(--accent);
@@ -584,15 +598,21 @@ small { color: var(--text-dim); font-size: 12px; }
   border-radius: var(--radius);
   background: linear-gradient(180deg, var(--surface-2) 0%, var(--surface) 100%);
   box-shadow: var(--pad-shadow);
-  animation: padIn 0.4s cubic-bezier(0.2, 0.9, 0.3, 1) both;
+  isolation: isolate;
   transition: transform 0.15s ease, border-color 0.2s ease, box-shadow 0.2s ease;
 }
-.soundGrid .pad:nth-child(2) { animation-delay: 0.04s; }
-.soundGrid .pad:nth-child(3) { animation-delay: 0.08s; }
-.soundGrid .pad:nth-child(4) { animation-delay: 0.12s; }
-.soundGrid .pad:nth-child(5) { animation-delay: 0.16s; }
-.soundGrid .pad:nth-child(6) { animation-delay: 0.2s; }
-.soundGrid .pad:nth-child(n + 7) { animation-delay: 0.24s; }
+
+/* Every pad keeps a finished fade in place (fill both). Without a held transform
+   animation on each pad, Chromium spends several times as long painting while the
+   board scrolls. will-change doesn't have the same effect. */
+.pad { --pad-in: padIn 0s cubic-bezier(0.2, 0.9, 0.3, 1) both; animation: var(--pad-in); }
+.pad:where(.fadeIn) { --pad-in: padIn 0.4s cubic-bezier(0.2, 0.9, 0.3, 1) both; }
+.pad:where(.fadeIn):nth-child(2) { animation-delay: 0.04s; }
+.pad:where(.fadeIn):nth-child(3) { animation-delay: 0.08s; }
+.pad:where(.fadeIn):nth-child(4) { animation-delay: 0.12s; }
+.pad:where(.fadeIn):nth-child(5) { animation-delay: 0.16s; }
+.pad:where(.fadeIn):nth-child(6) { animation-delay: 0.2s; }
+.pad:where(.fadeIn):nth-child(n + 7) { animation-delay: 0.24s; }
 @keyframes padIn { from { opacity: 0; transform: translateY(14px) scale(0.97); } }
 
 .pad::before {
@@ -615,7 +635,7 @@ small { color: var(--text-dim); font-size: 12px; }
 .pad.selected { border-color: var(--pad); box-shadow: 0 0 0 1px var(--pad), var(--pad-shadow); }
 .pad.playing {
   border-color: var(--pad);
-  animation: padIn 0.4s cubic-bezier(0.2, 0.9, 0.3, 1) both, padGlow 1.2s ease-in-out infinite;
+  animation: var(--pad-in), padGlow 1.2s ease-in-out infinite;
 }
 @keyframes padGlow {
   0%, 100% { box-shadow: 0 0 0 1px var(--pad), 0 0 22px color-mix(in srgb, var(--pad) 35%, transparent), var(--pad-shadow); }
@@ -652,7 +672,10 @@ small { color: var(--text-dim); font-size: 12px; }
   height: 100%;
   object-fit: cover;
 }
+/* PadGrid positions rows by one pad's height. Fixed line heights here and in
+   .padMeta stop fallback glyphs in a title or hotkey making their pad taller. */
 .pad strong {
+  line-height: 20px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -662,6 +685,7 @@ small { color: var(--text-dim); font-size: 12px; }
   letter-spacing: 0.01em;
 }
 .pad .padMain > span:not(.padIcon) {
+  line-height: 14px;
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-faint);
@@ -708,6 +732,7 @@ small { color: var(--text-dim); font-size: 12px; }
   padding: 7px 12px 9px;
   font-family: var(--font-mono);
   font-size: 10.5px;
+  line-height: 14px;
   letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--text-faint);
@@ -2308,6 +2333,10 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
   .sideNavDivider { grid-column: 1 / -1; }
   .boards { max-height: 170px; }
   .soundGrid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; padding-bottom: 60vh; }
+  .padPlaceholders {
+    --gap: 10px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Crect x='4.5' y='4.5' rx='8' style='width:calc(100%25 - 19px);height:calc(100%25 - 19px)' fill='%23121419' stroke='%23262b34'/%3E%3C/svg%3E");
+  }
   .wave { gap: 1px; }
   .pad { min-height: 200px; }
   .inspector {

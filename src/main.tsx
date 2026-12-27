@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import {
   AlertCircle,
@@ -59,6 +59,8 @@ import { findVirtualAudioCandidates, getDefaultDeviceLabel, isSelectableMediaDev
 import type { VirtualAudioCandidate } from "./lib/devices";
 import { acceleratorLooksReserved, formatBytes, formatDuration, getDefaultSoundEffects, makeBoard, nextBoard, normalizeLibrary, normalizeSoundEffects, now, RETRIGGER_MODES, retriggerModeLabel, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./lib/model";
 import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, getHotkeyBindings, orderTokens, sameHotkeyBindings, shouldRetryHotkeys } from "./lib/hotkeys";
+import { addSparePadRow, FULL_GRID_PADS, keepPadRows, mountedPads, padAnchorAt, padAnchorTop, padIndexAt, padPosition, padRowCount, samePadLayout, sparePadRows, visiblePadRows } from "./lib/padGrid";
+import type { PadLayout, PadRows } from "./lib/padGrid";
 import { fitPeaks, makeWaveform } from "./lib/waveform";
 import { compressorCurveDb, eqResponseDb, expanderCurveDb, highPassResponseDb, limiterCurveDb } from "./lib/micCurves";
 import { activeMicChainCount, addMicFilter, EQ_BAND_FIELDS, EQ_BAND_KINDS, EQ_BAND_LABELS, formatDb, formatParamValue, MIC_FILTER_TYPES, micChainEntryEnabled, micFilterDefinition, micFilterSummary, moveMicChainEntry, removeMicFilter, updateMicFilter } from "./lib/micFilters";
@@ -158,8 +160,7 @@ function App() {
     () => libraryRef.current, window.sounddeck.saveLibrary, () => setMessage("Couldn't save the library. Check available disk space.")
   ), []);
   const gridRef = useRef<HTMLDivElement>(null);
-  const padRectsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
-  const flipAnimsRef = useRef<Map<string, Animation>>(new Map());
+  const padLayoutRef = useRef<PadLayout | null>(null);
   // Tears down an in-flight pad drag (listeners, ghost, capture) if the
   // component unmounts mid-drag so global listeners never leak.
   const dragCleanupRef = useRef<(() => void) | null>(null);
@@ -584,41 +585,6 @@ function App() {
 
   const selectedSound = useMemo(() => activeBoard?.sounds.find((sound) => sound.id === selectedSoundId) || null, [activeBoard, selectedSoundId]);
   const editingClipSound = useMemo(() => activeBoard?.sounds.find((sound) => sound.id === editingClipId) || null, [activeBoard, editingClipId]);
-
-  // FLIP: smoothly slide pads to their new slots whenever the order changes.
-  // Positions are read from offsetLeft/offsetTop (layout coords, immune to any
-  // in-flight transform) so rapid reorders don't compound into jumpy deltas,
-  // and each slide is a fresh Web-Animations tween that replaces the last.
-  const padOrderKey = activeBoard ? `${activeBoard.id}:${activeBoard.sounds.map((sound) => sound.id).join(",")}` : "";
-  useLayoutEffect(() => {
-    const grid = gridRef.current;
-    if (!grid) return;
-    const previous = padRectsRef.current;
-    const anims = flipAnimsRef.current;
-    const next = new Map<string, { x: number; y: number }>();
-    const pads = grid.querySelectorAll<HTMLElement>(".pad");
-    pads.forEach((el) => {
-      const id = el.dataset.soundId;
-      if (!id) return;
-      const pos = { x: el.offsetLeft, y: el.offsetTop };
-      next.set(id, pos);
-      const old = previous.get(id);
-      if (!old) return;
-      const dx = old.x - pos.x;
-      const dy = old.y - pos.y;
-      if (!dx && !dy) return;
-      anims.get(id)?.cancel();
-      const anim = el.animate(
-        [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "translate(0px, 0px)" }],
-        { duration: 260, easing: "cubic-bezier(0.25, 0.8, 0.25, 1)" }
-      );
-      anims.set(id, anim);
-      anim.onfinish = () => {
-        if (anims.get(id) === anim) anims.delete(id);
-      };
-    });
-    padRectsRef.current = next;
-  }, [padOrderKey]);
 
   const refreshDevicesAndRetryPreferredDevices = useCallback(async (manual = false) => {
     if (audioSetupPending.current || !libraryRef.current) return;
@@ -1051,6 +1017,18 @@ function App() {
     const placeAtPointer = (movePadToIndex: (boardId: string, sourceId: string, index: number) => void) => {
       const grid = gridRef.current;
       if (!grid) return;
+      // Resolve placement from the dragged card's centre (not the grab point,
+      // which sits in a corner) — it tracks where the card visually sits.
+      const pointX = lastX - offsetX + rect.width / 2;
+      const pointY = lastY - offsetY + rect.height / 2;
+      // A windowed grid has no boxes to read for its off-screen pads.
+      const layout = padLayoutRef.current;
+      if (layout) {
+        const count = libraryRef.current?.boards.find((board) => board.id === startBoardId)?.sounds.length || 1;
+        const { left, top } = grid.getBoundingClientRect();
+        movePadToIndex(startBoardId, soundId, padIndexAt(layout, count, pointX - left, pointY - top));
+        return;
+      }
       // Treat the whole grid (including the dragged pad's own cell) as a
       // uniform row x column matrix and resolve the card to a target cell,
       // then move the pad there. Including the dragged cell keeps the grid
@@ -1066,10 +1044,6 @@ function App() {
         right: origin.left + padEl.offsetLeft + padEl.offsetWidth
       }));
       const total = boxes.length;
-      // Resolve placement from the dragged card's centre (not the grab point,
-      // which sits in a corner) — it tracks where the card visually sits.
-      const pointX = lastX - offsetX + rect.width / 2;
-      const pointY = lastY - offsetY + rect.height / 2;
       // Column count = pads sharing the first row's top.
       let cols = 0;
       while (cols < total && boxes[cols].top <= boxes[0].top + 4) cols += 1;
@@ -1555,28 +1529,26 @@ function App() {
                 <input type="file" multiple accept=".wav,.mp3,.ogg,.flac,.m4a,.aac,.webm,audio/*" onChange={(event) => void importFiles(Array.from(event.currentTarget.files || []))} />
               </label>
             </div>
-            <div className="soundGrid" ref={gridRef}>
-              {activeBoard.sounds.map((sound) => (
-                <SoundPad
-                  key={sound.id}
-                  sound={sound}
-                  outputLabel={soundOutputs[sound.outputTarget]}
-                  engine={engineRef.current}
-                  selected={selectedSoundId === sound.id}
-                  playing={playingIds.includes(sound.id)}
-                  hotkeyProblem={failedHotkeys.has(sound.id)}
-                  onPlay={triggerSound}
-                  onStop={stopSound}
-                  onRelease={onPadRelease}
-                  onEditClip={setEditingClipId}
-                  onSelect={setSelectedSoundId}
-                  onDelete={onPadDelete}
-                  onChange={onPadChange}
-                  dragging={draggingSoundId === sound.id}
-                  onGrabStart={onPadGrab}
-                />
-              ))}
-            </div>
+            <PadGrid
+              gridRef={gridRef}
+              layoutRef={padLayoutRef}
+              boardId={activeBoard.id}
+              sounds={activeBoard.sounds}
+              outputLabels={soundOutputs}
+              engine={engineRef.current}
+              selectedId={selectedSoundId}
+              playingIds={playingIds}
+              failedHotkeys={failedHotkeys}
+              draggingId={draggingSoundId}
+              onPlay={triggerSound}
+              onStop={stopSound}
+              onRelease={onPadRelease}
+              onEditClip={setEditingClipId}
+              onSelect={setSelectedSoundId}
+              onDelete={onPadDelete}
+              onChange={onPadChange}
+              onGrabStart={onPadGrab}
+            />
             {selectedSound && <SoundEditor sound={selectedSound} outputLabels={soundOutputs} hotkeyTapFallback={hotkeyFallsBackToTap(selectedSound.hotkey, hotkeyResults, capabilities?.hotkeys)} onChange={(patch) => updateSound(selectedSound.id, patch)} onClose={() => setSelectedSoundId("")} />}
             {editingClipSound && (
               <ClipEditor
@@ -1913,13 +1885,7 @@ function BoardTitle({ name, onRename }: { name: string; onRename: (name: string)
   );
 }
 
-const SoundPad = React.memo(function SoundPad(props: {
-  sound: SoundSlot;
-  outputLabel: string;
-  engine: AudioEngine | null;
-  selected: boolean;
-  playing: boolean;
-  hotkeyProblem: boolean;
+type PadActions = {
   onPlay: (sound: SoundSlot, pressId?: string) => void;
   onStop: (soundId: string) => void;
   onRelease: (pressId: string) => void;
@@ -1927,10 +1893,310 @@ const SoundPad = React.memo(function SoundPad(props: {
   onSelect: (soundId: string) => void;
   onDelete: (soundId: string) => void;
   onChange: (soundId: string, patch: Partial<SoundSlot>) => void;
-  dragging: boolean;
   onGrabStart: (soundId: string, event: React.PointerEvent) => void;
+};
+
+function measurePadLayout(ruler: HTMLElement, grid: HTMLElement): PadLayout | null {
+  const pads = Array.from(grid.querySelectorAll(".pad"));
+  if (!pads.length) return null;
+  const { gridTemplateColumns, columnGap, rowGap } = getComputedStyle(ruler);
+  const columns = gridTemplateColumns.split(" ");
+  // Rows stretch their pads, so read the heights unstretched. The tallest wins.
+  grid.style.alignItems = "start";
+  const rowHeight = Math.max(...pads.map((pad) => parseFloat(getComputedStyle(pad).height)));
+  grid.style.alignItems = "";
+  return { columns: columns.length, columnWidth: parseFloat(columns[0]), columnGap: parseFloat(columnGap), rowHeight, rowGap: parseFloat(rowGap) };
+}
+
+// Boards of up to FULL_GRID_PADS mount every pad in a plain CSS grid. Larger ones
+// are windowed: only the rows near the viewport are mounted. A windowed grid keeps
+// a track for every row, so mounted pads sit in their real cells and the page
+// keeps its full height.
+function PadGrid({ gridRef, layoutRef, boardId, sounds, outputLabels, engine, selectedId, playingIds, failedHotkeys, draggingId, onPlay, onRelease, ...actions }: PadActions & {
+  gridRef: React.RefObject<HTMLDivElement | null>;
+  layoutRef: React.RefObject<PadLayout | null>;
+  boardId: string;
+  sounds: SoundSlot[];
+  outputLabels: Record<SoundSlot["outputTarget"], string>;
+  engine: AudioEngine | null;
+  selectedId: string;
+  playingIds: string[];
+  failedHotkeys: Set<string>;
+  draggingId: string;
+}) {
+  // Empty until the first pad has been measured.
+  const [view, setView] = useState<{ layout: PadLayout; rows: PadRows } | null>(null);
+  const [focusedId, setFocusedId] = useState("");
+  const [heldPresses, setHeldPresses] = useState<ReadonlyMap<string, string>>(new Map());
+  const rulerRef = useRef<HTMLDivElement>(null);
+  const anchorRef = useRef<{ index: number; offset: number } | null>(null);
+  const anchoredScrollRef = useRef(-1);
+  const pendingTopRef = useRef<number | null>(null);
+  const lastTopRef = useRef(0);
+  const neededRowsRef = useRef<PadRows>({ first: 0, last: 0 });
+  const scrollingDownRef = useRef(true);
+  const spareTimerRef = useRef(0);
+  const spareIdleRef = useRef(0);
+  const orderRef = useRef<SoundSlot[]>([]);
+  const slidesRef = useRef(new WeakMap<Element, Animation>());
+
+  const windowed = sounds.length > FULL_GRID_PADS;
+
+  // Another board's pads are all new, so mount only the rows it needs.
+  const [shownBoardId, setShownBoardId] = useState(boardId);
+  if (boardId !== shownBoardId) {
+    setShownBoardId(boardId);
+    if (view) setView({ layout: view.layout, rows: neededRowsRef.current });
+  }
+
+  const showRows = (layout: PadLayout, top: number) => {
+    const travel = top - lastTopRef.current;
+    const needed = visiblePadRows(layout, sounds.length, top, window.innerHeight, travel);
+    lastTopRef.current = top;
+    neededRowsRef.current = needed;
+    if (travel) scrollingDownRef.current = travel > 0;
+    setView((current) => {
+      if (current?.layout !== layout) return { layout, rows: needed };
+      const rows = keepPadRows(current.rows, needed, sparePadRows(layout, needed, window.innerHeight));
+      return current.rows.first === rows.first && current.rows.last === rows.last ? current : { layout, rows };
+    });
+    queueSpareRows();
+  };
+
+  // Once scrolling pauses, mount spare rows one at a time while the app is idle.
+  // The next short scroll then has nothing to mount.
+  const queueSpareRows = () => {
+    window.clearTimeout(spareTimerRef.current);
+    window.cancelIdleCallback(spareIdleRef.current);
+    if (windowed) spareTimerRef.current = window.setTimeout(() => { spareIdleRef.current = window.requestIdleCallback(addSpareRow); }, 120);
+  };
+  const addSpareRow = useEventCallback(() => {
+    if (!windowed || !view) return;
+    const needed = neededRowsRef.current;
+    const rows = addSparePadRow(view.rows, needed, sparePadRows(view.layout, needed, window.innerHeight), padRowCount(view.layout, sounds.length), scrollingDownRef.current);
+    if (!rows) return;
+    flushSync(() => setView({ layout: view.layout, rows }));
+    spareIdleRef.current = window.requestIdleCallback(addSpareRow);
+  });
+  useEffect(() => () => {
+    window.clearTimeout(spareTimerRef.current);
+    window.cancelIdleCallback(spareIdleRef.current);
+  }, []);
+
+  const updateRows = useEventCallback(() => {
+    const grid = gridRef.current;
+    const layout = view?.layout ?? (grid && rulerRef.current && measurePadLayout(rulerRef.current, grid));
+    if (!grid || !layout) return;
+    const top = -grid.getBoundingClientRect().top;
+    // Remember the current row before resizing can wrap the header and move the grid.
+    if (windowed && top > 0) anchorRef.current ??= padAnchorAt(layout, top);
+    showRows(layout, top);
+  });
+
+  // A new layout moves every pad. Scroll with the pad that was at the top, and
+  // keep it until the user scrolls so that resizing back and forth returns to
+  // the same place. The browser's scroll anchoring covers a fully mounted grid.
+  const changeLayout = (layout: PadLayout) => {
+    const top = -gridRef.current!.getBoundingClientRect().top;
+    const nextTop = windowed && anchorRef.current ? padAnchorTop(layout, anchorRef.current) : top;
+    if (nextTop !== top) pendingTopRef.current = nextTop;
+    showRows(layout, nextTop);
+  };
+
+  const updateLayout = useEventCallback(() => {
+    const grid = gridRef.current;
+    const previous = view?.layout;
+    const layout = grid && rulerRef.current && measurePadLayout(rulerRef.current, grid);
+    if (!previous) return;
+    // An empty board has nothing to measure, so measure again once it has a pad.
+    if (!layout) setView(null);
+    else if (!samePadLayout(previous, layout)) flushSync(() => changeLayout(layout));
+  });
+
+  useLayoutEffect(() => {
+    // Scrolls on a plain or empty board don't reach the windowed scroll listener.
+    // Start from the new board's actual position, including at the 100-pad cutoff.
+    anchorRef.current = null;
+    anchoredScrollRef.current = -1;
+    updateRows();
+  }, [sounds.length, boardId, updateRows]);
+
+  const layout = view?.layout;
+  useLayoutEffect(() => {
+    layoutRef.current = windowed && layout ? layout : null;
+  }, [windowed, layout, layoutRef]);
+
+  useLayoutEffect(() => {
+    if (pendingTopRef.current === null) return;
+    window.scrollBy(0, gridRef.current!.getBoundingClientRect().top + pendingTopRef.current);
+    anchoredScrollRef.current = window.scrollY;
+    pendingTopRef.current = null;
+  }, [layout, gridRef]);
+
+  // Windowed rows must all be one height. A pad that needs more grows its row
+  // and pushes the last pad down, so give every row that height instead.
+  useLayoutEffect(() => {
+    const grid = gridRef.current;
+    if (!windowed || !layout || !grid) return;
+    const pads = grid.querySelectorAll<HTMLElement>(".pad");
+    const drift = pads[pads.length - 1].offsetTop - pads[0].offsetTop - padPosition(layout, sounds.length - 1).y;
+    if (Math.abs(drift) <= 1) return;
+    const measured = rulerRef.current && measurePadLayout(rulerRef.current, grid);
+    if (measured && measured.rowHeight > layout.rowHeight) changeLayout({ ...layout, rowHeight: measured.rowHeight });
+  }, [windowed, view, sounds]);
+
+  useEffect(() => {
+    const observer = new ResizeObserver(updateLayout);
+    observer.observe(rulerRef.current!);
+    return () => observer.disconnect();
+  }, [updateLayout]);
+
+  useEffect(() => {
+    if (!windowed) return;
+    // Render in the same frame as the scroll so fast scrolling doesn't outrun the pads.
+    const onScroll = () => {
+      if (Math.abs(window.scrollY - anchoredScrollRef.current) >= 1) anchorRef.current = null;
+      // Only the scroll from changeLayout should keep the previous anchor.
+      anchoredScrollRef.current = -1;
+      flushSync(updateRows);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", updateRows);
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", updateRows);
+    };
+  }, [windowed, updateRows]);
+
+  // Fade in pads that are new to a windowed board (CSS does it on others), and
+  // slide the rest to their new slots whenever the order changes. Pads that only
+  // scroll into view do neither.
+  // Slides start from the previous slot rather than the on-screen position, so
+  // rapid reorders don't compound into jumpy deltas.
+  useLayoutEffect(() => {
+    const previous = orderRef.current;
+    if (!layout || (previous.length === sounds.length && previous.every((sound, index) => sound.id === sounds[index].id))) return;
+    orderRef.current = sounds;
+    const previousIndexes = new Map(previous.map((sound, index) => [sound.id, index]));
+    const indexes = new Map(sounds.map((sound, index) => [sound.id, index]));
+    gridRef.current?.querySelectorAll<HTMLElement>(".pad").forEach((pad, order) => {
+      const from = previousIndexes.get(pad.dataset.soundId!);
+      const to = indexes.get(pad.dataset.soundId!)!;
+      if (from === to) return;
+      if (from === undefined) {
+        if (windowed) pad.animate(
+          { opacity: [0, 1], transform: ["translateY(14px) scale(0.97)", "none"] },
+          { duration: 400, delay: Math.min(order, 6) * 40, easing: "cubic-bezier(0.2, 0.9, 0.3, 1)", fill: "backwards" }
+        );
+        return;
+      }
+      const start = padPosition(layout, from);
+      const end = padPosition(layout, to);
+      slidesRef.current.get(pad)?.cancel();
+      slidesRef.current.set(pad, pad.animate(
+        [{ transform: `translate(${start.x - end.x}px, ${start.y - end.y}px)` }, { transform: "translate(0px, 0px)" }],
+        { duration: 260, easing: "cubic-bezier(0.25, 0.8, 0.25, 1)" }
+      ));
+    });
+  }, [sounds, layout, gridRef]);
+
+  const playPad = useEventCallback((sound: SoundSlot, pressId?: string) => {
+    if (pressId) setHeldPresses((current) => new Map(current).set(pressId, sound.id));
+    onPlay(sound, pressId);
+  });
+  const releasePad = useEventCallback((pressId: string) => {
+    setHeldPresses((current) => {
+      const next = new Map(current);
+      return next.delete(pressId) ? next : current;
+    });
+    onRelease(pressId);
+  });
+
+  // Unmounting a held, dragged or focused pad would end the hold, the pointer
+  // capture or the focus. The focused pad's neighbours and both ends of the
+  // board stay too, so Tab reaches the same pads as if all were mounted.
+  const pinned = [0, sounds.length - 1];
+  if (draggingId || focusedId || heldPresses.size) {
+    const kept = new Set([draggingId, ...heldPresses.values()]);
+    sounds.forEach((sound, index) => {
+      if (kept.has(sound.id)) pinned.push(index);
+      if (sound.id === focusedId) pinned.push(index - 1, index, index + 1);
+    });
+  }
+  const columns = view?.layout.columns ?? 1;
+  const mounted = !windowed ? sounds.map((_, index) => index)
+    : view ? mountedPads(view.layout, sounds.length, view.rows, pinned) : [0];
+  // On return from another page, keep the document tall enough for the current
+  // scroll position until the first measured pad supplies the grid's row tracks.
+  const measuringStyle = windowed && !view ? { minHeight: window.scrollY + window.innerHeight } : undefined;
+
+  return (
+    <>
+      <div className="soundGrid padRuler" ref={rulerRef} aria-hidden="true" />
+      <div
+        className={windowed ? "soundGrid windowed" : "soundGrid"}
+        ref={gridRef}
+        role={windowed ? "feed" : undefined}
+        aria-label={windowed ? "Sounds" : undefined}
+        style={windowed && view ? {
+          gridTemplateRows: `repeat(${padRowCount(view.layout, sounds.length)}, minmax(${view.layout.rowHeight}px, auto))`,
+          "--pad-w": `${view.layout.columnWidth}px`,
+          "--pad-h": `${view.layout.rowHeight}px`
+        } as React.CSSProperties : measuringStyle}
+        onFocus={(event) => setFocusedId(event.target.closest<HTMLElement>(".pad")?.dataset.soundId ?? "")}
+        onBlur={(event) => {
+          // Moving to another pad is handled by its focus event. Unpinning here
+          // would unmount that pad first. The element also stays active when the
+          // whole window loses focus.
+          if (event.currentTarget.contains(event.relatedTarget) || document.activeElement === event.target) return;
+          setFocusedId("");
+        }}
+      >
+        {windowed && view && <div className="padPlaceholders" style={{ gridRow: `1 / ${Math.floor(sounds.length / columns) + 1}` }} aria-hidden="true" />}
+        {mounted.map((index) => {
+          const sound = sounds[index];
+          return (
+            <SoundPad
+              key={sound.id}
+              {...actions}
+              sound={sound}
+              row={windowed ? Math.floor(index / columns) + 1 : undefined}
+              column={windowed ? index % columns + 1 : undefined}
+              position={windowed ? index + 1 : undefined}
+              boardSize={windowed ? sounds.length : undefined}
+              outputLabel={outputLabels[sound.outputTarget]}
+              engine={engine}
+              selected={selectedId === sound.id}
+              playing={playingIds.includes(sound.id)}
+              hotkeyProblem={failedHotkeys.has(sound.id)}
+              dragging={draggingId === sound.id}
+              onPlay={playPad}
+              onRelease={releasePad}
+            />
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
+const SoundPad = React.memo(function SoundPad(props: PadActions & {
+  sound: SoundSlot;
+  // Set when only part of the board is mounted.
+  row?: number;
+  column?: number;
+  position?: number;
+  boardSize?: number;
+  outputLabel: string;
+  engine: AudioEngine | null;
+  selected: boolean;
+  playing: boolean;
+  hotkeyProblem: boolean;
+  dragging: boolean;
 }) {
   const { sound } = props;
+  // Decided on mount, so crossing FULL_GRID_PADS doesn't fade the whole board again.
+  const [fadeIn] = useState(!props.position);
   const heldPointers = useRef(new Map<number, string>());
   const heldKeys = useRef(new Map<string, string>());
   const onReleaseRef = useRef(props.onRelease);
@@ -1967,9 +2233,12 @@ const SoundPad = React.memo(function SoundPad(props: {
     : sound.duration;
   return (
     <article
-      className={`pad${props.selected ? " selected" : ""}${props.playing ? " playing" : ""}${props.dragging ? " dragging" : ""}`}
+      className={`pad${fadeIn ? " fadeIn" : ""}${props.selected ? " selected" : ""}${props.playing ? " playing" : ""}${props.dragging ? " dragging" : ""}`}
       data-sound-id={sound.id}
-      style={{ "--pad": sound.color } as React.CSSProperties}
+      aria-label={props.position ? sound.title : undefined}
+      aria-posinset={props.position}
+      aria-setsize={props.boardSize}
+      style={{ "--pad": sound.color, gridRow: props.row, gridColumn: props.column } as React.CSSProperties}
     >
       <div
         className="padDrag"
