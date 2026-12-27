@@ -150,10 +150,12 @@ export class DecodedAudioCache {
     const beforeDecode = (interrupted: boolean) => {
       if (!load.prefetch) return;
       if (!this.loads.has(load)) throw new DOMException("Preload cancelled", "AbortError");
-      if (interrupted || [...this.loads].some(other => other !== load && other.joinable)) {
+      const busy = [...this.loads].some(other => other !== load && other.joinable);
+      if (interrupted || busy) {
         this.loads.delete(load);
-        retry?.();
-        throw new DOMException("Playback takes priority", "AbortError");
+        // A skipped transfer during live mic capture should not spin on the same file.
+        if (busy) retry?.();
+        throw new DOMException("Preload skipped", "AbortError");
       }
     };
     const load: Load = { mediaPath, prefetch: !!retry, joinable: true, buffer: this.decode(mediaPath, retry && beforeDecode) };

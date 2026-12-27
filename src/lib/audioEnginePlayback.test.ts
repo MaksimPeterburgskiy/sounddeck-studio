@@ -54,14 +54,35 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("AudioEngine output routing", () => {
-  it.each([false, true])("prioritizes a cold press during an idle read (idle clip also pressed: %s)", async (joined) => {
+describe("AudioEngine idle reads", () => {
+  beforeEach(() => {
     vi.useFakeTimers();
     vi.stubGlobal("requestIdleCallback", (callback: IdleRequestCallback) =>
       setTimeout(() => callback({ didTimeout: false, timeRemaining: () => 10 }), 1));
     vi.stubGlobal("cancelIdleCallback", clearTimeout);
     vi.stubGlobal("localStorage", { getItem: () => null });
     window.sounddeck.hasPreloadMemory = () => true;
+  });
+
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("skips a suppressed transfer without retrying it or blocking the next clip", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const read = vi.mocked(window.sounddeck.readMedia).mockResolvedValueOnce(null);
+      engine.preloadHotkeys([
+        makeSound({ mediaPath: "large", hotkey: "A", duration: 60 }),
+        makeSound({ mediaPath: "small", hotkey: "B", duration: 15 })
+      ]);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(read.mock.calls.map(([path]) => path)).toEqual(["large", "small"]);
+      expect(decodeContext().decodeAudioData).toHaveBeenCalledTimes(1);
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  it.each([false, true])("prioritizes a cold press during an idle read (idle clip also pressed: %s)", async (joined) => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     try {
       const idle = deferred<ArrayBuffer | null>();
@@ -86,10 +107,11 @@ describe("AudioEngine output routing", () => {
       expect(decodeContext().decodeAudioData).toHaveBeenCalledTimes(2);
     } finally {
       await engine.dispose();
-      vi.useRealTimers();
     }
   });
+});
 
+describe("AudioEngine output routing", () => {
   it.each([["decode", false], ["resume", false], ["decode", true], ["resume", true]])("waits for routing requested during %s before starting an external voice (cancelled: %s)", async (stage, cancelled) => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     const configuration = { current: engine.configure(playbackSettings, "") };
