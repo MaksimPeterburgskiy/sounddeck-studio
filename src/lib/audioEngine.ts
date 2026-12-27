@@ -121,6 +121,7 @@ export class AudioEngine {
   private active = new Map<string, ActiveVoice[]>();
   private tails = new Map<string, ActiveVoice[]>();
   private previewVoice: PreviewVoice | null = null;
+  private previewStarting = false;
   private previewOffset = 0;
   private previewGeneration = 0;
   private micStream?: MediaStream;
@@ -439,16 +440,23 @@ export class AudioEngine {
     // newer previewPlay) that happens while we await below cancels this stale start.
     this.stopPreviewSources();
     const generation = this.previewGeneration;
-    const buffer = await this.preload(sound);
-    if (generation !== this.previewGeneration || this.disposed) return;
-    let started = false;
+    this.previewStarting = true;
+    this.previewOffset = fromSec;
+    let releaseOnExit = false;
     try {
+      const buffer = await this.preload(sound);
+      if (generation !== this.previewGeneration || this.disposed) return;
+      releaseOnExit = true;
       await this.retainOutput(this.monitorContext);
       if (generation !== this.previewGeneration || this.disposed) return;
       this.startPreview(sound, buffer, fromSec, rate);
-      started = true;
+      releaseOnExit = false; // The voice now owns the output.
+    } catch (error) {
+      // A cancelled start must not report a failure for its replacement.
+      if (generation === this.previewGeneration) throw error;
     } finally {
-      if (!started) this.releaseOutput(this.monitorContext);
+      if (generation === this.previewGeneration) this.previewStarting = false;
+      if (releaseOnExit) this.releaseOutput(this.monitorContext);
     }
   }
 
@@ -524,11 +532,12 @@ export class AudioEngine {
   }
 
   isPreviewing() {
-    return this.previewVoice !== null;
+    return this.previewStarting || this.previewVoice !== null;
   }
 
   private stopPreviewSources() {
     this.previewGeneration += 1;
+    this.previewStarting = false;
     const voice = this.previewVoice;
     this.previewVoice = null;
     if (!voice) return;

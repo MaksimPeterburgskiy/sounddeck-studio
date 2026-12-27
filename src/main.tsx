@@ -1509,6 +1509,7 @@ function App() {
             {selectedSound && <SoundEditor sound={selectedSound} outputLabels={soundOutputs} hotkeyTapFallback={hotkeyFallsBackToTap(selectedSound.hotkey, hotkeyResults, capabilities?.hotkeys)} onChange={(patch) => updateSound(selectedSound.id, patch)} onClose={() => setSelectedSoundId("")} />}
             {editingClipSound && (
               <ClipEditor
+                key={editingClipSound.id}
                 sound={editingClipSound}
                 engine={engineRef.current}
                 onChange={(patch) => updateSound(editingClipSound.id, patch)}
@@ -2392,7 +2393,10 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
   const [resetting, spinReset] = useIconSpin();
   const [loadError, setLoadError] = useState(false);
   const [previewState, setPreviewState] = useState<"stopped" | "playing" | "paused">("stopped");
-  const [playheadSec, setPlayheadSec] = useState(0);
+  const [previewError, setPreviewError] = useState(false);
+  const playheadSec = useRef(0);
+  const playheadRef = useRef<HTMLDivElement>(null);
+  const timeRef = useRef<HTMLElement>(null);
   const [showDone, setShowDone] = useState(false);
   const [cropping, setCropping] = useState(false);
   const [cropError, setCropError] = useState("");
@@ -2413,7 +2417,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
   }, [engine, sound.id, sound.mediaPath]);
 
   // Stop preview playback when leaving the editor.
-  useEffect(() => () => { engine?.previewStop(); }, [engine]);
+  useLayoutEffect(() => () => { engine?.previewStop(); }, [engine]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -2437,19 +2441,45 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
   const trimmed = start > 0.005 || end < duration - 0.005;
   const edited = trimmed || Math.abs(rate - 1) > 0.001;
 
-  // Keep the playhead inside the trimmed region as it (or the trim) changes.
-  useEffect(() => {
-    setPlayheadSec((current) => Math.min(Math.max(current, start), end));
-  }, [start, end]);
+  // Keep frame updates local to the marker and clock, outside React's render loop.
+  const setPlayhead = useCallback((seconds: number, updateTime = true) => {
+    const position = Math.min(Math.max(seconds, start), end);
+    playheadSec.current = position;
+    const marker = playheadRef.current;
+    if (marker && duration) {
+      marker.style.transform = `translateX(${position / duration * 100}cqw)`;
+      marker.setAttribute("aria-valuenow", String(position));
+    }
+    if (updateTime && timeRef.current) timeRef.current.textContent = `${(position - start).toFixed(2)}s`;
+  }, [start, end, duration]);
 
-  // Drive the playhead from the engine while previewing.
-  useEffect(() => {
+  function onPreviewFailed() {
+    setPreviewState("stopped");
+    setPreviewError(true);
+  }
+
+  // Re-cue on trim or speed changes. Volume and effects already update the live voice.
+  useLayoutEffect(() => {
+    const current = previewState === "playing" && engine?.isPreviewing() ? engine.getPreviewPosition() : null;
+    setPlayhead(current ?? playheadSec.current);
     if (previewState !== "playing" || !engine) return;
+    if (playheadSec.current >= end - 0.01) setPlayhead(start);
+    setPreviewError(false);
+    engine.previewPlay(sound, playheadSec.current, rate).catch(onPreviewFailed);
     let frame = 0;
-    const tick = () => {
+    // Long clips can take many frames to advance a pixel. Refresh the clock at
+    // 10 Hz and only draw extra frames when the marker has visibly moved.
+    const secondsPerPixel = duration / ((trackRef.current?.clientWidth || 1) * window.devicePixelRatio);
+    let lastTimeUpdate = 0;
+    const tick = (now: number) => {
+      const playing = engine.isPreviewing();
       const pos = engine.getPreviewPosition();
-      if (pos !== null) setPlayheadSec(Math.min(pos, end));
-      if (!engine.isPreviewing()) {
+      const updateTime = !playing || now - lastTimeUpdate >= 100;
+      if (updateTime) lastTimeUpdate = now;
+      if (pos !== null && (updateTime || Math.abs(pos - playheadSec.current) >= secondsPerPixel)) {
+        setPlayhead(pos, updateTime);
+      }
+      if (!playing) {
         setPreviewState("stopped");
         return;
       }
@@ -2457,42 +2487,21 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [previewState, engine, end]);
-
-  // Preview startup can reject (missing/corrupt media); fall back to the stopped state
-  // instead of leaving the UI stuck on "playing" with an unhandled rejection.
-  function onPreviewFailed() {
-    setPreviewState("stopped");
-  }
-
-  function playPreview() {
-    if (!engine || !duration) return;
-    const from = playheadSec >= end - 0.01 || playheadSec < start ? start : playheadSec;
-    setPlayheadSec(from);
-    setPreviewState("playing");
-    engine.previewPlay(sound, from, rate).catch(onPreviewFailed);
-  }
+  }, [previewState, engine, start, end, duration, rate, setPlayhead]);
 
   function pausePreview() {
     if (!engine) return;
     engine.previewPause();
     const pos = engine.getPreviewPosition();
-    if (pos !== null) setPlayheadSec(Math.min(Math.max(pos, start), end));
+    if (pos !== null) setPlayhead(pos);
     setPreviewState("paused");
   }
 
   function restartPreview() {
     if (!engine || !duration) return;
-    setPlayheadSec(start);
-    setPreviewState("playing");
-    engine.previewRestart(sound, rate).catch(onPreviewFailed);
-  }
-
-  function changeRate(v: number) {
-    onChange({ playbackRate: v });
-    if (previewState === "playing" && engine) {
-      engine.previewPlay(sound, playheadSec, v).catch(onPreviewFailed);
-    }
+    setPlayhead(start);
+    if (previewState === "playing") engine.previewRestart(sound, rate).catch(onPreviewFailed);
+    else setPreviewState("playing");
   }
 
   function dragHandle(which: "start" | "end") {
@@ -2500,6 +2509,8 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
       if (!duration) return;
       event.preventDefault();
       event.stopPropagation();
+      const resume = previewState === "playing";
+      if (resume) pausePreview();
       const move = (moveEvent: PointerEvent) => {
         const rect = trackRef.current?.getBoundingClientRect();
         if (!rect || !rect.width) return;
@@ -2510,9 +2521,12 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
       const up = () => {
         window.removeEventListener("pointermove", move);
         window.removeEventListener("pointerup", up);
+        window.removeEventListener("pointercancel", up);
+        if (resume) setPreviewState("playing");
       };
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", up);
+      window.addEventListener("pointercancel", up);
       move(event.nativeEvent);
     };
   }
@@ -2528,29 +2542,23 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
     event.preventDefault();
     event.stopPropagation();
     const resume = previewState === "playing";
-    if (resume) {
-      engine.previewPause();
-      setPreviewState("paused");
-    }
+    if (resume) pausePreview();
     const move = (moveEvent: PointerEvent) => {
+      if (!trackRef.current) return;
       const time = seekFromClientX(moveEvent.clientX);
-      setPlayheadSec(time);
-      engine.previewSeek(sound, time, false, rate);
+      setPlayhead(time);
+      void engine.previewSeek(sound, time, false, rate);
     };
     const up = (upEvent: PointerEvent) => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
-      const time = seekFromClientX(upEvent.clientX);
-      setPlayheadSec(time);
-      if (resume) {
-        setPreviewState("playing");
-        engine.previewPlay(sound, time, rate).catch(onPreviewFailed);
-      } else {
-        engine.previewSeek(sound, time, false, rate);
-      }
+      window.removeEventListener("pointercancel", up);
+      if (upEvent.type === "pointerup") move(upEvent);
+      if (resume) setPreviewState("playing");
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
     move(event.nativeEvent);
   }
 
@@ -2611,8 +2619,6 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
 
   const startPct = duration ? (start / duration) * 100 : 0;
   const endPct = duration ? (end / duration) * 100 : 100;
-  const playheadPct = duration ? (Math.min(Math.max(playheadSec, 0), duration) / duration) * 100 : 0;
-  const relPlayhead = Math.max(0, playheadSec - start);
   const clipLength = Math.max(0, end - start);
 
   return (
@@ -2632,6 +2638,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
           <button onClick={onClose} aria-label="Close clip editor"><X size={16} /></button>
         </header>
         {loadError && <p className="clipError">Couldn't load this clip.</p>}
+        {!loadError && previewError && <p className="clipError" role="alert">Couldn't start the preview.</p>}
         <div className={`clipTrack${buffer ? "" : " loading"}`} ref={trackRef} onPointerDown={scrub}>
           <div className="clipWave">
             {(peaks.length ? peaks : Array.from({ length: 120 }, () => 0.2)).map((peak, index, all) => {
@@ -2641,7 +2648,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
             })}
           </div>
           <div className="clipRegion" style={{ left: `${startPct}%`, width: `${Math.max(0, endPct - startPct)}%` }} />
-          {duration > 0 && <div className="clipPlayhead" style={{ left: `${playheadPct}%` }} onPointerDown={scrub} role="slider" aria-label="Playhead" aria-valuenow={playheadSec} aria-valuemin={start} aria-valuemax={end} tabIndex={0} />}
+          {duration > 0 && <div className="clipPlayhead" ref={playheadRef} role="slider" aria-label="Playhead" aria-valuemin={start} aria-valuemax={end} tabIndex={0} />}
           <div className="clipHandle start" style={{ left: `${startPct}%` }} onPointerDown={dragHandle("start")} role="slider" aria-label="Clip start" aria-valuenow={start} aria-valuemin={0} aria-valuemax={duration} tabIndex={0} />
           <div className="clipHandle end" style={{ left: `${endPct}%` }} onPointerDown={dragHandle("end")} role="slider" aria-label="Clip end" aria-valuenow={end} aria-valuemin={0} aria-valuemax={duration} tabIndex={0} />
         </div>
@@ -2649,12 +2656,12 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
           <TrimInput label="Start" value={start} min={0} max={Math.max(0, end - 0.05)} onChange={(v) => onChange({ trimStartSec: v })} />
           <TrimInput label="End" value={end} min={Math.min(start + 0.05, duration)} max={duration} onChange={(v) => onChange({ trimEndSec: v })} />
           <TrimInput label="Length" value={clipLength} min={Math.min(0.05, duration - start)} max={Math.max(0, duration - start)} onChange={(v) => onChange({ trimEndSec: Math.min(start + v, duration) })} />
-          <SpeedInput value={rate} min={0.25} max={4} onChange={changeRate} />
-          <span className="clipPlayheadTime">Playhead <em>{relPlayhead.toFixed(2)}s</em> / {clipLength.toFixed(2)}s</span>
+          <SpeedInput value={rate} min={0.25} max={4} onChange={(playbackRate) => onChange({ playbackRate })} />
+          <span className="clipPlayheadTime">Playhead <em ref={timeRef} /> / {clipLength.toFixed(2)}s</span>
         </div>
         <LiveEffectsEditor effects={sound.effects} onChange={(effects) => onChange({ effects })} />
         <div className="clipActions">
-          <button className="clipPreview" onClick={previewState === "playing" ? pausePreview : playPreview} disabled={!duration}>
+          <button className="clipPreview" onClick={previewState === "playing" ? pausePreview : () => setPreviewState("playing")} disabled={!engine || !duration}>
             {previewState === "playing" ? <Pause size={15} /> : <Play size={15} />}{previewState === "playing" ? "Pause" : previewState === "paused" ? "Resume" : "Play"}
           </button>
           <button onClick={restartPreview} disabled={!duration}><RotateCcw size={15} /> Restart</button>
