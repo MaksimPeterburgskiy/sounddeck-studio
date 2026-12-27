@@ -528,6 +528,10 @@ function App() {
     return library.boards.find((board) => board.id === library.activeBoardId) || library.boards[0];
   }, [library]);
 
+  useEffect(() => {
+    engineRef.current?.preloadHotkeys(library?.settings.hotkeysEnabled && activeBoard ? activeBoard.sounds : []);
+  }, [activeBoard, library?.settings.hotkeysEnabled]);
+
   const previousBoardRef = useRef<{ id: string; soundIds: string[] } | null>(null);
 
   useEffect(() => {

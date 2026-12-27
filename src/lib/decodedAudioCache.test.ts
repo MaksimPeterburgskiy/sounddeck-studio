@@ -28,6 +28,24 @@ describe("DecodedAudioCache", () => {
     expect(await isCached("b")).toBe(false);
   });
 
+  it("limits idle reads by both estimated and actual bytes, yielding space to playback first", async () => {
+    const { cache, decode, isCached } = makeCache({ a: 60, b: 40, large: 40, underestimated: 32, fits: 20, extra: 12 });
+    const candidates = new Map([["large", 40], ["underestimated", 20], ["fits", 20], ["extra", 12]]).entries();
+    const signal = new AbortController().signal;
+    await cache.load("a");
+    await cache.prefetchNext(candidates, signal);
+    await cache.prefetchNext(candidates, signal);
+    await cache.prefetchNext(candidates, signal);
+    expect(decode.mock.calls.flat()).toEqual(["a", "underestimated", "fits"]);
+
+    await cache.load("b");
+    await cache.prefetchNext(new Map([["extra", 12]]).entries(), signal);
+    expect(decode).toHaveBeenCalledTimes(4);
+    expect(await isCached("a")).toBe(true);
+    expect(await isCached("b")).toBe(true);
+    expect(await isCached("fits")).toBe(false);
+  });
+
   it("keeps clips that exactly fill the budget", async () => {
     const { cache, isCached } = makeCache({ a: 60, b: 40 });
     await cache.load("a");

@@ -15,12 +15,14 @@ export function decodedAudioBudget(deviceMemory = (navigator as Navigator & { de
 interface CacheEntry {
   buffer: AudioBuffer;
   bytes: number;
+  prefetched: boolean;
 }
 
 interface Load {
   mediaPath: string;
   buffer: Promise<AudioBuffer>;
   joinable: boolean;
+  prefetch?: AbortSignal;
 }
 
 /**
@@ -46,18 +48,48 @@ export class DecodedAudioCache {
   async load(mediaPath: string, signal?: AbortSignal): Promise<AudioBuffer> {
     const entry = this.entries.get(mediaPath);
     if (entry) {
+      entry.prefetched = false;
       this.entries.delete(mediaPath);
       this.entries.set(mediaPath, entry);
       this.used(entry);
       return entry.buffer;
     }
     const load = [...this.loads].find((candidate) => candidate.joinable && candidate.mediaPath === mediaPath) ?? this.startLoad(mediaPath);
+    load.prefetch = undefined; // A press takes ownership, even if the board changes.
     const abandon = () => { load.joinable = false; };
     signal?.addEventListener("abort", abandon, { once: true });
     try {
       return await load.buffer;
     } finally {
       signal?.removeEventListener("abort", abandon);
+    }
+  }
+
+  /** Speculation may use a quarter of the budget, and only otherwise empty space. */
+  private prefetchRoom() {
+    let free = this.budgetBytes;
+    let allowance = Math.min(this.budgetBytes / 4, 128 * MIB);
+    for (const entry of this.entries.values()) {
+      free -= entry.bytes;
+      if (entry.prefetched) allowance -= entry.bytes;
+    }
+    return Math.min(free, allowance);
+  }
+
+  prefetchNext(candidates: Iterator<[string, number]>, signal: AbortSignal) {
+    if (this.loads.size) return;
+    const room = this.prefetchRoom();
+    if (room <= 0) return;
+    for (let item = candidates.next(); !item.done; item = candidates.next()) {
+      const [mediaPath, estimatedBytes] = item.value;
+      if (this.entries.has(mediaPath) || estimatedBytes > room) continue;
+      return this.startLoad(mediaPath, signal).buffer;
+    }
+  }
+
+  discardPrefetchesExcept(paths: Set<string>) {
+    for (const [path, entry] of this.entries) {
+      if (entry.prefetched && !paths.has(path)) this.entries.delete(path);
     }
   }
 
@@ -90,15 +122,18 @@ export class DecodedAudioCache {
     clearTimeout(this.longClipTimer);
   }
 
-  private startLoad(mediaPath: string) {
-    const load: Load = { mediaPath, joinable: true, buffer: this.decode(mediaPath) };
+  private startLoad(mediaPath: string, prefetch?: AbortSignal) {
+    const load: Load = { mediaPath, prefetch, joinable: true, buffer: this.decode(mediaPath) };
     this.loads.add(load);
     load.buffer = load.buffer.then((buffer) => {
       // Deleting the path meanwhile drops this load, so a stale decode can't fill the cache.
       if (!this.loads.has(load)) return buffer;
       const existing = this.entries.get(mediaPath);
       if (existing) return existing.buffer;
-      const entry = { buffer, bytes: buffer.length * buffer.numberOfChannels * 4 };
+      const bytes = buffer.length * buffer.numberOfChannels * 4;
+      // Duration and channel count are estimates. Recheck after decoding and any intervening plays.
+      if (load.prefetch && (load.prefetch.aborted || bytes > this.prefetchRoom())) return buffer;
+      const entry = { buffer, bytes, prefetched: !!load.prefetch };
       this.entries.set(mediaPath, entry);
       this.used(entry);
       return buffer;
@@ -125,6 +160,15 @@ export class DecodedAudioCache {
       latest = entry;
       if (this.isLong(entry)) latestLong = entry;
       else total += entry.bytes;
+    }
+    // A real load always displaces unused prefetches before any of the playback LRU.
+    if (total > this.budgetBytes) {
+      for (const [path, entry] of this.entries) {
+        if (!entry.prefetched) continue;
+        this.entries.delete(path);
+        total -= entry.bytes;
+        if (total <= this.budgetBytes) break;
+      }
     }
     for (const [mediaPath, entry] of this.entries) {
       if (this.playing.has(entry.buffer)) continue;

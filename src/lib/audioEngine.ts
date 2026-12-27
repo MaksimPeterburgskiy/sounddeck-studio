@@ -1,6 +1,7 @@
 import type { ControlPlaybackVoice } from "./controlProtocol";
 import type { AudioSettings, OutputTarget, SoundEffects, SoundSlot } from "../types";
 import { makeMicrophoneConstraints, normalizeSelectableDeviceId } from "./devices";
+import { HotkeyPreloader } from "./hotkeyPreloader";
 import { DecodedAudioCache } from "./decodedAudioCache";
 import { normalizeSoundEffects } from "./model";
 import { MicChain, analyserPeakDb, type MicMeterReading } from "./micChain";
@@ -123,6 +124,7 @@ export class AudioEngine {
   private cache = new DecodedAudioCache(async (mediaPath) =>
     this.decodeContext.decodeAudioData(await window.sounddeck.readMedia(mediaPath))
   );
+  private hotkeyPreloader: HotkeyPreloader;
   private active = new Map<string, ActiveVoice[]>();
   private tails = new Map<string, ActiveVoice[]>();
   private previewVoice: PreviewVoice | null = null;
@@ -191,6 +193,7 @@ export class AudioEngine {
       ...(direct ? { sinkId: { type: "none" } } : {})
     });
     this.decodeContext = new OfflineAudioContext(2, 1, this.monitorContext.sampleRate);
+    this.hotkeyPreloader = new HotkeyPreloader(this.cache, this.monitorContext.sampleRate);
     this.suspendUnusedOutput(this.monitorContext);
     this.suspendUnusedOutput(this.virtualContext);
     this.monitorBus = this.monitorContext.createGain();
@@ -258,7 +261,12 @@ export class AudioEngine {
     }
   }
 
+  preloadHotkeys(sounds: SoundSlot[]) {
+    this.hotkeyPreloader.setSounds(sounds);
+  }
+
   async preload(sound: SoundSlot, signal?: AbortSignal) {
+    this.hotkeyPreloader.defer();
     return this.cache.load(sound.mediaPath, signal);
   }
 
@@ -552,6 +560,7 @@ export class AudioEngine {
     this.stopMeters();
     this.stopMic();
     this.disposeMicChain();
+    this.hotkeyPreloader.setSounds([]);
     this.cache.clear();
     await Promise.allSettled([this.monitorContext.close(), this.virtualContext.close()]);
   }

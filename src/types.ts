@@ -415,6 +415,7 @@ declare global {
       setHotkeyCapture: (active: boolean) => Promise<{ ok: boolean }>;
       openExternal: (url: string) => Promise<{ ok: boolean }>;
       getVersion: () => Promise<string>;
+      hasPreloadMemory: () => boolean;
       getPlatformSync: () => SoundDeckPlatform;
       minimizeWindow: () => Promise<void>;
       toggleMaximizeWindow: () => Promise<void>;
