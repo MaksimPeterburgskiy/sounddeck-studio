@@ -1,3 +1,4 @@
+import { BufferTarget, EncodedAudioPacketSource, EncodedPacket, Output, WebMOutputFormat } from "mediabunny";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ClipDecoder, type ClipRegion } from "./clipDecoder";
 import { FakeAudioBuffer } from "./testing/webAudioFakes";
@@ -115,5 +116,164 @@ describe("ClipDecoder", () => {
   it("refuses files it can't read", async () => {
     serve(new ArrayBuffer(4096));
     await expect(ClipDecoder.open("clip.wav", 2)).rejects.toThrow();
+  });
+});
+
+/** Stands in for WebCodecs. A decoded frame's value is the number at the end of the packet it came from. */
+class FakeAudioData {
+  readonly format = "f32-planar";
+  readonly numberOfChannels = 1;
+  constructor(private readonly packet: number, readonly timestamp: number, readonly numberOfFrames: number, readonly sampleRate: number) {}
+  get duration() { return (this.numberOfFrames / this.sampleRate) * 1e6; }
+  copyTo(output: Float32Array) { output.fill(this.packet / 32768); }
+  close() {}
+}
+
+function fakeCodecs() {
+  const decoded: number[] = [];
+  vi.stubGlobal("AudioData", FakeAudioData);
+  vi.stubGlobal("EncodedAudioChunk", class {
+    readonly data: Uint8Array;
+    readonly timestamp: number;
+    constructor(init: { data: Uint8Array; timestamp: number }) { this.data = init.data.slice(); this.timestamp = init.timestamp; }
+  });
+  vi.stubGlobal("AudioDecoder", class {
+    static isConfigSupported = async () => ({ supported: true });
+    state = "unconfigured";
+    decodeQueueSize = 0;
+    private config!: AudioDecoderConfig;
+    constructor(private readonly init: { output: (data: FakeAudioData) => void }) {}
+    addEventListener() {}
+    configure(config: AudioDecoderConfig) { this.config = config; this.state = "configured"; }
+    decode({ data, timestamp }: { data: Uint8Array; timestamp: number }) {
+      const packet = data[data.length - 2] * 256 + data[data.length - 1];
+      decoded.push(packet);
+      queueMicrotask(() => {
+        if (this.state !== "closed") this.init.output(new FakeAudioData(packet, timestamp, this.config.codec === "opus" ? 2880 : 1024, this.config.sampleRate));
+      });
+    }
+    async flush() {}
+    close() { this.state = "closed"; }
+  });
+  return decoded;
+}
+
+/** The packet every `frames`th frame came from, for the first `total` frames of a region. */
+async function packetsOf(duration: number, region: ClipRegion, frames: number, total = Infinity) {
+  const values: number[] = [];
+  const decoder = await ClipDecoder.open("clip", duration);
+  for await (const chunk of decoder.chunks(region, 48000)) {
+    values.push(...chunk.buffer.getChannelData(0).subarray(0, chunk.frames));
+    if (values.length >= total) break;
+  }
+  const packets = values.slice(0, total).map((value) => Math.round(value * 32768));
+  return { length: packets.length, packets: packets.filter((_, index) => index % frames === 0) };
+}
+
+const range = (from: number, to: number) => Array.from({ length: to - from }, (_, index) => from + index);
+
+describe("ClipDecoder with recordings made in the app", () => {
+  interface Packet { ms: number; mode?: number; count?: number }
+  const PACKET = 2880;
+  const COUNT = 200;
+  const DURATION = COUNT * 0.06;
+
+  /** 60 ms packets stamped when they were captured: up to 15 ms early, and drifting away from the audio. */
+  const captured = (count = COUNT): Packet[] => range(0, count).map((index) => ({ ms: index * 60 - Math.floor(index / 4) - (index % 4) * 5 }));
+
+  async function serveRecording(packets: Packet[], preSkip = 0) {
+    const target = new BufferTarget();
+    const output = new Output({ format: new WebMOutputFormat(), target });
+    const source = new EncodedAudioPacketSource("opus");
+    output.addAudioTrack(source);
+    await output.start();
+    const description = new Uint8Array([...new TextEncoder().encode("OpusHead"), 1, 1, preSkip & 255, preSkip >> 8, 0x80, 0xbb, 0, 0, 0, 0, 0]);
+    // 0xff is a music mode holding as many 20 ms pieces as the next byte says.
+    for (const [index, { ms, mode = 0xff, count = 3 }] of packets.entries()) {
+      await source.add(new EncodedPacket(new Uint8Array([mode, count, index >> 8, index & 255]), "key", ms / 1000, 0.06), {
+        decoderConfig: { codec: "opus", sampleRate: 48000, numberOfChannels: 1, description }
+      });
+    }
+    await output.finalize();
+    serve(target.buffer!);
+  }
+
+  it("joins the packets in order whatever time they are stamped with", async () => {
+    fakeCodecs();
+    await serveRecording(captured());
+    expect(await packetsOf(DURATION, { startSec: 0, endSec: DURATION, loop: false }, PACKET)).toEqual({ length: COUNT * PACKET, packets: range(0, COUNT) });
+  });
+
+  it("starts a trimmed recording at the right packet, decoding only a little before it", async () => {
+    const decoded = fakeCodecs();
+    await serveRecording(captured());
+    expect(await packetsOf(DURATION, { startSec: 9, endSec: 10.2, loop: false }, PACKET)).toEqual({ length: 20 * PACKET, packets: range(150, 170) });
+    expect(decoded[0]).toBeGreaterThan(130);
+    expect(decoded[0]).toBeLessThan(140);
+  });
+
+  it("loops to the very end without losing or repeating a packet", async () => {
+    fakeCodecs();
+    await serveRecording(captured());
+    const pass = range(190, 200);
+    expect((await packetsOf(DURATION, { startSec: 11.4, endSec: DURATION, loop: true }, PACKET, 25 * PACKET)).packets).toEqual([...pass, ...pass, ...pass.slice(0, 5)]);
+  });
+
+  it.each<[string, Packet[], string]>([
+    ["is missing a packet", captured().filter((_, index) => index !== 90), "doesn't match"],
+    ["has a packet too many", captured(COUNT + 1), "doesn't match"],
+    ["has a packet of another length", captured().map((packet, index) => index === 90 ? { ...packet, count: 2 } : packet), "irregular"],
+    ["has a speech-mode packet", captured().map((packet, index) => index === 90 ? { ...packet, mode: 0x0b } : packet), "Speech-mode"]
+  ])("refuses a recording that %s", async (_name, packets, reason) => {
+    fakeCodecs();
+    await serveRecording(packets);
+    await expect(ClipDecoder.open("clip", DURATION)).rejects.toThrow(reason);
+  });
+
+  it("still trusts the times in files from other encoders", async () => {
+    fakeCodecs();
+    await serveRecording(captured(), 312);
+    await expect(ClipDecoder.open("clip", DURATION)).rejects.toThrow("doesn't match");
+  });
+});
+
+describe("ClipDecoder with raw AAC", () => {
+  const COUNT = 300;
+  const FRAME_BYTES = 9;
+  const DURATION = (COUNT * 1024) / 48000;
+  const whole = { startSec: 0, endSec: DURATION, loop: false };
+
+  /** AAC-LC, 48 kHz, mono, without a checksum. The two bytes after each header hold the packet's number. */
+  function aac(count = COUNT) {
+    const bytes = new Uint8Array(count * FRAME_BYTES);
+    range(0, count).forEach((index) => {
+      bytes.set([0xff, 0xf1, 0x4c, 0x40, FRAME_BYTES >> 3, ((FRAME_BYTES & 7) << 5) | 0x1f, 0xfc, index >> 8, index & 255], index * FRAME_BYTES);
+    });
+    return bytes;
+  }
+
+  it("streams every packet", async () => {
+    fakeCodecs();
+    serve(aac().buffer);
+    expect(await packetsOf(DURATION, whole, 1024)).toEqual({ length: COUNT * 1024, packets: range(0, COUNT) });
+  });
+
+  it("leaves a trimmed start to a complete decode", async () => {
+    fakeCodecs();
+    serve(aac().buffer);
+    await expect(packetsOf(DURATION, { ...whole, startSec: 1 }, 1024)).rejects.toThrow("from its beginning");
+  });
+
+  const junk = new Uint8Array(20);
+  it.each<[string, Uint8Array[], string]>([
+    ["is missing a packet", [aac(COUNT - 1)], "doesn't match"],
+    ["has a packet too many", [aac(COUNT + 1)], "doesn't match"],
+    ["has something else between two packets", [aac(200), junk, aac(100)], "damaged"],
+    ["changes its format", [aac(200), aac(100).map((byte, at) => at % FRAME_BYTES === 2 ? 0x50 : byte)], "damaged"],
+    ["ends in the middle of a packet", [aac().subarray(0, -1)], "cut off"]
+  ])("refuses a file that %s", async (_name, parts, reason) => {
+    fakeCodecs();
+    serve(await new Blob(parts as BlobPart[]).arrayBuffer());
+    await expect(ClipDecoder.open("clip", DURATION)).rejects.toThrow(reason);
   });
 });
