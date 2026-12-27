@@ -56,7 +56,7 @@ import type { AudioDeviceStatus, MicrophoneProcessingStatus, ProcessedMicLease }
 import { findVirtualAudioCandidates, getDefaultDeviceLabel, isSelectableMediaDevice, normalizeMonitorDeviceId, normalizeSelectableDeviceId, vbCableCaptureName } from "./lib/devices";
 import type { VirtualAudioCandidate } from "./lib/devices";
 import { acceleratorLooksReserved, formatBytes, formatDuration, getDefaultSoundEffects, makeBoard, nextBoard, normalizeLibrary, normalizeSoundEffects, now, RETRIGGER_MODES, retriggerModeLabel, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./lib/model";
-import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, getHotkeyBindings, orderTokens, sameHotkeyBindings } from "./lib/hotkeys";
+import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, getHotkeyBindings, orderTokens, sameHotkeyBindings, shouldRetryHotkeys } from "./lib/hotkeys";
 import { addSparePadRow, FULL_GRID_PADS, keepPadRows, mountedPads, padAnchorAt, padAnchorTop, padIndexAt, padPosition, padRowCount, samePadLayout, sparePadRows, visiblePadRows } from "./lib/padGrid";
 import type { PadLayout, PadRows } from "./lib/padGrid";
 import { fitPeaks, makeWaveform } from "./lib/waveform";
@@ -604,21 +604,24 @@ function App() {
 
   const corsairConnected = corsairState === "connected";
   // Explicit shortcut edits clear this so re-entering a key can retry a failed registration.
-  const registrationRef = useRef<{ bindings: HotkeyBinding[]; corsairConnected: boolean } | null>(null);
+  const registrationRef = useRef<{ bindings: HotkeyBinding[]; corsairConnected: boolean; retry: boolean } | null>(null);
   useEffect(() => {
     if (!library || draggingSoundId) return;
     const bindings = getHotkeyBindings(library);
     const previous = registrationRef.current;
-    if (previous?.corsairConnected === corsairConnected && sameHotkeyBindings(previous.bindings, bindings)) return;
+    if (previous?.corsairConnected === corsairConnected && !previous.retry && sameHotkeyBindings(previous.bindings, bindings)) return;
 
-    const registration = { bindings, corsairConnected };
+    const registration = { bindings, corsairConnected, retry: false };
     registrationRef.current = registration;
-    void window.sounddeck.registerHotkeys(bindings).then((results) => {
+    void window.sounddeck.registerHotkeys(bindings).then(async (results) => {
       if (registrationRef.current !== registration) return;
+      // A visible failure can be retried while the separate hook status is in flight.
+      registration.retry = shouldRetryHotkeys(results);
       setHotkeyResults(results);
-      void window.sounddeck.getCapabilities().then((next) => {
-        if (registrationRef.current === registration) setCapabilities(next);
-      }).catch(() => undefined);
+      const next = await window.sounddeck.getCapabilities();
+      if (registrationRef.current !== registration) return;
+      setCapabilities(next);
+      if (next.hotkeys.lastFailureReason) registration.retry = shouldRetryHotkeys(results, next.hotkeys);
     }).catch(() => {
       if (registrationRef.current === registration) registrationRef.current = null;
     });
