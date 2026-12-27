@@ -469,13 +469,19 @@ describe("AudioEngine output routing", () => {
     await engine.dispose();
   });
 
-  it.each(["monitor", "virtual"])("moves the %s route off an output that has gone and back when it returns", async (route) => {
+  it.each([
+    ["monitor", true], ["monitor", false], ["virtual", true]
+  ] as const)("recovers a lost %s output (default available: %s)", async (route, defaultAvailable) => {
     const settings = { ...dualRouteSettings, monitorDeviceId: "headphones" };
     const engine = new AudioEngine(settings, vi.fn());
     await engine.configure(settings, "cable-device");
     const context = route === "monitor" ? monitorContext() : virtualContext();
     const lost = route === "monitor" ? "headphones" : "cable-device";
     const other = route === "monitor" ? virtualContext() : monitorContext();
+    if (!defaultAvailable) {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      context.setSinkId.mockRejectedValueOnce(new DOMException("default unavailable", "NotFoundError"));
+    }
     // Chromium never settles resume() on an output that has gone. It settles
     // once the context is resumed on another one.
     const resumed = deferred<void>();
@@ -485,7 +491,7 @@ describe("AudioEngine output routing", () => {
       resumed.resolve();
     });
     const sync = async () => {
-      await engine.syncVirtualOutput((deviceId) => available || deviceId !== lost);
+      await engine.syncOutputDevices((deviceId) => available || deviceId !== lost);
       await engine.retryPreferredDevices({ recheckMonitor: route === "monitor" && !available });
     };
     const duringLoss = engine.play(makeSound({ outputTarget: "both" }));
@@ -494,7 +500,7 @@ describe("AudioEngine output routing", () => {
 
     expect(await duringLoss).toEqual(expect.any(String));
     expect(await engine.play(makeSound({ outputTarget: "both" }))).toEqual(expect.any(String));
-    expect(context.sinkId).toEqual(route === "monitor" ? "" : { type: "none" });
+    expect(context.sinkId).toEqual(route === "monitor" && defaultAvailable ? "" : { type: "none" });
     expect(other.bufferSources).toHaveLength(2);
     // Losing the cable must not send its sound to the speakers.
     expect(await engine.play(makeSound({ outputTarget: "virtual" }))).toEqual(route === "monitor" ? expect.any(String) : false);
@@ -502,7 +508,27 @@ describe("AudioEngine output routing", () => {
     available = true;
     await sync();
     expect(context.sinkId).toBe(lost);
-    expect(await engine.play(makeSound({ outputTarget: route as "monitor" | "virtual" }))).toEqual(expect.any(String));
+    expect(await engine.play(makeSound({ outputTarget: route }))).toEqual(expect.any(String));
+    await engine.dispose();
+  });
+
+  it("releases a play stuck on an output that returned before the device scan", async () => {
+    const settings = { ...dualRouteSettings, monitorDeviceId: "headphones" };
+    const engine = new AudioEngine(settings, vi.fn());
+    await engine.configure(settings, "cable-device");
+    const monitor = monitorContext();
+    const resumed = deferred<void>();
+    monitor.suspend.mockClear();
+    monitor.resume.mockImplementation(async () => {
+      if (monitor.suspend.mock.calls.length) resumed.resolve();
+      return resumed.promise;
+    });
+    monitor.dispatchEvent(new Event("error"));
+    const play = engine.play(makeSound({ outputTarget: "both" }));
+    await waitForMockCalls(monitor.resume, 1);
+    await engine.syncOutputDevices(() => true);
+    expect(monitor.sinkId).toBe("headphones");
+    expect(await play).toEqual(expect.any(String));
     await engine.dispose();
   });
 

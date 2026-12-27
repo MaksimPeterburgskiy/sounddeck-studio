@@ -598,12 +598,13 @@ function App() {
         message: "Unable to read Windows audio settings. SoundDeck will retry automatically." });
     }
     if (!list) return;
+    // Without permission to list devices their IDs are blank, so none is known to be missing.
+    const isAvailable = (deviceId: string) => list.some((device) => device.kind === "audiooutput" && (device.deviceId === deviceId || !device.deviceId));
+    await engineRef.current?.syncOutputDevices(isAvailable);
+    if (scan !== audioScan.current) return;
     const currentDeviceStatus = deviceStatusRef.current;
     const micNeedsRetry = currentDeviceStatus.microphone.state === "fallback" || currentDeviceStatus.microphone.state === "unavailable";
     const monitorNeedsRetry = currentDeviceStatus.monitor.state === "fallback" || currentDeviceStatus.monitor.state === "unavailable";
-    // Without permission to list devices their IDs are blank, so none is known to be missing.
-    const isAvailable = (deviceId: string) => list.some((device) => device.kind === "audiooutput" && (device.deviceId === deviceId || !device.deviceId));
-    await engineRef.current?.syncVirtualOutput(isAvailable);
     const monitorMissing = currentDeviceStatus.monitor.requestedDeviceId !== "" && !isAvailable(currentDeviceStatus.monitor.requestedDeviceId);
     if (micNeedsRetry || monitorNeedsRetry || monitorMissing) {
       await engineRef.current?.retryPreferredDevices({ recheckMonitor: monitorMissing });
