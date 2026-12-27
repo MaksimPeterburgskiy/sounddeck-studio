@@ -1,20 +1,30 @@
 import type { SoundLibrary } from "../types";
 
-/**
- * Move a sound to a new file and delete the one it replaces. The original goes only once the library
- * on disk points to the new file, so a crash or a failed save never leaves a sound without its audio.
- */
-export async function replaceMedia(originalPath: string, { update, save, getLibrary, deleteMedia }: {
-  update: () => void;
-  /** Rejects unless the updated library is on disk. */
+interface MediaStore {
+  /** Rejects unless the current library is on disk. */
   save: () => Promise<unknown>;
   getLibrary: () => SoundLibrary | null;
   deleteMedia: (mediaPath: string) => Promise<unknown>;
-}) {
-  update();
+}
+
+/**
+ * Delete files that sounds stopped using. They go only once the library on disk doesn't point to them
+ * either, so a crash or a failed save never leaves a sound without its audio.
+ */
+export async function deleteUnusedMedia(mediaPaths: string[], { save, getLibrary, deleteMedia }: MediaStore) {
+  if (!mediaPaths.length) return;
   await save();
-  // Other sounds can share the file, including ones added during the save.
-  const inUse = getLibrary()?.boards.some((board) => board.sounds.some((sound) => sound.mediaPath === originalPath)) ?? true;
+  const library = getLibrary();
+  if (!library) return;
+  // Other sounds can share a file, including ones added during the save.
+  const inUse = new Set(library.boards.flatMap((board) => board.sounds.map((sound) => sound.mediaPath)));
+  const unused = [...new Set(mediaPaths)].filter((mediaPath) => !inUse.has(mediaPath));
   // A file that can't be deleted only takes up space.
-  if (!inUse) await deleteMedia(originalPath).catch(() => undefined);
+  await Promise.allSettled(unused.map((mediaPath) => deleteMedia(mediaPath)));
+}
+
+/** Move a sound to a new file and delete the one it replaces. */
+export async function replaceMedia(originalPath: string, { update, ...store }: MediaStore & { update: () => void }) {
+  update();
+  await deleteUnusedMedia([originalPath], store);
 }
