@@ -249,6 +249,9 @@ describe("sound output comparison", () => {
   const screen = device("audiooutput", "screen", "screen");
   const webcam = device("audioinput", "webcam", "webcam");
   const cable = device("audiooutput", "cable", "cable", "CABLE Input (VB-Audio Virtual Cable)");
+  // Windows doesn't always group the endpoints of one device.
+  const usb = [device("audiooutput", "usb", "usb", "Headphones (Jabra Link) (0b0e:0422)"), device("audioinput", "usb-mic", "usb-mic", "Microphone (Jabra Link)")];
+  const usbRoute = { monitorDeviceId: "usb", virtualOutputDeviceId: "", virtualOutputMode: "manual" as const, virtualBackend: "manual" as const };
   const base = [systemDefault("speakers"), speakers, ...headset, cable];
   const route = { monitorDeviceId: "headset", virtualOutputDeviceId: "cable", virtualOutputMode: "manual" as const, virtualBackend: "manual" as const };
   const followDefault = { ...route, monitorDeviceId: "" };
@@ -260,10 +263,10 @@ describe("sound output comparison", () => {
     ["a microphone appears", base, [...base, webcam], route],
     ["another output appears", base, [...base, screen], route],
     ["another output disappears", [...base, screen], base, route],
+    ["another USB device disappears", [...usb, device("audioinput", "cam", "cam", "Microphone (USB Camera) (046d:085c)")], usb, usbRoute],
     ["the unused system default moves", base, [systemDefault("cable"), ...base.slice(1)], route],
     ["a microphone appears while following the default", base, [...base, webcam], followDefault],
     ["another output disappears while following the default", [...base, screen], base, followDefault],
-    ["a microphone appears beside an unnamed default", unnamed, [...unnamed, webcam], { ...followDefault, virtualOutputDeviceId: "" }],
     ["a microphone appears in managed mode", base, [...base, webcam], { ...route, virtualOutputMode: "managed" as const, virtualBackend: "windows-vbcable" as const }]
   ])("ignores a change when %s", (_change, before, after, settings) => {
     expect(soundOutputsUnchanged(before, after, settings)).toBe(true);
@@ -272,9 +275,13 @@ describe("sound output comparison", () => {
   it.each([
     ["the selected output disappears", base, without("headset"), route],
     ["the selected headset loses its microphone", base, without("headset-mic"), route],
+    ["the selected device loses an ungrouped microphone", [speakers, ...usb], [speakers, usb[0]], usbRoute],
+    ["the default device loses an ungrouped microphone", [device("audiooutput", "default", "usb", `Default - ${usb[0].label}`), ...usb], [device("audiooutput", "default", "usb", `Default - ${usb[0].label}`), usb[0]], { ...usbRoute, monitorDeviceId: "" }],
+    ["a Bluetooth headset switches profile", [device("audiooutput", "usb", "a", "Headphones (WH-1000 Stereo)")], [device("audiooutput", "usb", "a", "Headphones (WH-1000 Stereo)"), device("audioinput", "hfp", "b", "Headset (WH-1000 Hands-Free AG Audio)")], usbRoute],
     ["the virtual output disappears", base, without("cable"), route],
     ["the followed default moves", base, [systemDefault("headset"), ...base.slice(1)], followDefault],
     ["an output that could become the followed default appears", base, [...base, screen], followDefault],
+    ["a microphone changes beside an unnamed default", unnamed, [...unnamed, webcam], { ...followDefault, virtualOutputDeviceId: "" }],
     ["an output disappears beside an unnamed default", unnamed, unnamed.slice(0, 2), { ...followDefault, virtualOutputDeviceId: "" }],
     ["the selected output was already missing", without("headset"), without("headset"), route],
     ["nothing has been scanned yet", [], base, route],

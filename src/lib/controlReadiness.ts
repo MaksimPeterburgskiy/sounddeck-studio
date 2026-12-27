@@ -8,25 +8,31 @@ function describeDevices(devices: MediaDeviceInfo[]) {
   return JSON.stringify(devices.map(({ kind, deviceId, groupId, label }) => [kind, deviceId, groupId, label].join("\n")).sort());
 }
 
+// "Default - Headset (Jabra Link) (0b0e:0422)" and "Microphone (Jabra Link)"
+// are both on "jabra link". Some Bluetooth and Linux names also end in a profile.
+function physicalName(label: string) {
+  const name = label.replace(/^(default|communications) - /i, "").replace(/ \([0-9a-f]{4}:[0-9a-f]{4}\)$/i, "");
+  return (/ \((.+)\)$/.exec(name)?.[1] ?? name).replace(/( (analog|digital))?( (stereo|mono)| hands-free.*)$/i, "").toLowerCase();
+}
+
 function sameOutput(before: MediaDeviceInfo[], after: MediaDeviceInfo[], outputId: string) {
-  const describe = (devices: MediaDeviceInfo[]) => {
-    const output = devices.find((device) => device.kind === "audiooutput" && device.deviceId === (outputId || "default"));
-    // The endpoints of one headset share a group. They can come and go one
-    // event at a time, so losing its microphone also puts its output in doubt.
-    return output && describeDevices(devices.filter((device) => device === output ||
-      (output.groupId && device.groupId === output.groupId && isSelectableMediaDevice(device))));
-  };
-  const previous = describe(before);
-  if (!previous || previous !== describe(after)) return false;
+  const find = (devices: MediaDeviceInfo[]) => devices.find((device) => device.kind === "audiooutput" && device.deviceId === (outputId || "default"));
+  const output = find(before);
+  const current = find(after);
+  if (!output?.label || !current || describeDevices([output]) !== describeDevices([current])) return false;
+  // The endpoints of one headset can come and go one event at a time, so
+  // losing its microphone also puts its output in doubt.
+  const name = physicalName(output.label);
+  const related = (device: MediaDeviceInfo) => isSelectableMediaDevice(device) &&
+    (!device.label || physicalName(device.label) === name || (output.groupId !== "" && device.groupId === output.groupId));
+  if (describeDevices(before.filter(related)) !== describeDevices(after.filter(related))) return false;
   if (outputId) return true;
-  // A new output may be about to become the system default. Some systems don't
-  // say which device the default is, so there a removal can be a switch too.
+  // Some systems don't say which device the default is. Then any change counts.
+  // Otherwise a new output may still be about to become the default.
   const outputs = (devices: MediaDeviceInfo[]) => devices.filter((device) => device.kind === "audiooutput" && isSelectableMediaDevice(device));
-  const groupId = before.find((device) => device.kind === "audiooutput" && device.deviceId === "default")?.groupId;
-  const defaultKnown = outputs(before).some((device) => groupId && device.groupId === groupId);
+  if (!outputs(before).some(related)) return describeDevices(before) === describeDevices(after);
   const known = new Set(outputs(before).map((device) => device.deviceId));
-  return outputs(after).every((device) => known.has(device.deviceId)) &&
-    (defaultKnown || outputs(after).length === known.size);
+  return outputs(after).every((device) => known.has(device.deviceId));
 }
 
 /** True only if no sound output, or device that decides the sound output, differs between two scans. */
