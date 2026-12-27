@@ -74,6 +74,12 @@ export function installDevBridge() {
     async readMedia() {
       throw new Error("Run in Electron to read app-managed media");
     },
+    async getMediaSize() {
+      throw new Error("Run in Electron to read app-managed media");
+    },
+    async readMediaRange() {
+      throw new Error("Run in Electron to read app-managed media");
+    },
     onCableCaptureDemand(_outputLabel, callback) {
       callback(null);
       return () => {};

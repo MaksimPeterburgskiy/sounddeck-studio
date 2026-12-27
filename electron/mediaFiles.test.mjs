@@ -11,7 +11,9 @@ const {
   safeAudioExtension,
   storedAudioExtension,
   isHttpUrl,
-  isInsideMediaRoot
+  isInsideMediaRoot,
+  MAX_RANGE_BYTES,
+  readFileRange
 } = mediaFiles;
 
 describe("sanitizeName", () => {
@@ -190,5 +192,26 @@ describe("isInsideMediaRoot with symlinks on a real filesystem", () => {
     if (!fs.existsSync(upperMedia)) return;
     expect(isInsideMediaRoot(upperMedia, file)).toBe(true);
     expect(isInsideMediaRoot(mediaDir, path.join(upperMedia, "sound.mp3"))).toBe(true);
+  });
+});
+
+describe("readFileRange", () => {
+  let dir;
+  let file;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "sounddeck-range-"));
+    file = path.join(dir, "clip.wav");
+    fs.writeFileSync(file, Buffer.from([0, 1, 2, 3, 4, 5]));
+  });
+
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  it.each([[0, 6, [0, 1, 2, 3, 4, 5]], [2, 4, [2, 3]], [4, 100, [4, 5]], [6, 8, []]])("reads bytes %i to %i", async (start, end, expected) => {
+    expect([...new Uint8Array(await readFileRange(file, start, end))]).toEqual(expected);
+  });
+
+  it.each([[-1, 2], [3, 3], [0.5, 2], ["0", 2], [0, MAX_RANGE_BYTES + 1]])("rejects the range %s to %s", async (start, end) => {
+    await expect(readFileRange(file, start, end)).rejects.toThrow("invalid-range");
   });
 });

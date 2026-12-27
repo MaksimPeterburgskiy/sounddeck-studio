@@ -1,5 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
+import type { SoundSlot } from "../types";
 import { AudioEngine } from "./audioEngine";
+import { ClipDecoder, type ClipRegion } from "./clipDecoder";
 import { normalizeSoundEffects } from "./model";
 import { beginAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./controlReadiness";
 import { createSoundPlayQueue } from "./soundPlayQueue";
@@ -1243,6 +1245,73 @@ describe("AudioEngine preview lifecycle", () => {
     expect(previewGain?.gain.setTargetAtTime).toHaveBeenCalledWith(0.45, 0, 0.02);
     expect(previewGain?.gain.value).toBe(0.45);
 
+    await engine.dispose();
+  });
+});
+
+describe("AudioEngine long clips", () => {
+  const long = (patch: Partial<SoundSlot> = {}) => makeSound({ duration: 600, ...patch });
+  let closed: ReturnType<typeof vi.fn<() => void>>;
+  let openDecoder: MockInstance<typeof ClipDecoder.open>;
+
+  beforeEach(() => {
+    closed = vi.fn();
+    openDecoder = vi.spyOn(ClipDecoder, "open").mockImplementation(async () => ({
+      async *chunks(_region: ClipRegion, rate: number) {
+        try {
+          while (true) yield { buffer: {} as AudioBuffer, frames: rate };
+        } finally {
+          closed();
+        }
+      }
+    }) as unknown as ClipDecoder);
+  });
+
+  it("plays on every output without reading the whole file", async () => {
+    const engine = new AudioEngine(dualRouteSettings, vi.fn());
+    await engine.configure(dualRouteSettings, "cable");
+    expect(await engine.play(long({ outputTarget: "both", trimStartSec: 30, trimEndSec: 90 }))).toEqual(expect.any(String));
+    expect(window.sounddeck.readMedia).not.toHaveBeenCalled();
+    expect(monitorContext().bufferSources.length).toBeGreaterThan(0);
+    expect(virtualContext().bufferSources.length).toBeGreaterThan(0);
+    expect(engine.getPosition("sound-1")).toBeGreaterThanOrEqual(30);
+
+    engine.stopAll();
+    await vi.waitFor(() => expect(closed).toHaveBeenCalledTimes(2));
+    await engine.dispose();
+  });
+
+  it("decodes the whole clip when streaming fails, and doesn't try streaming it again", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    openDecoder.mockRejectedValue(new Error("unsupported"));
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    await engine.configure(playbackSettings, "");
+    expect(await engine.play(long())).toEqual(expect.any(String));
+    expect(await engine.play(long())).toEqual(expect.any(String));
+    expect(openDecoder).toHaveBeenCalledTimes(1);
+    expect(window.sounddeck.readMedia).toHaveBeenCalledTimes(1);
+    await engine.dispose();
+  });
+
+  it("uses the decoded clip when there already is one", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    await engine.configure(playbackSettings, "");
+    await engine.preload(long());
+    await engine.play(long());
+    expect(openDecoder).not.toHaveBeenCalled();
+    await engine.dispose();
+  });
+
+  it("closes the clip without a sound when the press is cancelled while it opens", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    await engine.configure(playbackSettings, "");
+    const cancellation = new AbortController();
+    const play = engine.play(long(), cancellation.signal);
+    cancellation.abort();
+    expect(await play).toBe(false);
+    await vi.waitFor(() => expect(closed).toHaveBeenCalledTimes(1));
+    expect(monitorContext().bufferSources).toHaveLength(0);
+    expect(monitorContext().state).toBe("suspended");
     await engine.dispose();
   });
 });

@@ -46,6 +46,22 @@ ipcRenderer.on("audio:directInput", () => {
   void controlReadyToken.then((token) => ipcRenderer.send("audio:directReceipt", token));
 });
 
+const MEDIA_RANGE_BYTES = 4 * 1024 * 1024;
+
+async function readMedia(mediaPath) {
+  const media = await ipcRenderer.invoke("media:read", mediaPath);
+  // Files too large for one reply answer with their size instead.
+  if (typeof media !== "number") return media;
+  const bytes = new Uint8Array(media);
+  for (let start = 0; start < media; start += MEDIA_RANGE_BYTES) {
+    const end = Math.min(media, start + MEDIA_RANGE_BYTES);
+    const range = new Uint8Array(await ipcRenderer.invoke("media:readRange", mediaPath, start, end));
+    if (range.length !== end - start) throw new Error("media-changed");
+    bytes.set(range, start);
+  }
+  return bytes.buffer;
+}
+
 contextBridge.exposeInMainWorld("sounddeck", {
   getWindowsAudio: () => audioRequest("audio:windowsState"),
   changeWindowsAudio: (action, id = "") => audioRequest("audio:windowsSetup", action, id),
@@ -64,7 +80,9 @@ contextBridge.exposeInMainWorld("sounddeck", {
   revealLibrary: () => ipcRenderer.invoke("library:reveal"),
   importMedia: (paths) => ipcRenderer.invoke("media:import", paths),
   downloadMedia: (urls) => ipcRenderer.invoke("media:download", urls),
-  readMedia: (mediaPath) => ipcRenderer.invoke("media:read", mediaPath),
+  readMedia: (mediaPath) => readMedia(mediaPath),
+  getMediaSize: (mediaPath) => ipcRenderer.invoke("media:size", mediaPath),
+  readMediaRange: (mediaPath, start, end) => ipcRenderer.invoke("media:readRange", mediaPath, start, end),
   onCableCaptureDemand: (label, callback) => {
     let subscribed = true;
     const listener = (_event, state) => {

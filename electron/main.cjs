@@ -37,7 +37,9 @@ const {
   safeAudioExtension,
   storedAudioExtension,
   isHttpUrl,
-  isInsideMediaRoot
+  isInsideMediaRoot,
+  MAX_RANGE_BYTES,
+  readFileRange
 } = require("./mediaFiles.cjs");
 const {
   rendererPolicy,
@@ -1357,8 +1359,27 @@ handleTrustedIpc("media:read", async (_event, mediaPath) => {
   if (!isInsideMediaRoot(mediaRoot(), resolved)) {
     throw new Error("outside-media-root");
   }
+  // Copying a huge file into one reply blocks hotkeys. The preload reads those in ranges.
+  const { size } = await fs.stat(resolved);
+  if (size > MAX_RANGE_BYTES) return size;
   const data = await fs.readFile(resolved);
   return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+});
+
+handleTrustedIpc("media:size", async (_event, mediaPath) => {
+  const resolved = path.resolve(String(mediaPath || ""));
+  if (!isInsideMediaRoot(mediaRoot(), resolved)) {
+    throw new Error("outside-media-root");
+  }
+  return (await fs.stat(resolved)).size;
+});
+
+handleTrustedIpc("media:readRange", async (_event, mediaPath, start, end) => {
+  const resolved = path.resolve(String(mediaPath || ""));
+  if (!isInsideMediaRoot(mediaRoot(), resolved)) {
+    throw new Error("outside-media-root");
+  }
+  return readFileRange(resolved, start, end);
 });
 
 handleTrustedIpc("audio:getNoiseSuppressionAssets", async (_event, modelId) => {

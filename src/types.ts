@@ -396,6 +396,9 @@ declare global {
       importMedia: (paths: string[]) => Promise<MediaImportResult[]>;
       downloadMedia: (urls: string[]) => Promise<MediaImportResult[]>;
       readMedia: (mediaPath: string) => Promise<ArrayBuffer>;
+      getMediaSize: (mediaPath: string) => Promise<number>;
+      /** Bytes [start, end) of a media file. */
+      readMediaRange: (mediaPath: string, start: number, end: number) => Promise<ArrayBuffer>;
       onCableCaptureDemand: (outputLabel: string, callback: (demand: boolean | null) => void) => () => void;
       getWindowsAudio: () => Promise<WindowsAudioState>;
       changeWindowsAudio: (action: WindowsAudioAction, endpointId?: string) => Promise<WindowsAudioResult>;

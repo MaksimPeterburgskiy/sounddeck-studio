@@ -1,14 +1,17 @@
 import type { ControlPlaybackVoice } from "./controlProtocol";
 import type { AudioSettings, OutputTarget, SoundEffects, SoundSlot } from "../types";
 import { makeMicrophoneConstraints, normalizeSelectableDeviceId } from "./devices";
+import { ClipStream, ClipStreamNode, ClipStreams } from "./clipStream";
 import { normalizeSoundEffects } from "./model";
 import { MicChain, analyserPeakDb, type MicMeterReading } from "./micChain";
 import { activeMicChainCount } from "./micFilters";
 import { DirectMicBridge, directMicConfig } from "./directMic";
 import { isDirectMic } from "./windowsAudio";
 
+type ClipSource = AudioBufferSourceNode | ClipStreamNode;
+
 interface ActiveEffectChain {
-  source: AudioBufferSourceNode;
+  source: ClipSource;
   baseRate: number;
   low?: BiquadFilterNode;
   mid?: BiquadFilterNode;
@@ -30,7 +33,8 @@ interface ActiveEffectChain {
 interface ActiveVoice {
   id: string;
   soundId: string;
-  sources: AudioBufferSourceNode[];
+  sources: ClipSource[];
+  stream?: ClipStream;
   gains: GainNode[];
   effects: ActiveEffectChain[];
   startedAt: number;
@@ -106,6 +110,12 @@ export const disabledMicrophoneProcessingStatus: MicrophoneProcessingStatus = {
 
 const METER_INTERVAL_MS = 33;
 
+/**
+ * Clips at least this long play while they decode. Shorter ones decode completely first, which
+ * takes under half a second and makes every later play instant.
+ */
+const STREAM_FROM_SEC = 120;
+
 export class AudioEngine {
   private monitorContext: AudioContext;
   private virtualContext: AudioContext;
@@ -118,6 +128,9 @@ export class AudioEngine {
   private directClipsRunning = false;
   private disarming?: "required" | Promise<void>;
   private cache = new Map<string, AudioBuffer>();
+  private streams = new ClipStreams();
+  /** Media paths that failed to stream, so they decode completely instead. */
+  private unstreamable = new Set<string>();
   private active = new Map<string, ActiveVoice[]>();
   private tails = new Map<string, ActiveVoice[]>();
   private previewVoice: PreviewVoice | null = null;
@@ -266,31 +279,59 @@ export class AudioEngine {
   async play(sound: SoundSlot, signal?: AbortSignal, options: { fresh?: boolean; waitForRouting?: () => Promise<void> } | (() => Promise<void>) = {}): Promise<string | false> {
     const { fresh, waitForRouting } = typeof options === "function" ? { waitForRouting: options } : options;
     if (signal?.aborted || !this.hasLiveRoute(sound.outputTarget)) return false;
-    const buffer = await this.preload(sound);
-    if (waitForRouting) await waitForRouting();
-    // Settings may have changed while decoding; re-check before any side effects.
-    if (signal?.aborted || this.disposed || !this.hasLiveRoute(sound.outputTarget)) return false;
     const routes = this.contextsForTarget(sound.outputTarget);
     const outputs = routes.map(({ context }) => context);
+    const clip = await this.openClip(sound, outputs);
+    let retained = false;
     let started = false;
     try {
+      if (waitForRouting) await waitForRouting();
+      // Settings may have changed while decoding; re-check before any side effects.
+      if (signal?.aborted || this.disposed || !this.hasLiveRoute(sound.outputTarget)) return false;
+      retained = true;
       await Promise.all(outputs.map((context) => this.retainOutput(context)));
       if (waitForRouting) await waitForRouting();
       if (signal?.aborted || this.disposed || !this.hasLiveRoute(sound.outputTarget)) return false;
-      const id = this.startVoice(sound, buffer, routes, fresh);
+      const id = this.startVoice(sound, clip, routes, fresh);
       started = true;
       return id;
     } finally {
-      if (!started) outputs.forEach((context) => this.releaseOutput(context));
+      if (!started) {
+        if (retained) outputs.forEach((context) => this.releaseOutput(context));
+        if (clip instanceof ClipStream) clip.dispose();
+      }
     }
   }
 
-  private startVoice(sound: SoundSlot, buffer: AudioBuffer, routes: { context: AudioContext; bus: GainNode }[], fresh = false) {
+  private async openClip(sound: SoundSlot, contexts: AudioContext[]): Promise<AudioBuffer | ClipStream> {
+    const { mediaPath, duration } = sound;
+    if (duration && duration >= STREAM_FROM_SEC && !this.cache.has(mediaPath) && !this.unstreamable.has(mediaPath)) {
+      const { trimStart, trimEnd } = this.trimWindow(sound, duration);
+      const failed = (error: unknown) => {
+        console.warn("Could not stream a long clip; decoding it completely from now on", error);
+        this.unstreamable.add(mediaPath);
+        this.streams.forget(mediaPath);
+      };
+      try {
+        return await this.streams.open(mediaPath, duration, { startSec: trimStart, endSec: trimEnd, loop: sound.loop }, contexts, failed);
+      } catch (error) {
+        failed(error);
+      }
+    }
+    return this.preload(sound);
+  }
+
+  private trimWindow(sound: SoundSlot, duration: number) {
+    const trimStart = Math.min(Math.max(0, sound.trimStartSec ?? 0), duration);
+    const trimEnd = Math.min(Math.max(trimStart + 0.01, sound.trimEndSec ?? duration), duration);
+    return { trimStart, trimEnd };
+  }
+
+  private startVoice(sound: SoundSlot, clip: AudioBuffer | ClipStream, routes: { context: AudioContext; bus: GainNode }[], fresh = false) {
     // Only stop other voices once nothing else can bail out; a muted trigger must not silence what is playing.
     if (sound.soloPlay) this.stopAllExcept(sound.id);
     if (!fresh && sound.retriggerMode === "restart") this.stop(sound.id);
-    const trimStart = Math.min(Math.max(0, sound.trimStartSec ?? 0), buffer.duration);
-    const trimEnd = Math.min(Math.max(trimStart + 0.01, sound.trimEndSec ?? buffer.duration), buffer.duration);
+    const { trimStart, trimEnd } = this.trimWindow(sound, clip.duration);
     const clipDuration = Math.max(0.01, trimEnd - trimStart);
     const rate = Math.max(0.0625, sound.playbackRate ?? 1);
     const effects = normalizeSoundEffects(sound.effects);
@@ -298,6 +339,7 @@ export class AudioEngine {
       id: crypto.randomUUID(),
       soundId: sound.id,
       sources: [],
+      stream: clip instanceof ClipStream ? clip : undefined,
       gains: [],
       effects: [],
       startedAt: performance.now(),
@@ -313,25 +355,28 @@ export class AudioEngine {
 
     for (const route of routes) {
       const context = route.context;
-      const source = context.createBufferSource();
+      const source = clip instanceof ClipStream ? clip.nodeFor(context) : context.createBufferSource();
       const gain = context.createGain();
       const totalGain = sound.volume;
-      source.buffer = buffer;
-      source.playbackRate.value = rate;
-      if (source.detune) source.detune.value = effects.pitchEnabled ? effects.pitchSemitones * 100 : 0;
-      source.loop = sound.loop;
-      if (sound.loop) {
-        source.loopStart = trimStart;
-        source.loopEnd = trimEnd;
+      if (!(source instanceof ClipStreamNode)) {
+        source.playbackRate.value = rate;
+        if (source.detune) source.detune.value = effects.pitchEnabled ? effects.pitchSemitones * 100 : 0;
       }
       const chain = this.connectEffectChain(context, source, gain, effects, rate);
       gain.connect(route.bus);
-      const now = context.currentTime;
+      const now = source instanceof ClipStreamNode ? source.start() : context.currentTime;
       gain.gain.setValueAtTime(sound.fadeInMs > 0 ? 0.0001 : totalGain, now);
       if (sound.fadeInMs > 0) gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, totalGain), now + sound.fadeInMs / 1000);
       source.onended = () => this.finishVoice(sound.id, voice);
-      if (sound.loop) source.start(0, trimStart);
-      else source.start(0, trimStart, clipDuration);
+      if (!(source instanceof ClipStreamNode)) {
+        source.buffer = clip as AudioBuffer;
+        source.loop = sound.loop;
+        if (sound.loop) {
+          source.loopStart = trimStart;
+          source.loopEnd = trimEnd;
+          source.start(0, trimStart);
+        } else source.start(0, trimStart, clipDuration);
+      }
       voice.sources.push(source);
       voice.gains.push(gain);
       voice.effects.push(chain);
@@ -538,6 +583,8 @@ export class AudioEngine {
   /** Drop the cached decoded buffer for a media path (e.g. after that file is removed). */
   invalidate(mediaPath: string) {
     this.cache.delete(mediaPath);
+    this.streams.forget(mediaPath);
+    this.unstreamable.delete(mediaPath);
   }
 
   async dispose() {
@@ -642,7 +689,7 @@ export class AudioEngine {
     else await this.syncMicChain();
   }
 
-  private connectEffectChain(context: AudioContext, source: AudioBufferSourceNode, output: AudioNode, effects: SoundEffects, baseRate: number): ActiveEffectChain {
+  private connectEffectChain(context: AudioContext, source: ClipSource, output: AudioNode, effects: SoundEffects, baseRate: number): ActiveEffectChain {
     const low = context.createBiquadFilter();
     const mid = context.createBiquadFilter();
     const high = context.createBiquadFilter();
@@ -712,7 +759,8 @@ export class AudioEngine {
     };
 
     const pitchRatio = effects.pitchEnabled ? 2 ** (effects.pitchSemitones / 12) : 1;
-    if (chain.source.detune) set(chain.source.detune, effects.pitchEnabled ? effects.pitchSemitones * 100 : 0);
+    if (chain.source instanceof ClipStreamNode) chain.source.setSpeed(chain.baseRate * pitchRatio);
+    else if (chain.source.detune) set(chain.source.detune, effects.pitchEnabled ? effects.pitchSemitones * 100 : 0);
     else set(chain.source.playbackRate, chain.baseRate * pitchRatio);
 
     if (chain.low && chain.mid && chain.high) {
@@ -1602,6 +1650,7 @@ export class AudioEngine {
       source.disconnect();
       this.releaseOutput(source.context as AudioContext);
     }
+    voice.stream?.dispose();
     for (const gain of voice.gains) gain.disconnect();
     for (const chain of voice.effects) {
       for (const node of chain.nodes) node.disconnect();
