@@ -51,6 +51,18 @@ describe("import analysis", () => {
     expect(result[7].waveform).toEqual(Array(48).fill(0));
   });
 
+  it("uses the normal decoder when a large WAV cannot be probed", async () => {
+    const sound = makeSound({ mediaPath: "large.wav", size: 64 * 1024 * 1024 });
+    Object.assign(FakeOfflineAudioContext.latest, { sampleRate: 48000 });
+    const readMediaRange = vi.fn().mockRejectedValue(new Error("failed range read"));
+    window.sounddeck.readMediaRange = readMediaRange;
+
+    const result = await engine.preloadImport(sound, 1);
+    expect(readMediaRange).toHaveBeenCalled();
+    expect(window.sounddeck.readMedia).toHaveBeenCalledWith(sound.mediaPath);
+    expect(result).toBe(await engine.preload(sound));
+  });
+
   it("keeps short clips warm past eight files without caching large decodes in the same batch", async () => {
     const short = makeSound();
     const long = makeSound({ mediaPath: "long.wav" });

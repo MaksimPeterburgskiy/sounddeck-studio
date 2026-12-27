@@ -1,0 +1,100 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { analyzePcmWav, parsePcmWav } from "./pcmWav";
+import { makeWaveform } from "./waveform";
+import { makeSound } from "./testing/webAudioFakes";
+
+function wav({ format = 1, channels = 2, rate = 96000, bits = 24, frames = 3000001, info = false } = {}) {
+  const start = info ? 56 : 44;
+  const stride = channels * bits / 8;
+  const size = start + frames * stride;
+  const header = new ArrayBuffer(start);
+  const view = new DataView(header);
+  const tag = (offset: number, text: string) => new Uint8Array(header, offset, 4).set(new TextEncoder().encode(text));
+  tag(0, "RIFF");
+  view.setUint32(4, size - 8, true);
+  tag(8, "WAVE");
+  tag(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, format, true);
+  view.setUint16(22, channels, true);
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate * stride, true);
+  view.setUint16(32, stride, true);
+  view.setUint16(34, bits, true);
+  if (info) {
+    tag(36, "LIST");
+    view.setUint32(40, 4, true);
+    tag(44, "INFO");
+  }
+  tag(start - 8, "data");
+  view.setUint32(start - 4, frames * stride, true);
+  return { header, size };
+}
+
+describe("PCM WAV analysis", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("counts complete sample frames and skips a bounded INFO tag", () => {
+    const stereo = wav();
+    expect(parsePcmWav(stereo.header, stereo.size)).toMatchObject({ frames: 3000001, rate: 96000, start: 44 });
+    const mono = wav({ channels: 1, rate: 44100, bits: 16, info: true });
+    expect(parsePcmWav(mono.header, mono.size)).toMatchObject({ frames: 3000001, rate: 44100, start: 56 });
+  });
+
+  it.each([{ format: 65534 }, { format: 3, bits: 32 }, { format: 6 }, { bits: 8 }, { channels: 6 }, { rate: 22050 }])(
+    "declines unsupported audio %o", (options) => {
+      const { header, size } = wav(options);
+      expect(parsePcmWav(header, size)).toBeUndefined();
+    }
+  );
+
+  it("declines truncated headers, extra data, and malformed chunks", () => {
+    const { header, size } = wav({ info: true });
+    expect(parsePcmWav(header.slice(0, 43), size)).toBeUndefined();
+    expect(parsePcmWav(header, size + 2)).toBeUndefined();
+    const view = new DataView(header);
+    view.setUint32(40, 0xffffffff, true);
+    expect(parsePcmWav(header, size)).toBeUndefined();
+    view.setUint32(40, 4, true);
+    view.setUint32(52, size - 57, true);
+    expect(parsePcmWav(header, size)).toBeUndefined();
+  });
+
+  it("reduces a non-cacheable clip to metadata without double counting overlapping frames", async () => {
+    const frames = 3000001;
+    const { header, size } = wav({ frames });
+    const file = new Uint8Array(size);
+    file.set(new Uint8Array(header));
+    // Vary the level across bucket and read boundaries, with a partial final bucket.
+    for (let i = 0; i < frames; i++) file[44 + i * 6 + 2] = i % 23;
+    const readMediaRange = async (_path: string, start: number, end: number) => file.buffer.slice(start, end);
+    vi.stubGlobal("window", { sounddeck: { readMediaRange } });
+    function decode(bytes: ArrayBuffer) {
+      const data = new Uint8Array(bytes);
+      const samples = new Float32Array((data.length - 44) / 6);
+      for (let i = 0; i < samples.length; i++) samples[i] = data[44 + i * 6 + 2] / 128;
+      return { numberOfChannels: 2, sampleRate: 96000, length: samples.length, getChannelData: () => samples } as unknown as AudioBuffer;
+    }
+    const context = { sampleRate: 96000, decodeAudioData: async (bytes: ArrayBuffer) => decode(bytes) } as OfflineAudioContext;
+    const result = await analyzePcmWav(makeSound({ mediaPath: "clip.wav", size }), context, 0);
+    expect(result).toEqual({ duration: frames / 96000, waveform: makeWaveform(decode(file.buffer)) });
+  });
+
+  it("leaves warm fractional-rate playback on the whole-file decoder", async () => {
+    const { header, size } = wav({ rate: 44100 });
+    const file = new Uint8Array(size);
+    file.set(new Uint8Array(header));
+    file[size - 1] = 42;
+    const readMediaRange = async (_path: string, start: number, end: number) => file.buffer.slice(start, end);
+    vi.stubGlobal("window", { sounddeck: { readMediaRange } });
+    const decoded = {} as AudioBuffer;
+    const decodeAudioData = vi.fn(async (bytes: ArrayBuffer) => {
+      expect(bytes.byteLength).toBe(size);
+      expect(new Uint8Array(bytes)[size - 1]).toBe(42);
+      return decoded;
+    });
+    const context = { sampleRate: 48000, decodeAudioData } as unknown as OfflineAudioContext;
+    expect(await analyzePcmWav(makeSound({ mediaPath: "clip.wav", size }), context, Infinity)).toBe(decoded);
+    expect(decodeAudioData).toHaveBeenCalledTimes(1);
+  });
+});
