@@ -63,6 +63,7 @@ import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator
 import { addSparePadRow, FULL_GRID_PADS, keepPadRows, mountedPads, padAnchorAt, padAnchorTop, padIndexAt, padPosition, padRowCount, samePadLayout, sparePadRows, visiblePadRows } from "./lib/padGrid";
 import type { PadLayout, PadRows } from "./lib/padGrid";
 import { fitPeaks, makeWaveform } from "./lib/waveform";
+import { playheadKeyframes } from "./lib/playhead";
 import { compressorCurveDb, eqResponseDb, expanderCurveDb, highPassResponseDb, limiterCurveDb } from "./lib/micCurves";
 import { activeMicChainCount, addMicFilter, EQ_BAND_FIELDS, EQ_BAND_KINDS, EQ_BAND_LABELS, formatDb, formatParamValue, MIC_FILTER_TYPES, micChainEntryEnabled, micFilterDefinition, micFilterSummary, moveMicChainEntry, removeMicFilter, updateMicFilter } from "./lib/micFilters";
 import type { MicParamField } from "./lib/micFilters";
@@ -2327,6 +2328,7 @@ const SoundPad = React.memo(function SoundPad(props: PadActions & {
         <span className="padVolume"><Volume2 size={11} /> {Math.round(sound.volume * 100)}%</span>
         <span className="padOutput" title={props.outputLabel}>{sound.outputTarget === "both" ? "Both" : props.outputLabel}</span>
       </div>
+      {props.playing && <div className="padGlow" />}
     </article>
   );
 });
@@ -2439,30 +2441,51 @@ async function fileToIconDataUrl(file: File): Promise<string> {
   return canvas.toDataURL("image/png");
 }
 
+// The bars bob in three phases. Grouping them by phase takes three animations per pad instead of one per bar.
+const wavePhase = (index: number) => index % 3 === 2 ? 2 : index % 2 === 0 ? 1 : 0;
+
 const Wave = React.memo(function Wave({ peaks, color }: { peaks?: number[]; color: string }) {
-  return <div className="wave">{(peaks?.length ? fitPeaks(peaks) : Array.from({ length: 36 }, (_, index) => (index % 5) / 5 + 0.15)).map((peak, index) => <i key={index} style={{ height: `${Math.max(10, peak * 100)}%`, background: color }} />)}</div>;
+  const bars = peaks?.length ? fitPeaks(peaks) : Array.from({ length: 36 }, (_, index) => (index % 5) / 5 + 0.15);
+  return (
+    <div className="wave">
+      {[0, 1, 2].map((phase) => (
+        <div key={phase} style={{ gridTemplateColumns: `repeat(${bars.length}, minmax(1px, 1fr))` }}>
+          {bars.map((peak, index) => wavePhase(index) === phase && <i key={index} style={{ gridColumn: index + 1, height: `${Math.max(10, peak * 100)}%`, background: color }} />)}
+        </div>
+      ))}
+    </div>
+  );
 });
 
 function Playhead({ engine, soundId, duration, active }: { engine: AudioEngine | null; soundId: string; duration?: number; active: boolean }) {
   const lineRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
+  // The compositor moves the line between playback changes, so it costs no work per frame here.
+  useLayoutEffect(() => {
     if (!active || !engine || !duration) return;
-    let frame = 0;
-    const tick = () => {
-      const position = engine.getPosition(soundId);
-      if (lineRef.current) {
-        if (position === null) {
-          lineRef.current.style.opacity = "0";
-        } else {
-          lineRef.current.style.opacity = "1";
-          lineRef.current.style.left = `${Math.min(100, (position / duration) * 100)}%`;
-        }
-      }
-      frame = requestAnimationFrame(tick);
+    let animation: Animation | undefined;
+    const sync = () => {
+      animation?.cancel();
+      const line = lineRef.current;
+      const playhead = engine.getPlayhead(soundId);
+      if (!line) return;
+      line.style.opacity = playhead ? "1" : "0";
+      if (!playhead) return;
+      const { position, start, end, rate, loop } = playhead;
+      animation = line.animate(playheadKeyframes(start, end, duration), {
+        duration: ((end - start) / rate) * 1000,
+        iterations: loop ? Infinity : 1,
+        // A retrigger can start just after this frame's timestamp. Hold the trim start until then.
+        fill: "both"
+      });
+      animation.startTime = performance.now() - ((position - start) / rate) * 1000;
     };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
+    sync();
+    const unsubscribe = engine.subscribePlayback(sync);
+    return () => {
+      unsubscribe();
+      animation?.cancel();
+    };
   }, [engine, soundId, duration, active]);
 
   if (!active || !duration) return null;

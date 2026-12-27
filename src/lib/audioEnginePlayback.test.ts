@@ -1065,6 +1065,33 @@ describe("AudioEngine trim and loop math", () => {
 
     await engine.dispose();
   });
+
+  it("tells playhead subscribers when a voice starts, retriggers, changes speed or stops", async () => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(1000);
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const sound = makeSound({ loop: true, trimStartSec: 0.5, trimEndSec: 1.5, retriggerMode: "restart" });
+    let playhead: ReturnType<AudioEngine["getPlayhead"]> = null;
+    const unsubscribe = engine.subscribePlayback(() => { playhead = engine.getPlayhead(sound.id); });
+
+    await engine.play(sound);
+    expect(playhead).toEqual({ position: 0.5, start: 0.5, end: 1.5, rate: 1, loop: true });
+
+    now.mockReturnValue(1250);
+    engine.setSoundEffects(sound.id, normalizeSoundEffects({ pitchEnabled: true, pitchSemitones: 12 }));
+    expect(playhead).toEqual({ position: 0.75, start: 0.5, end: 1.5, rate: 2, loop: true });
+
+    await engine.play(sound);
+    expect(playhead).toEqual({ position: 0.5, start: 0.5, end: 1.5, rate: 1, loop: true });
+
+    engine.stop(sound.id);
+    expect(playhead).toBeNull();
+
+    unsubscribe();
+    await engine.play(sound);
+    expect(playhead).toBeNull();
+
+    await engine.dispose();
+  });
 });
 
 describe("AudioEngine reverb overlap", () => {
