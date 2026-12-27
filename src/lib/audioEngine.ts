@@ -286,6 +286,7 @@ export class AudioEngine {
       if (signal?.aborted || this.disposed || !this.hasLiveRoute(sound.outputTarget)) return false;
       const id = this.startVoice(sound, buffer, routes, fresh);
       started = true;
+      if (this.settings.hotkeysEnabled) this.hotkeyPreloader.played(sound);
       return id;
     } finally {
       if (!started) outputs.forEach((context) => this.releaseOutput(context));
@@ -560,7 +561,7 @@ export class AudioEngine {
     this.stopMeters();
     this.stopMic();
     this.disposeMicChain();
-    this.hotkeyPreloader.setSounds([]);
+    this.hotkeyPreloader.dispose();
     this.cache.clear();
     await Promise.allSettled([this.monitorContext.close(), this.virtualContext.close()]);
   }

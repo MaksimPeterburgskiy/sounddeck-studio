@@ -68,7 +68,7 @@ export class DecodedAudioCache {
   /** Speculation may use a quarter of the budget, and only otherwise empty space. */
   private prefetchRoom() {
     let free = this.budgetBytes;
-    let allowance = Math.min(this.budgetBytes / 4, 128 * MIB);
+    let allowance = Math.min(this.budgetBytes / 4, 40 * MIB);
     for (const entry of this.entries.values()) {
       free -= entry.bytes;
       if (entry.prefetched) allowance -= entry.bytes;
@@ -77,7 +77,10 @@ export class DecodedAudioCache {
   }
 
   prefetchNext(candidates: Iterator<[string, number]>, signal: AbortSignal) {
-    if (this.loads.size) return;
+    // A cancelled load may be hung. Only live foreground work should postpone the queue.
+    for (const load of this.loads) {
+      if (load.joinable) return "busy" as const;
+    }
     const room = this.prefetchRoom();
     if (room <= 0) return;
     for (let item = candidates.next(); !item.done; item = candidates.next()) {

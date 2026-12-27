@@ -3,21 +3,23 @@ import { DecodedAudioCache } from "./decodedAudioCache";
 import { HotkeyPreloader } from "./hotkeyPreloader";
 import { deferred, makeSound } from "./testing/webAudioFakes";
 
-const clip = (mediaPath: string) => makeSound({ mediaPath, hotkey: "A" });
-const buffer = { length: 96000, numberOfChannels: 2 } as AudioBuffer;
+const clip = (mediaPath: string) => makeSound({ id: mediaPath, mediaPath, hotkey: "A", duration: 15 });
+const buffer = { length: 15 * 48000, numberOfChannels: 2 } as AudioBuffer;
 
 function setup() {
   const hasPreloadMemory = vi.fn(() => true);
   vi.stubGlobal("window", { sounddeck: { hasPreloadMemory } });
   const decode = vi.fn(async (_path: string) => buffer);
-  const cache = new DecodedAudioCache(decode, 128 * 1024 ** 2);
+  const cache = new DecodedAudioCache(decode, 512 * 1024 ** 2);
   return { cache, decode, hasPreloadMemory, preloader: new HotkeyPreloader(cache, 48000) };
 }
 
 describe("idle hotkey preloading", () => {
   beforeEach(() => {
     vi.useFakeTimers();
-    vi.stubGlobal("requestIdleCallback", (callback: () => void) => setTimeout(callback, 1));
+    vi.stubGlobal("localStorage", { getItem: () => null });
+    vi.stubGlobal("requestIdleCallback", (callback: IdleRequestCallback) =>
+      setTimeout(() => callback({ didTimeout: false, timeRemaining: () => 10 }), 1));
     vi.stubGlobal("cancelIdleCallback", clearTimeout);
   });
 
@@ -32,7 +34,8 @@ describe("idle hotkey preloading", () => {
     await vi.advanceTimersByTimeAsync(800);
     decode.mockRejectedValueOnce(new Error("missing"));
     preloader.setSounds([
-      makeSound(), { ...clip("long"), duration: 61, trimEndSec: 2 }, { ...clip("unknown"), duration: undefined },
+      makeSound({ duration: 15 }), { ...clip("short"), duration: 5 },
+      { ...clip("long"), duration: 61, trimEndSec: 2 }, { ...clip("unknown"), duration: undefined },
       { ...clip("large"), size: 50 * 1024 ** 2 }, clip("missing"), { ...clip("ok"), duration: 60 }
     ]);
     await vi.advanceTimersByTimeAsync(800);
@@ -41,6 +44,40 @@ describe("idle hotkey preloading", () => {
     await cache.load("ok");
     await cache.load("missing");
     expect(decode.mock.calls.flat()).toEqual(["missing", "ok", "missing"]);
+  });
+
+  it("waits through startup and yields when the browser has no idle time left", async () => {
+    const { preloader, decode } = setup();
+    let remaining = 10;
+    vi.stubGlobal("requestIdleCallback", (callback: IdleRequestCallback) =>
+      setTimeout(() => callback({ didTimeout: false, timeRemaining: () => remaining }), 1));
+    preloader.setSounds([clip("ready")]);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(decode).not.toHaveBeenCalled();
+    remaining = 0;
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(decode).not.toHaveBeenCalled();
+    remaining = 10;
+    await vi.runAllTimersAsync();
+    expect(decode.mock.calls.flat()).toEqual(["ready"]);
+  });
+
+  it("gives the last played clip priority on restart when only one minute fits", async () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
+    const first = { ...clip("first"), duration: 60 };
+    const last = { ...clip("last"), duration: 60 };
+    const session = setup();
+    session.preloader.played(first);
+    session.preloader.played(last);
+    expect(storage.size).toBe(0);
+    session.preloader.dispose();
+
+    const { preloader, decode } = setup();
+    decode.mockResolvedValue({ length: 60 * 48000, numberOfChannels: 2 } as AudioBuffer);
+    preloader.setSounds([first, last]);
+    await vi.runAllTimersAsync();
+    expect(decode.mock.calls.flat()).toEqual(["last"]);
   });
 
   it("switches queues without overlapping decodes or retaining the previous board's results", async () => {
@@ -77,6 +114,20 @@ describe("idle hotkey preloading", () => {
     await cache.load("first");
     await cache.load("second");
     expect(decode.mock.calls.flat()).toEqual(["first", "second", "second"]);
+  });
+
+  it("resumes the queue after a foreground load outlasts the quiet period", async () => {
+    const { preloader, decode, cache } = setup();
+    const pending = deferred<AudioBuffer>();
+    decode.mockReturnValueOnce(pending.promise);
+    preloader.setSounds([clip("queued")]);
+    const foreground = cache.load("foreground");
+    await vi.advanceTimersByTimeAsync(5500);
+    expect(decode.mock.calls.flat()).toEqual(["foreground"]);
+    pending.resolve(buffer);
+    await foreground;
+    await vi.runAllTimersAsync();
+    expect(decode.mock.calls.flat()).toEqual(["foreground", "queued"]);
   });
 
   it("does no work when disabled or short of memory", async () => {
