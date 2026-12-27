@@ -104,9 +104,9 @@ export const disabledMicrophoneProcessingStatus: MicrophoneProcessingStatus = {
   latencyMs: 0
 };
 
-const METER_INTERVAL_MS = 33;
 const IMPORT_CONCURRENCY = 4;
 const CACHE_IMPORT_LIMIT = 8;
+const METER_INTERVAL_MS = 33;
 
 export class AudioEngine {
   private monitorContext: AudioContext;
