@@ -21,19 +21,19 @@ describe("import analysis", () => {
     vi.unstubAllGlobals();
   });
 
-  it("shares four decode slots across imports and keeps pad order when one decode fails", async () => {
-    const sounds = Array.from({ length: 6 }, (_, i) => makeSound({ id: String(i), mediaPath: i + ".wav", duration: undefined }));
+  it("shares six decode slots across imports and keeps pad order when one decode fails", async () => {
+    const sounds = Array.from({ length: 8 }, (_, i) => makeSound({ id: String(i), mediaPath: i + ".wav", duration: undefined }));
     const jobs = sounds.map(() => deferred<AudioBuffer>());
     const decode = FakeOfflineAudioContext.latest.decodeAudioData;
     for (const job of jobs) decode.mockReturnValueOnce(job.promise);
-    const first = analyzeImport(sounds.slice(0, 3), (sound) => engine.preloadImport(sound, 3));
-    const second = analyzeImport(sounds.slice(3), (sound) => engine.preloadImport(sound, 3));
-    await waitForMockCalls(decode, 4);
-    expect(window.sounddeck.readMedia).toHaveBeenCalledTimes(4);
+    const first = analyzeImport(sounds.slice(0, 4), (sound) => engine.preloadImport(sound, 4));
+    const second = analyzeImport(sounds.slice(4), (sound) => engine.preloadImport(sound, 4));
+    await waitForMockCalls(decode, 6);
+    expect(window.sounddeck.readMedia).toHaveBeenCalledTimes(6);
 
     jobs[2].reject(new Error("unreadable"));
-    await waitForMockCalls(decode, 5);
-    expect(decode).toHaveBeenCalledTimes(5);
+    await waitForMockCalls(decode, 7);
+    expect(decode).toHaveBeenCalledTimes(7);
     for (const [i, job] of jobs.entries()) {
       job.resolve(new FakeAudioBuffer(1, 48 * (i + 1), 48) as unknown as AudioBuffer);
     }
@@ -46,17 +46,20 @@ describe("import analysis", () => {
     const applySecond = await second;
     const result = applySecond(applyFirst(library)).boards[0].sounds;
     expect(result[0].title).toBe("Edited");
-    expect(result.map((sound) => sound.duration)).toEqual([1, 2, undefined, 4, undefined, 6]);
+    expect(result.map((sound) => sound.duration)).toEqual([1, 2, undefined, 4, undefined, 6, 7, 8]);
     expect(result[2].waveform).toBeUndefined();
-    expect(result[5].waveform).toEqual(Array(48).fill(0));
+    expect(result[7].waveform).toEqual(Array(48).fill(0));
   });
 
-  it("only warms the playback cache for small imports", async () => {
-    const small = makeSound();
-    const bulk = makeSound({ mediaPath: "bulk.wav" });
-    const cached = await engine.preloadImport(small, 1);
-    const uncached = await engine.preloadImport(bulk, 50);
-    expect(await engine.preload(small)).toBe(cached);
-    expect(await engine.preload(bulk)).not.toBe(uncached);
+  it("keeps short clips warm past eight files without caching large decodes in the same batch", async () => {
+    const short = makeSound();
+    const long = makeSound({ mediaPath: "long.wav" });
+    const decode = FakeOfflineAudioContext.latest.decodeAudioData;
+    decode.mockResolvedValueOnce(new FakeAudioBuffer(2, 5 * 48000) as unknown as AudioBuffer);
+    decode.mockResolvedValueOnce(new FakeAudioBuffer(2, 12 * 48000) as unknown as AudioBuffer);
+    const cached = await engine.preloadImport(short, 9);
+    const uncached = await engine.preloadImport(long, 9);
+    expect(await engine.preload(short)).toBe(cached);
+    expect(await engine.preload(long)).not.toBe(uncached);
   });
 });

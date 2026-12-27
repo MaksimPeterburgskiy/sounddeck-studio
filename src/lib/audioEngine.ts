@@ -104,8 +104,8 @@ export const disabledMicrophoneProcessingStatus: MicrophoneProcessingStatus = {
   latencyMs: 0
 };
 
-const IMPORT_CONCURRENCY = 4;
-const CACHE_IMPORT_LIMIT = 8;
+const IMPORT_CONCURRENCY = 6;
+const BULK_IMPORT_CACHE_BYTES = 32 * 1024 * 1024;
 const METER_INTERVAL_MS = 33;
 
 export class AudioEngine {
@@ -257,19 +257,16 @@ export class AudioEngine {
     }
   }
 
-  private async decodeMedia(mediaPath: string) {
-    const bytes = await window.sounddeck.readMedia(mediaPath);
-    return this.decodeContext.decodeAudioData(bytes.slice(0));
-  }
-
   // Share slots across overlapping imports, without queuing playback behind them.
   async preloadImport(sound: SoundSlot, batchSize: number) {
     if (this.activeImports < IMPORT_CONCURRENCY) this.activeImports++;
     else await new Promise<void>((resolve) => this.waitingImports.push(resolve));
     try {
       if (this.disposed) return;
-      // Only small batches should warm the playback cache.
-      return await (batchSize <= CACHE_IMPORT_LIMIT ? this.preload(sound) : this.decodeMedia(sound.mediaPath));
+      // Keep small imports warm. For larger batches, divide a fixed PCM
+      // allowance evenly so cache admission doesn't depend on decode order.
+      const maxBytes = batchSize <= 8 ? Infinity : BULK_IMPORT_CACHE_BYTES / batchSize;
+      return await this.preload(sound, maxBytes);
     } finally {
       const next = this.waitingImports.shift();
       if (next) next();
@@ -277,12 +274,14 @@ export class AudioEngine {
     }
   }
 
-  async preload(sound: SoundSlot) {
+  async preload(sound: SoundSlot, maxCacheBytes = Infinity) {
     // Keyed by media path (not sound id) so a late decode of an old path can't overwrite
     // the buffer for a path the slot has since been re-pointed at (e.g. after a permanent cut).
     if (this.cache.has(sound.mediaPath)) return this.cache.get(sound.mediaPath)!;
-    const buffer = await this.decodeMedia(sound.mediaPath);
-    this.cache.set(sound.mediaPath, buffer);
+    const bytes = await window.sounddeck.readMedia(sound.mediaPath);
+    const buffer = await this.decodeContext.decodeAudioData(bytes.slice(0));
+    const decodedBytes = buffer.length * buffer.numberOfChannels * Float32Array.BYTES_PER_ELEMENT;
+    if (decodedBytes <= maxCacheBytes) this.cache.set(sound.mediaPath, buffer);
     return buffer;
   }
 

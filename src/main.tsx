@@ -1833,7 +1833,8 @@ function SoundPad(props: {
         <strong>{sound.title}</strong>
         <span>{formatDuration(clipDuration)} · {formatBytes(sound.size)}</span>
         <div className="waveWrap">
-          <Wave peaks={sound.waveform} color={sound.color} />
+          {/* Mount the measured bars once instead of animating thousands of placeholder heights at import. */}
+          <Wave key={sound.waveform?.length ? "measured" : "placeholder"} peaks={sound.waveform} color={sound.color} />
           <Playhead engine={props.engine} soundId={sound.id} duration={sound.duration} active={props.playing} />
         </div>
       </button>
