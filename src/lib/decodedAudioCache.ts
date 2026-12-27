@@ -1,3 +1,5 @@
+import type { PreloadSkipReason } from "../types";
+
 const MIB = 1024 * 1024;
 
 /** How long an unused clip larger than the whole budget stays decoded. */
@@ -15,12 +17,14 @@ export function decodedAudioBudget(deviceMemory = (navigator as Navigator & { de
 interface CacheEntry {
   buffer: AudioBuffer;
   bytes: number;
+  prefetched: boolean;
 }
 
 interface Load {
   mediaPath: string;
   buffer: Promise<AudioBuffer>;
   joinable: boolean;
+  prefetch: boolean;
 }
 
 /**
@@ -35,7 +39,7 @@ export class DecodedAudioCache {
   private longClipTimer?: ReturnType<typeof setTimeout>;
 
   constructor(
-    private decode: (mediaPath: string) => Promise<AudioBuffer>,
+    private decode: (mediaPath: string, beforeDecode?: (reason?: PreloadSkipReason) => void) => Promise<AudioBuffer>,
     private budgetBytes = decodedAudioBudget()
   ) {}
 
@@ -46,12 +50,14 @@ export class DecodedAudioCache {
   async load(mediaPath: string, signal?: AbortSignal): Promise<AudioBuffer> {
     const entry = this.entries.get(mediaPath);
     if (entry) {
+      entry.prefetched = false;
       this.entries.delete(mediaPath);
       this.entries.set(mediaPath, entry);
       this.used(entry);
       return entry.buffer;
     }
     const load = [...this.loads].find((candidate) => candidate.joinable && candidate.mediaPath === mediaPath) ?? this.startLoad(mediaPath);
+    load.prefetch = false; // A press takes ownership, even if the board changes.
     const abandon = () => { load.joinable = false; };
     signal?.addEventListener("abort", abandon, { once: true });
     try {
@@ -82,6 +88,45 @@ export class DecodedAudioCache {
       return buffer;
     } finally {
       this.imports.delete(job);
+    }
+  }
+
+  /** Speculation may use a quarter of the budget, and only otherwise empty space. */
+  private prefetchRoom() {
+    let free = this.budgetBytes;
+    let allowance = Math.min(this.budgetBytes / 4, 40 * MIB);
+    for (const entry of this.entries.values()) {
+      free -= entry.bytes;
+      if (entry.prefetched) allowance -= entry.bytes;
+    }
+    return Math.min(free, allowance);
+  }
+
+  prefetchNext(candidates: Map<string, number>) {
+    if (this.imports.size) return "busy" as const;
+    // A cancelled load may be hung. Only live foreground work should postpone the queue.
+    for (const load of this.loads) {
+      if (load.joinable) return "busy" as const;
+    }
+    const room = this.prefetchRoom();
+    if (room <= 0) return;
+    for (const [mediaPath, estimatedBytes] of candidates) {
+      candidates.delete(mediaPath);
+      if (this.entries.has(mediaPath) || estimatedBytes > room) continue;
+      return this.startLoad(mediaPath, () => candidates.set(mediaPath, estimatedBytes)).buffer;
+    }
+  }
+
+  /** Detach obsolete work immediately so a press won't join a cancelled read. */
+  cancelPrefetchUnless(keep: (mediaPath: string) => boolean) {
+    for (const load of this.loads) {
+      if (load.prefetch && !keep(load.mediaPath)) this.loads.delete(load);
+    }
+  }
+
+  discardPrefetchesExcept(paths: Set<string>) {
+    for (const [path, entry] of this.entries) {
+      if (entry.prefetched && !paths.has(path)) this.entries.delete(path);
     }
   }
 
@@ -128,15 +173,32 @@ export class DecodedAudioCache {
     clearTimeout(this.longClipTimer);
   }
 
-  private startLoad(mediaPath: string) {
-    const load: Load = { mediaPath, joinable: true, buffer: this.decode(mediaPath) };
+  private startLoad(mediaPath: string, retry?: () => void) {
+    // The read can take long enough for another key to arrive. Yield before starting
+    // non-cancellable Web Audio work, unless a press has claimed this very clip.
+    const beforeDecode = (reason?: PreloadSkipReason) => {
+      if (!load.prefetch) return;
+      if (!this.loads.has(load)) throw new DOMException("Preload cancelled", "AbortError");
+      const busy = [...this.loads].some(other => other !== load && other.joinable);
+      if (reason || busy) {
+        this.loads.delete(load);
+        // Playback may have finished before the IPC reply arrived. Only the
+        // live mic limit should skip this candidate for the rest of the scan.
+        if (reason !== "direct-mic") retry?.();
+        throw new DOMException("Preload skipped", "AbortError");
+      }
+    };
+    const load: Load = { mediaPath, prefetch: !!retry, joinable: true, buffer: this.decode(mediaPath, retry && beforeDecode) };
     this.loads.add(load);
     load.buffer = load.buffer.then((buffer) => {
       // Deleting the path meanwhile drops this load, so a stale decode can't fill the cache.
       if (!this.loads.has(load)) return buffer;
       const existing = this.entries.get(mediaPath);
       if (existing) return existing.buffer;
-      const entry = { buffer, bytes: buffer.length * buffer.numberOfChannels * 4 };
+      const bytes = buffer.length * buffer.numberOfChannels * 4;
+      // Duration and channel count are estimates. Recheck after decoding and any intervening plays.
+      if (load.prefetch && bytes > this.prefetchRoom()) return buffer;
+      const entry = { buffer, bytes, prefetched: load.prefetch };
       this.entries.set(mediaPath, entry);
       this.used(entry);
       return buffer;
@@ -163,6 +225,15 @@ export class DecodedAudioCache {
       latest = entry;
       if (this.isLong(entry)) latestLong = entry;
       else total += entry.bytes;
+    }
+    // A real load always displaces unused prefetches before any of the playback LRU.
+    if (total > this.budgetBytes) {
+      for (const [path, entry] of this.entries) {
+        if (!entry.prefetched) continue;
+        this.entries.delete(path);
+        total -= entry.bytes;
+        if (total <= this.budgetBytes) break;
+      }
     }
     for (const [mediaPath, entry] of this.entries) {
       if (this.playing.has(entry.buffer)) continue;

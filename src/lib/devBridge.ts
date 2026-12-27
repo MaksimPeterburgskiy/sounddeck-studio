@@ -129,6 +129,7 @@ export function installDevBridge() {
     async getVersion() {
       return "dev";
     },
+    hasPreloadMemory: () => false,
     getPlatformSync() {
       return platform;
     },

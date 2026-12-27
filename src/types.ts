@@ -283,6 +283,8 @@ export interface SoundLibrary {
   boards: SoundBoard[];
 }
 
+export type PreloadSkipReason = "playback" | "direct-mic";
+
 export interface MediaImportResult {
   ok: boolean;
   id?: string;
@@ -398,7 +400,10 @@ declare global {
       importMedia: (paths: string[]) => Promise<MediaImportResult[]>;
       downloadMedia: (urls: string[], jobId?: string) => Promise<MediaImportResult[]>;
       cancelDownload: (jobId: string) => Promise<{ ok: boolean }>;
-      readMedia: (mediaPath: string) => Promise<ArrayBuffer>;
+      readMedia: {
+        (mediaPath: string): Promise<ArrayBuffer>;
+        (mediaPath: string, speculative: boolean): Promise<ArrayBuffer | PreloadSkipReason>;
+      };
       readMediaRange: (mediaPath: string, start: number, end: number) => Promise<ArrayBuffer>;
       onCableCaptureDemand: (outputLabel: string, callback: (demand: boolean | null) => void) => () => void;
       getWindowsAudio: () => Promise<WindowsAudioState>;
@@ -419,6 +424,7 @@ declare global {
       setHotkeyCapture: (active: boolean) => Promise<{ ok: boolean }>;
       openExternal: (url: string) => Promise<{ ok: boolean }>;
       getVersion: () => Promise<string>;
+      hasPreloadMemory: () => boolean;
       getPlatformSync: () => SoundDeckPlatform;
       minimizeWindow: () => Promise<void>;
       toggleMaximizeWindow: () => Promise<void>;

@@ -1,6 +1,7 @@
 import type { ControlPlaybackVoice } from "./controlProtocol";
 import type { AudioSettings, OutputTarget, SoundEffects, SoundSlot } from "../types";
 import { makeMicrophoneConstraints, normalizeSelectableDeviceId } from "./devices";
+import { HotkeyPreloader } from "./hotkeyPreloader";
 import { DecodedAudioCache } from "./decodedAudioCache";
 import { normalizeSoundEffects } from "./model";
 import { MicChain, analyserPeakDb, type MicMeterReading } from "./micChain";
@@ -169,9 +170,14 @@ export class AudioEngine {
   private disarming?: "required" | Promise<void>;
   // Keyed by media path (not sound id) so a late decode of an old path can't overwrite
   // the buffer for a path the slot has since been re-pointed at (e.g. after a permanent cut).
-  private cache = new DecodedAudioCache(async (mediaPath) =>
-    this.decodeContext.decodeAudioData(await window.sounddeck.readMedia(mediaPath))
-  );
+  private cache = new DecodedAudioCache(async (mediaPath, beforeDecode) => {
+    const data = await window.sounddeck.readMedia(mediaPath, !!beforeDecode);
+    const skipped = typeof data === "string";
+    beforeDecode?.(skipped ? data : undefined);
+    // A press that joined a suppressed idle read still needs the audio.
+    return this.decodeContext.decodeAudioData(skipped ? await window.sounddeck.readMedia(mediaPath) : data);
+  });
+  private hotkeyPreloader: HotkeyPreloader;
   private active = new Map<string, ActiveVoice[]>();
   private tails = new Map<string, ActiveVoice[]>();
   private previewVoice: PreviewVoice | null = null;
@@ -244,6 +250,7 @@ export class AudioEngine {
     for (const context of [this.monitorContext, this.virtualContext]) {
       context.addEventListener("error", () => this.interruptedOutputs.add(context));
     }
+    this.hotkeyPreloader = new HotkeyPreloader(this.cache, this.monitorContext.sampleRate);
     this.suspendUnusedOutput(this.monitorContext);
     this.suspendUnusedOutput(this.virtualContext);
     this.monitorBus = this.monitorContext.createGain();
@@ -328,7 +335,12 @@ export class AudioEngine {
     }
   }
 
+  preloadHotkeys(sounds: SoundSlot[]) {
+    this.hotkeyPreloader.setSounds(sounds);
+  }
+
   async preload(sound: SoundSlot, signal?: AbortSignal) {
+    this.hotkeyPreloader.defer();
     return this.cache.load(sound.mediaPath, signal);
   }
 
@@ -354,6 +366,7 @@ export class AudioEngine {
       if (signal?.aborted || this.disposed || !this.hasLiveRoute(sound.outputTarget)) return false;
       const id = this.startVoice(sound, buffer, routes, fresh);
       started = true;
+      if (this.settings.hotkeysEnabled) this.hotkeyPreloader.played(sound);
       return id;
     } finally {
       signal?.removeEventListener("abort", release);
@@ -674,6 +687,7 @@ export class AudioEngine {
     this.stopMeters();
     this.stopMic();
     this.disposeMicChain();
+    this.hotkeyPreloader.dispose();
     this.cache.clear();
     await Promise.allSettled([this.monitorContext.close(), this.virtualContext.close()]);
   }

@@ -98,7 +98,7 @@ describe("import analysis", () => {
 
     const result = await engine.preloadImport(sound, 1);
     expect(readMediaRange).toHaveBeenCalled();
-    expect(window.sounddeck.readMedia).toHaveBeenCalledWith(sound.mediaPath);
+    expect(window.sounddeck.readMedia).toHaveBeenCalledWith(sound.mediaPath, false);
     expect(result).toBe(await engine.preload(sound));
   });
 

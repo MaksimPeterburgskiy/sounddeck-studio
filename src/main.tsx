@@ -568,6 +568,10 @@ function App() {
     return dragIndex === undefined ? board : reorderPad(board, draggingSoundId, dragIndex);
   }, [library, draggingSoundId, dragIndex]);
 
+  useEffect(() => {
+    engineRef.current?.preloadHotkeys(library?.settings.hotkeysEnabled && activeBoard ? activeBoard.sounds : []);
+  }, [activeBoard, library?.settings.hotkeysEnabled]);
+
   const previousBoardRef = useRef<{ id: string; soundIds: string[] } | null>(null);
 
   useEffect(() => {

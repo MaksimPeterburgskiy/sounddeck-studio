@@ -78,7 +78,7 @@ contextBridge.exposeInMainWorld("sounddeck", {
   importMedia: (paths) => ipcRenderer.invoke("media:import", paths),
   downloadMedia: (urls, jobId) => ipcRenderer.invoke("media:download", urls, jobId),
   cancelDownload: (jobId) => ipcRenderer.invoke("media:cancelDownload", jobId),
-  readMedia: (mediaPath) => ipcRenderer.invoke("media:read", mediaPath),
+  readMedia: (mediaPath, speculative = false) => ipcRenderer.invoke("media:read", mediaPath, speculative),
   readMediaRange: (mediaPath, start, end) => ipcRenderer.invoke("media:readRange", mediaPath, start, end),
   onCableCaptureDemand: (label, callback) => {
     let subscribed = true;
@@ -103,6 +103,15 @@ contextBridge.exposeInMainWorld("sounddeck", {
   setHotkeyCapture: (active) => controlReadyToken.then((token) => ipcRenderer.invoke("hotkeys:capture", active, token)),
   openExternal: (url) => ipcRenderer.invoke("app:openExternal", url),
   getVersion: () => ipcRenderer.invoke("app:getVersion"),
+  hasPreloadMemory: () => {
+    try {
+      // Electron reports KiB. Linux excludes reclaimable cache from free, macOS lists purgeable separately.
+      const { total, available, free, purgeable } = process.getSystemMemoryInfo();
+      return total > 4 * 1024 ** 2 && (available ?? free + (purgeable ?? 0)) >= 1024 ** 2;
+    } catch {
+      return false;
+    }
+  },
   getPlatformSync: () => (["win32", "darwin", "linux"].includes(process.platform) ? process.platform : "unknown"),
   minimizeWindow: () => ipcRenderer.invoke("window:minimize"),
   toggleMaximizeWindow: () => ipcRenderer.invoke("window:toggleMaximize"),

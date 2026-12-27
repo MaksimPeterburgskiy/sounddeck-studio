@@ -1300,12 +1300,22 @@ handleTrustedIpc("media:delete", async (_event, mediaPath) => {
   }
 });
 
-handleTrustedIpc("media:read", async (_event, mediaPath) => {
+let foregroundRead = 0;
+handleTrustedIpc("media:read", async (_event, mediaPath, speculative = false) => {
   const resolved = path.resolve(String(mediaPath || ""));
   if (!isInsideMediaRoot(mediaRoot(), resolved)) {
     throw new Error("outside-media-root");
   }
-  return toArrayBuffer(await fs.readFile(resolved));
+  // A large IPC reply can delay the key that arrived while we were reading.
+  // Drop speculative bytes before copying them across processes in that case.
+  if (!speculative) foregroundRead++;
+  const generation = foregroundRead;
+  const data = await fs.readFile(resolved);
+  // Direct carries 10 ms mic packets on this same IPC path. Copying a large
+  // WAV can exceed its 45 ms deadline, even if the renderer was idle at read time.
+  if (speculative && data.byteLength > 8 * 1024 ** 2 && directMic.getStatus().state === "active") return "direct-mic";
+  if (speculative && generation !== foregroundRead) return "playback";
+  return toArrayBuffer(data);
 });
 
 handleTrustedIpc("media:readRange", async (_event, mediaPath, start, end) => {
