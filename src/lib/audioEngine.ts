@@ -10,9 +10,9 @@ import { isDirectMic } from "./windowsAudio";
 interface ActiveEffectChain {
   source: AudioBufferSourceNode;
   baseRate: number;
-  low?: BiquadFilterNode;
-  mid?: BiquadFilterNode;
-  high?: BiquadFilterNode;
+  output: AudioNode;
+  eq?: [BiquadFilterNode, BiquadFilterNode, BiquadFilterNode];
+  eqFadeEndsAt?: number;
   compressor?: DynamicsCompressorNode;
   limiter?: DynamicsCompressorNode;
   reverb?: {
@@ -20,11 +20,10 @@ interface ActiveEffectChain {
     wet: GainNode;
     dry: GainNode;
     decaySec: number;
-    mix: number;
+    fadeEndsAt?: number;
   };
-  compressorWired: boolean;
-  limiterWired: boolean;
-  nodes: AudioNode[];
+  nodes?: AudioNode[];
+  bypassTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface ActiveVoice {
@@ -104,13 +103,19 @@ export const disabledMicrophoneProcessingStatus: MicrophoneProcessingStatus = {
   latencyMs: 0
 };
 
+const IMPORT_CONCURRENCY = 6;
+const BULK_IMPORT_CACHE_BYTES = 32 * 1024 * 1024;
 const METER_INTERVAL_MS = 33;
+const EFFECT_BYPASS_MS = 200;
 
 export class AudioEngine {
   private monitorContext: AudioContext;
   private virtualContext: AudioContext;
   private decodeContext: OfflineAudioContext;
+  private activeImports = 0;
+  private waitingImports: (() => void)[] = [];
   private outputUsers = new Map<AudioContext, number>();
+  private interruptedOutputs = new Set<AudioContext>();
   private monitorBus: GainNode;
   private previewBus: GainNode;
   private virtualBus: GainNode;
@@ -121,6 +126,7 @@ export class AudioEngine {
   private active = new Map<string, ActiveVoice[]>();
   private tails = new Map<string, ActiveVoice[]>();
   private previewVoice: PreviewVoice | null = null;
+  private pendingPreview: SoundSlot | null = null;
   private previewOffset = 0;
   private previewGeneration = 0;
   private micStream?: MediaStream;
@@ -186,6 +192,9 @@ export class AudioEngine {
       ...(direct ? { sinkId: { type: "none" } } : {})
     });
     this.decodeContext = new OfflineAudioContext(2, 1, this.monitorContext.sampleRate);
+    for (const context of [this.monitorContext, this.virtualContext]) {
+      context.addEventListener("error", () => this.interruptedOutputs.add(context));
+    }
     this.suspendUnusedOutput(this.monitorContext);
     this.suspendUnusedOutput(this.virtualContext);
     this.monitorBus = this.monitorContext.createGain();
@@ -253,13 +262,31 @@ export class AudioEngine {
     }
   }
 
-  async preload(sound: SoundSlot) {
+  // Share slots across overlapping imports, without queuing playback behind them.
+  async preloadImport(sound: SoundSlot, batchSize: number) {
+    if (this.activeImports < IMPORT_CONCURRENCY) this.activeImports++;
+    else await new Promise<void>((resolve) => this.waitingImports.push(resolve));
+    try {
+      if (this.disposed) return;
+      // Keep small imports warm. For larger batches, divide a fixed PCM
+      // allowance evenly so cache admission doesn't depend on decode order.
+      const maxBytes = batchSize <= 8 ? Infinity : BULK_IMPORT_CACHE_BYTES / batchSize;
+      return await this.preload(sound, maxBytes);
+    } finally {
+      const next = this.waitingImports.shift();
+      if (next) next();
+      else this.activeImports--;
+    }
+  }
+
+  async preload(sound: SoundSlot, maxCacheBytes = Infinity) {
     // Keyed by media path (not sound id) so a late decode of an old path can't overwrite
     // the buffer for a path the slot has since been re-pointed at (e.g. after a permanent cut).
     if (this.cache.has(sound.mediaPath)) return this.cache.get(sound.mediaPath)!;
     const bytes = await window.sounddeck.readMedia(sound.mediaPath);
     const buffer = await this.decodeContext.decodeAudioData(bytes.slice(0));
-    this.cache.set(sound.mediaPath, buffer);
+    const decodedBytes = buffer.length * buffer.numberOfChannels * Float32Array.BYTES_PER_ELEMENT;
+    if (decodedBytes <= maxCacheBytes) this.cache.set(sound.mediaPath, buffer);
     return buffer;
   }
 
@@ -324,7 +351,7 @@ export class AudioEngine {
         source.loopStart = trimStart;
         source.loopEnd = trimEnd;
       }
-      const chain = this.connectEffectChain(context, source, gain, effects, rate);
+      const chain = this.connectEffectChain(source, gain, effects, rate);
       gain.connect(route.bus);
       const now = context.currentTime;
       gain.gain.setValueAtTime(sound.fadeInMs > 0 ? 0.0001 : totalGain, now);
@@ -388,6 +415,7 @@ export class AudioEngine {
 
   /** Apply a new per-sound volume to any currently playing voices of that sound. */
   setSoundVolume(soundId: string, volume: number) {
+    if (this.pendingPreview?.id === soundId) this.pendingPreview.volume = volume;
     for (const voice of this.active.get(soundId) || []) {
       for (const gain of voice.gains) this.setGainVolume(gain, volume);
     }
@@ -399,6 +427,7 @@ export class AudioEngine {
   /** Apply new per-sound effects to any currently playing voices and preview audio. */
   setSoundEffects(soundId: string, effects: SoundEffects | undefined) {
     const normalized = normalizeSoundEffects(effects);
+    if (this.pendingPreview?.id === soundId) this.pendingPreview.effects = normalized;
     const voices = this.active.get(soundId) || [];
     for (const voice of voices) {
       const currentElapsed = this.voiceElapsed(voice);
@@ -439,16 +468,26 @@ export class AudioEngine {
     // newer previewPlay) that happens while we await below cancels this stale start.
     this.stopPreviewSources();
     const generation = this.previewGeneration;
-    const buffer = await this.preload(sound);
-    if (generation !== this.previewGeneration || this.disposed) return;
-    let started = false;
+    // Keep live edits made during decode or resume without mutating the library slot.
+    const pending = { ...sound };
+    this.pendingPreview = pending;
+    this.previewOffset = fromSec;
+    let releaseOnExit = false;
     try {
+      const buffer = await this.preload(sound);
+      if (generation !== this.previewGeneration || this.disposed) return;
+      releaseOnExit = true;
       await this.retainOutput(this.monitorContext);
       if (generation !== this.previewGeneration || this.disposed) return;
-      this.startPreview(sound, buffer, fromSec, rate);
-      started = true;
+      this.startPreview(pending, buffer, fromSec, rate);
+      releaseOnExit = false; // The voice now owns the output.
+      return buffer;
+    } catch (error) {
+      // A cancelled start must not report a failure for its replacement.
+      if (generation === this.previewGeneration) throw error;
     } finally {
-      if (!started) this.releaseOutput(this.monitorContext);
+      if (generation === this.previewGeneration) this.pendingPreview = null;
+      if (releaseOnExit) this.releaseOutput(this.monitorContext);
     }
   }
 
@@ -464,7 +503,7 @@ export class AudioEngine {
     source.buffer = buffer;
     source.playbackRate.value = safeRate;
     if (source.detune) source.detune.value = effects.pitchEnabled ? effects.pitchSemitones * 100 : 0;
-    const chain = this.connectEffectChain(this.monitorContext, source, gain, effects, safeRate);
+    const chain = this.connectEffectChain(source, gain, effects, safeRate);
     gain.connect(this.previewBus);
     gain.gain.setValueAtTime(sound.volume, this.monitorContext.currentTime);
     const voice: PreviewVoice = {
@@ -498,7 +537,7 @@ export class AudioEngine {
 
   async previewRestart(sound: SoundSlot, rate: number) {
     const trimStart = Math.min(Math.max(0, sound.trimStartSec ?? 0), sound.duration ?? Infinity);
-    await this.previewPlay(sound, trimStart, rate);
+    return this.previewPlay(sound, trimStart, rate);
   }
 
   async previewSeek(sound: SoundSlot, sec: number, isPlaying: boolean, rate: number) {
@@ -524,11 +563,12 @@ export class AudioEngine {
   }
 
   isPreviewing() {
-    return this.previewVoice !== null;
+    return this.pendingPreview !== null || this.previewVoice !== null;
   }
 
   private stopPreviewSources() {
     this.previewGeneration += 1;
+    this.pendingPreview = null;
     const voice = this.previewVoice;
     this.previewVoice = null;
     if (!voice) return;
@@ -554,17 +594,19 @@ export class AudioEngine {
     await Promise.allSettled([this.monitorContext.close(), this.virtualContext.close()]);
   }
 
+  /** recheckMonitor: the preferred output is missing from the device list. */
   async retryPreferredDevices(options: { recheckMonitor?: boolean } = {}): Promise<void> {
     if (this.disposed) return;
     if (this.disarming === "required") return this.configure(this.settings, this.virtualSinkId);
     const generation = this.configureGeneration;
-    const monitorState = this.deviceStatus.monitor.state;
+    const { state: monitorState, requestedDeviceId } = this.deviceStatus.monitor;
     const shouldReapplyMonitor =
       monitorState === "fallback" ||
       monitorState === "unavailable" ||
-      (options.recheckMonitor === true && this.deviceStatus.monitor.requestedDeviceId !== "");
-    if (shouldReapplyMonitor) {
-      await this.applyMonitorSink(generation);
+      (options.recheckMonitor === true && requestedDeviceId !== "");
+    // While configure() is switching headphones, status still describes the old pair.
+    if (shouldReapplyMonitor && requestedDeviceId === normalizeSelectableDeviceId(this.settings.monitorDeviceId)) {
+      await this.applyMonitorSink(generation, options.recheckMonitor);
       if (generation !== this.configureGeneration || this.disposed) {
         if (!this.disposed) await this.restoreLatestSinks();
         return;
@@ -574,8 +616,49 @@ export class AudioEngine {
     else if (!this.disarming) await this.retryPreferredMicrophone();
   }
 
+  async syncOutputDevices(isAvailable: (deviceId: string) => boolean) {
+    if (this.disposed) return;
+    // A brief disconnect can end before the debounced scan. Chromium still
+    // leaves a play started during the gap stuck in resume() until we suspend
+    // and restart rendering, even though the selected device is back.
+    for (const context of [this.monitorContext, this.virtualContext]) {
+      if (!this.interruptedOutputs.delete(context) || !this.outputUsers.has(context) || context.state !== "suspended") continue;
+      const { sinkId } = context as AudioContext & { sinkId?: unknown };
+      if (typeof sinkId !== "string" || !isAvailable(sinkId)) continue;
+      await context.suspend().catch(() => undefined);
+      if (this.disposed) return;
+      this.resumeRetainedOutput(context);
+    }
+
+    // Every sound sent to both outputs waits for the virtual context too.
+    const generation = this.configureGeneration;
+    const { sinkId } = this.virtualContext as AudioContext & { sinkId?: unknown };
+    const missing = typeof sinkId === "string" && sinkId !== "" && !isAvailable(sinkId);
+    if (missing) {
+      this.virtualSinkReady = false;
+      this.applyBusVolumes();
+      await this.selectSilentSink();
+      this.resumeRetainedOutput(this.virtualContext);
+      if (generation !== this.configureGeneration || this.disposed) return this.restoreLatestSinks();
+    }
+    // The old sink may have disappeared while a different cable was being selected.
+    if (!this.direct && !this.disarming && this.virtualSinkId && (missing || !this.virtualSinkReady) && isAvailable(this.virtualSinkId)) {
+      const result = await this.setSink(this.virtualContext, this.virtualSinkId, false);
+      if (generation !== this.configureGeneration || this.disposed) return this.restoreLatestSinks();
+      this.virtualSinkReady = result === "selected";
+      this.applyBusVolumes();
+      // Opening meters or recording while the cable was gone can remove this
+      // route. Reconnect the live stream without interrupting capture.
+      if (this.virtualSinkReady) this.connectMicRoutes();
+    }
+  }
+
   getDeviceStatus(): AudioDeviceStatus {
     return this.deviceStatus;
+  }
+
+  hasPreferredOutputs() {
+    return this.deviceStatus.monitor.state === "selected" && (!this.virtualSinkId || this.virtualSinkReady);
   }
 
   /** Hold-to-bypass: while held, only the headphones hear the unprocessed mic. */
@@ -642,16 +725,16 @@ export class AudioEngine {
     else await this.syncMicChain();
   }
 
-  private connectEffectChain(context: AudioContext, source: AudioBufferSourceNode, output: AudioNode, effects: SoundEffects, baseRate: number): ActiveEffectChain {
+  private connectEffectChain(source: AudioBufferSourceNode, output: AudioNode, effects: SoundEffects, baseRate: number): ActiveEffectChain {
+    const chain: ActiveEffectChain = { source, output, baseRate };
+    this.applyEffectsToChain(chain, effects, false);
+    return chain;
+  }
+
+  private createEqualizer(context: BaseAudioContext): NonNullable<ActiveEffectChain["eq"]> {
     const low = context.createBiquadFilter();
     const mid = context.createBiquadFilter();
     const high = context.createBiquadFilter();
-    const compressor = context.createDynamicsCompressor();
-    const limiter = context.createDynamicsCompressor();
-    const convolver = context.createConvolver();
-    const wet = context.createGain();
-    const dry = context.createGain();
-
     low.type = "lowshelf";
     low.frequency.value = 320;
     mid.type = "peaking";
@@ -659,51 +742,57 @@ export class AudioEngine {
     mid.Q.value = 1;
     high.type = "highshelf";
     high.frequency.value = 3200;
-
-    source.connect(low).connect(mid).connect(high);
-    dry.connect(output);
-    convolver.connect(wet).connect(output);
-
-    const chain: ActiveEffectChain = {
-      source,
-      baseRate,
-      low,
-      mid,
-      high,
-      compressor,
-      limiter,
-      reverb: { convolver, wet, dry, decaySec: 0, mix: 0 },
-      compressorWired: false,
-      limiterWired: false,
-      nodes: [low, mid, high, compressor, limiter, convolver, wet, dry]
-    };
-    this.wireDynamics(chain, effects.compressor.enabled, effects.limiter.enabled);
-    this.applyEffectsToChain(chain, effects, false);
-    return chain;
+    return [low, mid, high];
   }
 
-  /**
-   * Wire high → [compressor] → [limiter] → dry/convolver, including only the enabled nodes.
-   * Chromium's DynamicsCompressorNode adds ~5 ms of lookahead latency and fades in from
-   * silence while its internal envelope warms up — even at pass-through settings — so
-   * disabled dynamics nodes must stay out of the signal path entirely.
-   */
-  private wireDynamics(chain: ActiveEffectChain, compressorOn: boolean, limiterOn: boolean) {
-    const { high, compressor, limiter, reverb } = chain;
-    if (!high || !compressor || !limiter || !reverb) return;
-    high.disconnect();
-    compressor.disconnect();
-    limiter.disconnect();
-    let tail: AudioNode = high;
-    if (compressorOn) tail = tail.connect(compressor);
-    if (limiterOn) tail = tail.connect(limiter);
-    tail.connect(reverb.dry);
-    tail.connect(reverb.convolver);
-    chain.compressorWired = compressorOn;
-    chain.limiterWired = limiterOn;
+  // Even a flat EQ and an empty convolver cost render time. Disabled dynamics
+  // also add lookahead latency, so omit every inactive stage from the path.
+  private wireEffects(chain: ActiveEffectChain, effects: SoundEffects) {
+    const { source, output, eq, compressor, limiter, reverb } = chain;
+    const serial: AudioNode[] = [...(eq ?? [])];
+    if (compressor && effects.compressor.enabled) serial.push(compressor);
+    if (limiter && effects.limiter.enabled) serial.push(limiter);
+    const nodes = reverb ? [...serial, reverb.dry, reverb.convolver, reverb.wet] : serial;
+    if (chain.nodes?.length === nodes.length && chain.nodes.every((node, i) => node === nodes[i])) return;
+    if (chain.nodes) {
+      source.disconnect();
+      for (const node of chain.nodes) node.disconnect();
+    }
+    chain.nodes = nodes;
+    let tail: AudioNode = source;
+    for (const node of serial) tail = tail.connect(node);
+    if (reverb) {
+      tail.connect(reverb.dry).connect(output);
+      tail.connect(reverb.convolver).connect(reverb.wet).connect(output);
+    } else {
+      tail.connect(output);
+    }
+  }
+
+  private disconnectEffects(chain: ActiveEffectChain) {
+    if (chain.bypassTimer !== undefined) clearTimeout(chain.bypassTimer);
+    for (const node of chain.nodes ?? []) node.disconnect();
   }
 
   private applyEffectsToChain(chain: ActiveEffectChain, effects: SoundEffects, smooth: boolean) {
+    const context = chain.source.context;
+    if (effects.eq.enabled) chain.eq ??= this.createEqualizer(context);
+    // Reuse disconnected dynamics nodes so each re-enable doesn't start with
+    // an empty lookahead buffer and a fresh compressor envelope.
+    if (effects.compressor.enabled) chain.compressor ??= context.createDynamicsCompressor();
+    if (effects.limiter.enabled) chain.limiter ??= context.createDynamicsCompressor();
+    const mix = effects.reverb.enabled ? effects.reverb.mix : 0;
+    if (mix > 0) {
+      if (!chain.reverb) {
+        const wet = context.createGain();
+        wet.gain.value = 0;
+        chain.reverb = { dry: context.createGain(), wet, convolver: context.createConvolver(), decaySec: 0 };
+      }
+      if (chain.reverb.decaySec !== effects.reverb.decaySec) {
+        chain.reverb.decaySec = effects.reverb.decaySec;
+        chain.reverb.convolver.buffer = this.getReverbImpulse(context, effects.reverb.decaySec);
+      }
+    }
     const now = chain.source.context.currentTime;
     const set = (param: AudioParam, value: number) => {
       param.cancelScheduledValues(now);
@@ -715,10 +804,13 @@ export class AudioEngine {
     if (chain.source.detune) set(chain.source.detune, effects.pitchEnabled ? effects.pitchSemitones * 100 : 0);
     else set(chain.source.playbackRate, chain.baseRate * pitchRatio);
 
-    if (chain.low && chain.mid && chain.high) {
-      set(chain.low.gain, effects.eq.enabled ? effects.eq.lowGainDb : 0);
-      set(chain.mid.gain, effects.eq.enabled ? effects.eq.midGainDb : 0);
-      set(chain.high.gain, effects.eq.enabled ? effects.eq.highGainDb : 0);
+    // Unrelated slider changes must not extend an in-progress fade.
+    const fadeEndsAt = now + EFFECT_BYPASS_MS / 1000;
+    if (chain.eq) {
+      chain.eqFadeEndsAt = effects.eq.enabled ? undefined : chain.eqFadeEndsAt ?? fadeEndsAt;
+      set(chain.eq[0].gain, effects.eq.enabled ? effects.eq.lowGainDb : 0);
+      set(chain.eq[1].gain, effects.eq.enabled ? effects.eq.midGainDb : 0);
+      set(chain.eq[2].gain, effects.eq.enabled ? effects.eq.highGainDb : 0);
     }
 
     if (chain.compressor && effects.compressor.enabled) {
@@ -737,22 +829,35 @@ export class AudioEngine {
       set(chain.limiter.release, 0.05);
     }
 
-    if (chain.compressorWired !== effects.compressor.enabled || chain.limiterWired !== effects.limiter.enabled) {
-      this.wireDynamics(chain, effects.compressor.enabled, effects.limiter.enabled);
-    }
-
     if (chain.reverb) {
-      const mix = effects.reverb.enabled ? effects.reverb.mix : 0;
-      chain.reverb.mix = mix;
+      chain.reverb.fadeEndsAt = mix ? undefined : chain.reverb.fadeEndsAt ?? fadeEndsAt;
       set(chain.reverb.dry.gain, 1 - mix);
       set(chain.reverb.wet.gain, mix);
-      if (mix > 0 && (Math.abs(chain.reverb.decaySec - effects.reverb.decaySec) > 0.001 || !chain.reverb.convolver.buffer)) {
-        chain.reverb.decaySec = effects.reverb.decaySec;
-        chain.reverb.convolver.buffer = this.getReverbImpulse(chain.source.context, effects.reverb.decaySec);
-      } else if (mix === 0) {
-        chain.reverb.decaySec = effects.reverb.decaySec;
-        chain.reverb.convolver.buffer = null;
-      }
+    }
+    this.wireEffects(chain, effects);
+
+    // Let the 20 ms targets settle before removing a live stage. A quick
+    // toggle back on reuses the same nodes and cancels the pending bypass.
+    if (chain.bypassTimer !== undefined) clearTimeout(chain.bypassTimer);
+    const bypassAt = Math.max(chain.eqFadeEndsAt ?? 0, chain.reverb?.fadeEndsAt ?? 0);
+    if (bypassAt > 0) {
+      // Device switches can pause audio rendering without pausing JS timers.
+      // Only bypass after the fade has actually run on this output.
+      const bypass = () => {
+        const remainingMs = (bypassAt - context.currentTime) * 1000;
+        if (remainingMs > 0) {
+          chain.bypassTimer = setTimeout(bypass, Math.max(20, remainingMs));
+          return;
+        }
+        chain.bypassTimer = undefined;
+        if (!effects.eq.enabled) {
+          chain.eq = undefined;
+          chain.eqFadeEndsAt = undefined;
+        }
+        if (!mix) chain.reverb = undefined;
+        this.wireEffects(chain, effects);
+      };
+      chain.bypassTimer = setTimeout(bypass, Math.max(0, (bypassAt - now) * 1000));
     }
   }
 
@@ -764,8 +869,19 @@ export class AudioEngine {
     return voice.positionOffset + ((performance.now() - voice.startedAt) / 1000) * voice.rate;
   }
 
-  private effectTailMs(effects: ActiveEffectChain[]) {
-    return Math.max(0, ...effects.map((chain) => chain.reverb && chain.reverb.mix > 0 ? chain.reverb.decaySec * 1000 : 0));
+  private scheduleTailCleanup(voice: ActiveVoice | PreviewVoice, cleanup: () => void) {
+    // A source can end while its wet gain is still fading to zero. Keep the
+    // remaining fade on the audio clock, even if the output stalls.
+    const finish = () => {
+      let remaining = 0;
+      for (const { source, reverb } of voice.effects) {
+        if (reverb?.fadeEndsAt !== undefined) remaining = Math.max(remaining, reverb.fadeEndsAt - source.context.currentTime);
+      }
+      if (remaining > 0) voice.cleanupHandle = window.setTimeout(finish, Math.max(20, remaining * 1000));
+      else cleanup();
+    };
+    const decay = Math.max(0, ...voice.effects.map(({ reverb }) => reverb && reverb.fadeEndsAt === undefined ? reverb.decaySec : 0));
+    voice.cleanupHandle = window.setTimeout(finish, decay * 1000);
   }
 
   private getReverbImpulse(context: BaseAudioContext, decaySec: number) {
@@ -788,6 +904,11 @@ export class AudioEngine {
   private retainOutput(context: AudioContext) {
     this.outputUsers.set(context, (this.outputUsers.get(context) ?? 0) + 1);
     return context.resume();
+  }
+
+  // A sound started just as its output went away is still waiting in resume().
+  private resumeRetainedOutput(context: AudioContext) {
+    if (this.outputUsers.has(context)) void context.resume().catch(() => undefined);
   }
 
   private releaseOutput(context: AudioContext) {
@@ -951,14 +1072,24 @@ export class AudioEngine {
     }
   }
 
-  private async applyMonitorSink(generation: number) {
+  private async applyMonitorSink(generation: number, missing = false) {
     const requestedDeviceId = normalizeSelectableDeviceId(this.settings.monitorDeviceId);
-    const result = await this.setSink(this.monitorContext, requestedDeviceId, true);
+    // Chromium leaves a context on an output that has gone. There resume()
+    // never settles, and selecting the same ID again succeeds without doing
+    // anything. Only another sink revives it. Don't try the missing one first:
+    // Chromium would then reject it for a few more seconds after it comes back.
+    const result = await this.setSink(this.monitorContext, missing ? "" : requestedDeviceId, !missing);
+    if (missing) {
+      // If even the default is unavailable, keep the other half of a dual
+      // route playing while the headphones are disconnected.
+      if (result === "failed" && generation === this.configureGeneration) await this.selectSilentSink(this.monitorContext);
+      this.resumeRetainedOutput(this.monitorContext);
+    }
     if (generation !== this.configureGeneration || this.disposed) return;
     this.monitorSinkReady = result !== "failed";
     const sinkId = (this.monitorContext as { sinkId?: unknown }).sinkId;
     this.setMonitorDeviceStatus({
-      state: result === "selected" ? "selected" : result === "fallback" ? "fallback" : "unavailable",
+      state: result === "failed" ? "unavailable" : missing ? "fallback" : result,
       requestedDeviceId,
       activeDeviceId: typeof sinkId === "string" ? sinkId : ""
     });
@@ -1408,6 +1539,7 @@ export class AudioEngine {
 
   /** Route the processed mic (or the raw mic when no filter is on) to headphones and the virtual mic. */
   private connectMicRoutes() {
+    this.micAppliedVirtualSinkReady = this.virtualSinkReady;
     const stream = this.micStream || this.direct?.micReady ? this.micChain?.destination.stream ?? this.micStream : undefined;
     // Microphone routes are independent of the soundboard's output toggles.
     const contexts: AudioContext[] = [];
@@ -1545,10 +1677,10 @@ export class AudioEngine {
     if (voice.cleanupHandle !== undefined || voice.cleanedUp) return;
     this.removeVoice(soundId, voice.id);
     this.addTail(soundId, voice);
-    voice.cleanupHandle = window.setTimeout(() => {
+    this.scheduleTailCleanup(voice, () => {
       this.cleanupVoice(voice);
       this.removeTail(soundId, voice.id);
-    }, this.effectTailMs(voice.effects));
+    });
   }
 
   private addTail(soundId: string, voice: ActiveVoice) {
@@ -1603,17 +1735,15 @@ export class AudioEngine {
       this.releaseOutput(source.context as AudioContext);
     }
     for (const gain of voice.gains) gain.disconnect();
-    for (const chain of voice.effects) {
-      for (const node of chain.nodes) node.disconnect();
-    }
+    for (const chain of voice.effects) this.disconnectEffects(chain);
   }
 
   private finishPreviewVoice(voice: PreviewVoice) {
     if (voice.cleanupHandle !== undefined || voice.cleanedUp) return;
-    voice.cleanupHandle = window.setTimeout(() => {
+    this.scheduleTailCleanup(voice, () => {
       this.cleanupPreviewVoice(voice, false);
       if (this.previewVoice === voice) this.previewVoice = null;
-    }, this.effectTailMs(voice.effects));
+    });
   }
 
   private cleanupPreviewVoice(voice: PreviewVoice, stopSources: boolean) {
@@ -1636,9 +1766,7 @@ export class AudioEngine {
       this.releaseOutput(source.context as AudioContext);
     }
     for (const gain of voice.gains) gain.disconnect();
-    for (const chain of voice.effects) {
-      for (const node of chain.nodes) node.disconnect();
-    }
+    for (const chain of voice.effects) this.disconnectEffects(chain);
   }
 
   private removeVoice(soundId: string, voiceId: string) {
