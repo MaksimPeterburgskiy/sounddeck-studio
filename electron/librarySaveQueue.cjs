@@ -9,7 +9,7 @@ function createAtomicLibrarySave(file, { fileSystem = fs, replace = renameSync, 
     try {
       await fileSystem.mkdir(path.dirname(file), { recursive: true });
       signal.throwIfAborted();
-      await fileSystem.writeFile(temporary, JSON.stringify(library, null, 2), { flag: "wx", signal });
+      await fileSystem.writeFile(temporary, JSON.stringify(library), { flag: "wx", signal });
       const retryUntil = Date.now() + 1000;
       let backoff = 10;
       for (;;) {

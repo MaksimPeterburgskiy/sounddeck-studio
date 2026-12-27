@@ -45,7 +45,8 @@ import {
   Zap
 } from "lucide-react";
 import { NOISE_SUPPRESSION_LIMIT_STOPS, NOISE_SUPPRESSION_MODELS, NOISE_SUPPRESSION_UNLIMITED_DB, formatNoiseSuppressionLimit, noiseSuppressionSummary } from "./lib/noiseSuppressionModels";
-import { createLibraryPersistence, soundEditMode } from "./lib/libraryPersistence";
+import { analyzeImport } from "./lib/importAnalysis";
+import { createLibraryPersistence, soundEditMode, type LibraryEdit } from "./lib/libraryPersistence";
 import { createAudioControlQueue } from "./lib/audioControlQueue";
 import { AudioEngine, disabledMicrophoneProcessingStatus } from "./lib/audioEngine";
 import { CONTROL_DEFAULT_PORT } from "./lib/controlProtocol";
@@ -116,7 +117,6 @@ async function enumerateAudioDevices(direct: boolean) {
 function App() {
   const [library, setLibrary] = useState<SoundLibrary | null>(null);
   const libraryRef = useRef<SoundLibrary | null>(null);
-  const persistence = useMemo(() => createLibraryPersistence(() => libraryRef.current, window.sounddeck.saveLibrary), []);
   const [view, setView] = useState<View>("board");
   const [selectedSoundId, setSelectedSoundId] = useState<string>("");
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -133,6 +133,9 @@ function App() {
   const [draggingSoundId, setDraggingSoundId] = useState<string>("");
   const [dragOverBoardId, setDragOverBoardId] = useState<string>("");
   const [lastMessage, setMessage] = useState<string | { audio: string }>("");
+  const persistence = useMemo(() => createLibraryPersistence(
+    () => libraryRef.current, window.sounddeck.saveLibrary, () => setMessage("Couldn't save the library. Check available disk space.")
+  ), []);
   const gridRef = useRef<HTMLDivElement>(null);
   const padRectsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
   const flipAnimsRef = useRef<Map<string, Animation>>(new Map());
@@ -169,8 +172,7 @@ function App() {
   const configuredSettingsRef = useRef<SoundLibrary["settings"] | null>(null);
   const audioControlQueue = useMemo(() => createAudioControlQueue({
     getSettings: () => libraryRef.current?.settings ?? null,
-    writeSettings: (settings, phase) => updateLibrary((current) => ({ ...current, settings }), phase === "apply" ? "control" : "immediate"),
-    persist: persistence.persistControl,
+    writeSettings: (settings) => updateLibrary((current) => ({ ...current, settings }), "burst"),
     waitForConfiguration: () => waitForAudioConfiguration(() => audioConfigurationRef.current)
   }), []);
   const soundTriggers = useMemo(() => new SoundTriggers(() => engineRef.current, () => audioConfigurationRef.current), []);
@@ -341,14 +343,14 @@ function App() {
     const finishInput = () => {
       if (!dragCleanupRef.current) void persistence.flush();
     };
-    window.addEventListener("pointerup", finishInput, true);
-    window.addEventListener("pointercancel", finishInput, true);
+    window.addEventListener("pointerup", persistence.release, true);
+    window.addEventListener("pointercancel", persistence.release, true);
     window.addEventListener("blur", finishInput, true);
     window.addEventListener("beforeunload", persistence.flush);
     const unsubscribe = window.sounddeck.onLibraryFlush(() => { void persistence.flush(); });
     return () => {
-      window.removeEventListener("pointerup", finishInput, true);
-      window.removeEventListener("pointercancel", finishInput, true);
+      window.removeEventListener("pointerup", persistence.release, true);
+      window.removeEventListener("pointercancel", persistence.release, true);
       window.removeEventListener("blur", finishInput, true);
       unsubscribe();
       window.removeEventListener("beforeunload", persistence.flush);
@@ -790,7 +792,7 @@ function App() {
 
   function updateLibrary(
     updater: (current: SoundLibrary) => SoundLibrary,
-    save: "immediate" | "continuous" | "control" | "reorder" = "immediate"
+    save: LibraryEdit | "reorder" = "prompt"
   ) {
     const current = libraryRef.current;
     if (!current) return;
@@ -801,8 +803,7 @@ function App() {
       void window.sounddeck.pushControlAudio(next.settings).catch(() => undefined);
     }
     setLibrary(next);
-    // Commands own their acknowledged write. Reorders commit on drop.
-    if (next !== current && save !== "control" && save !== "reorder") persistence.changed(save);
+    if (next !== current && save !== "reorder") persistence.changed(save);
   }
 
   function updateBoard(boardId: string, patch: Partial<SoundBoard>) {
@@ -833,10 +834,14 @@ function App() {
     updateLibrary((current) => ({
       ...current,
       boards: current.boards.map((board) => board.id === activeBoard.id ? { ...board, sounds: [...board.sounds, ...imported], updatedAt: now() } : board)
-    }));
-    for (const sound of imported) {
-      engineRef.current?.preload(sound).then((buffer) => updateSound(sound.id, { duration: buffer.duration, waveform: makeWaveform(buffer) })).catch(() => undefined);
-    }
+    }), "import");
+    const engine = engineRef.current;
+    if (engine) void analyzeImport(imported, (sound) => engine.preload(sound)).then((apply) => {
+      // The pads are already visible. Commit the batch when analysis finishes,
+      // without waiting for another render of the entire board.
+      updateLibrary(apply, "import");
+      void persistence.flush();
+    });
   }
 
   async function importFiles(files: File[]) {
@@ -1206,7 +1211,6 @@ function App() {
       if (!normalizedPatch.monitorDeviceId) normalizedPatch.monitorDeviceLabel = "";
     }
     if ("virtualOutputDeviceId" in normalizedPatch) normalizedPatch.virtualOutputDeviceId = normalizeSelectableDeviceId(normalizedPatch.virtualOutputDeviceId);
-    audioControlQueue.recordWrites(Object.keys(normalizedPatch) as Array<keyof SoundLibrary["settings"]>);
     updateLibrary((current) => {
       const settings = { ...current.settings, ...normalizedPatch };
       settings.monitorDeviceId = normalizeMonitorDeviceId(settings.monitorDeviceId, settings.virtualOutputDeviceId);
@@ -1613,7 +1617,7 @@ function App() {
               updateLibrary((current) => ({
                 ...current,
                 boards: current.boards.map((board) => board.id === activeBoard.id ? { ...board, sounds: [...board.sounds, sound], updatedAt: now() } : board)
-              }));
+              }), "burst");
               engineRef.current?.preload(sound).then((buffer) => updateSound(sound.id, { duration: buffer.duration, waveform: makeWaveform(buffer) })).catch(() => undefined);
               setView("board");
             }}

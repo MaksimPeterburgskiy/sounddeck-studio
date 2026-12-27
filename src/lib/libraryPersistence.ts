@@ -1,18 +1,20 @@
 import type { SoundEffects, SoundLibrary, SoundSlot } from "../types";
 import { soundEffectsAreDefault } from "./model";
-import { persistControlLibrary } from "./audioControlQueue";
+
+export type LibraryEdit = "continuous" | "burst" | "prompt" | "import";
 
 // A crop also sets trim points, so only isolated slider fields qualify.
 export function soundEditMode(patch: Partial<SoundSlot>, previous?: SoundEffects) {
   const keys = Object.keys(patch);
-  if (keys.length !== 1) return "immediate";
+  if (keys.length !== 1) return "prompt";
+  if (keys[0] === "title") return "burst";
   if (["volume", "color", "fadeInMs", "fadeOutMs", "trimStartSec", "trimEndSec"].includes(keys[0])) return "continuous";
   const next = patch.effects;
-  if (!next || !previous || soundEffectsAreDefault(next)) return "immediate";
+  if (!next || !previous || soundEffectsAreDefault(next)) return "prompt";
   // Toggles and reset are discrete. Only parameter changes can wait.
   if (next.pitchEnabled !== previous.pitchEnabled || next.eq.enabled !== previous.eq.enabled ||
     next.compressor.enabled !== previous.compressor.enabled || next.limiter.enabled !== previous.limiter.enabled ||
-    next.reverb.enabled !== previous.reverb.enabled) return "immediate";
+    next.reverb.enabled !== previous.reverb.enabled) return "prompt";
   return "continuous";
 }
 
@@ -29,49 +31,81 @@ function sameData(a: unknown, b: unknown): boolean {
 
 export function createLibraryPersistence(
   current: () => SoundLibrary | null,
-  saveLibrary: (library: SoundLibrary) => Promise<{ ok: boolean }>
+  saveLibrary: (library: SoundLibrary) => Promise<{ ok: boolean }>,
+  onFailure?: () => void
 ) {
-  const saved = new WeakSet<SoundLibrary>();
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let retry = false;
+  let submitted: SoundLibrary | null = null;
   let writing = Promise.resolve({ ok: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let frame: number | undefined;
+  let gesture = false;
 
-  function save(snapshot: SoundLibrary) {
+  function cancelSchedule() {
     clearTimeout(timer);
-    writing = saveLibrary(snapshot);
-    return writing;
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    frame = undefined;
+    gesture = false;
   }
 
-  // Read the latest cumulative snapshot even before React commits the last
-  // input. Repeated flushes (e.g. blur followed by export) join the same write.
+  // All paths submit the latest cumulative snapshot. A late failure must
+  // never retry an older snapshot over a newer edit or its pending timer.
   function flush() {
-    clearTimeout(timer);
+    cancelSchedule();
     const snapshot = current();
-    if (snapshot && !saved.has(snapshot)) {
-      saved.add(snapshot);
-      void save(snapshot).then(({ ok }) => {
-        if (!ok) saved.delete(snapshot);
-      }, () => saved.delete(snapshot));
+    if (snapshot && snapshot !== submitted) {
+      submitted = snapshot;
+      writing = saveLibrary(snapshot).catch(() => ({ ok: false })).then((result) => {
+        if (!result.ok && submitted === snapshot) {
+          submitted = null;
+          if (current() === snapshot) {
+            if (retry) onFailure?.();
+            else {
+              retry = true;
+              timer = setTimeout(flush, 250);
+            }
+          }
+        }
+        return result;
+      });
     }
-    return writing.catch(() => ({ ok: false }));
-  }
-
-  function schedule() {
-    clearTimeout(timer);
-    timer = setTimeout(flush, 150);
+    return writing;
   }
 
   return {
     initialize(loaded: SoundLibrary) {
       const normalized = current();
-      if (normalized && sameData(loaded, normalized)) saved.add(normalized);
+      if (normalized && sameData(loaded, normalized)) submitted = normalized;
       else void flush();
     },
-    persistControl(deadline?: AbortSignal) {
-      return persistControlLibrary(current()!, saved, save, deadline, schedule);
+    changed(kind: LibraryEdit = "prompt") {
+      cancelSchedule();
+      retry = false;
+      gesture = kind === "continuous";
+      // Persist additions even if analysis stalls. Fast imports commit as
+      // soon as the batch of waveforms is ready.
+      if (kind === "import") {
+        timer = setTimeout(flush, 2000);
+        return;
+      }
+      const delay = kind === "prompt" ? 48 : 150;
+      if (gesture || typeof requestAnimationFrame !== "function" || document.hidden) {
+        timer = setTimeout(flush, delay);
+        return;
+      }
+      // Start the quiet period after paint. Time spent rendering a large
+      // board isn't a pause in typing. Fall back if frames stop altogether.
+      timer = setTimeout(flush, 1000);
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => {
+          frame = undefined;
+          clearTimeout(timer);
+          timer = setTimeout(flush, delay);
+        });
+      });
     },
-    changed(kind: "continuous" | "immediate" = "immediate") {
-      if (kind === "continuous") schedule();
-      else void flush();
+    release() {
+      if (gesture) void flush();
     },
     flush
   };

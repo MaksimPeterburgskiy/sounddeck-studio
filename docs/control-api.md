@@ -183,7 +183,7 @@ While SoundDeck captures a hotkey, commands that change state return `busy` exce
 ### Results and timeouts
 
 - `sound.play` and `sound.press` confirm the trigger action once audio routing settles. A successful result can arrive while audio is still playing. With no enabled output route, the result is `unavailable`. Other playback and board commands acknowledge dispatch.
-- The renderer applies setting and volume changes one at a time in receipt order. Results include saved values and normally wait for routing to settle. Routing includes device refreshes and retries for preferred devices.
+- The renderer applies setting and volume changes one at a time in receipt order. Success confirms the applied values and normally waits for routing to settle. Changes queue a background save and can share one write. A reply can arrive before the file reaches disk. Routing includes device refreshes and retries for preferred devices.
 - The renderer must receive play, press, setting, and volume commands within **5 seconds**. Late commands return `unavailable` without taking effect.
 
 App commands also have a **60-second deadline** from dispatch, including queue time. At the deadline SoundDeck requests cancellation and waits for the renderer to confirm the outcome. A renderer reset or loss fails pending requests.
@@ -193,10 +193,9 @@ App commands also have a **60-second deadline** from dispatch, including queue t
 | Playback cancelled before starting by disconnect, stop, stop all, or timeout | `unavailable`. Playback stays cancelled even if decoding or routing finishes later. Stops leave later requests queued. |
 | Hold released before playback starts | Success without starting a voice. If preparation hangs, the original deadline still returns `unavailable` and frees the sound's queue. The same deadline remains active after a disconnect or stop. |
 | Setting or volume change cancelled before application | `unavailable`. Disconnecting cancels queued changes for that client. |
-| Change applied but save unconfirmed at deadline | `unavailable`. SoundDeck keeps the change in memory and retries the save through the usual UI path. |
-| Change saved but routing still pending at deadline | Success with the applied values. Routing may finish later. |
+| Change applied but routing still pending at deadline | Success with the applied values. Routing may finish later. |
 
-Disconnecting leaves active Tap sounds playing and releases held sounds. Changes already applied continue saving and configuring audio until completion or their original deadline.
+Disconnecting leaves active Tap sounds playing and releases held sounds. Applied changes stay queued for saving even after a disconnect. A failed background write is retried once. If the retry fails, the app shows a warning and retains the current values in memory.
 
 ### Library and sound lookup
 
