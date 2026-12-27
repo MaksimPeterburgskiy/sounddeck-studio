@@ -593,6 +593,16 @@ export class AudioEngine {
 
   /** Drop the cached decoded buffer for a media path (e.g. after that file is removed). */
   invalidate(mediaPath: string) {
+    // A permanent cut deletes the original file. Let voices already playing it
+    // finish from the editor's decoded copy when their range reads fail.
+    const buffer = this.cache.get(mediaPath);
+    if (buffer) {
+      for (const voices of this.active.values()) {
+        for (const { stream } of voices) {
+          if (stream?.mediaPath === mediaPath) stream.keepFallback(buffer);
+        }
+      }
+    }
     this.cache.delete(mediaPath);
     this.streams.forget(mediaPath);
     this.unstreamable.delete(mediaPath);

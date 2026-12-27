@@ -1374,6 +1374,29 @@ describe("AudioEngine long clips", () => {
     await engine.dispose();
   });
 
+  it("finishes an active stream from the editor's buffer after a permanent cut removes the file", async () => {
+    const removed = deferred<void>();
+    openDecoder.mockImplementation(async () => ({
+      async *chunks(_region: ClipRegion, rate: number) {
+        yield { buffer: {} as AudioBuffer, frames: rate };
+        await removed.promise;
+        throw new Error("file removed");
+      }
+    }) as unknown as ClipDecoder);
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const sound = long({ trimEndSec: 2 });
+    await engine.play(sound);
+    const original = await engine.preload(sound);
+    engine.invalidate(sound.mediaPath);
+    vi.mocked(window.sounddeck.readMedia).mockRejectedValue(new Error("file removed"));
+    removed.resolve();
+
+    await vi.waitFor(() => expect(monitorContext().bufferSources).toHaveLength(2));
+    expect(monitorContext().bufferSources[1].buffer).toBe(original);
+    expect(window.sounddeck.readMedia).toHaveBeenCalledTimes(1);
+    await engine.dispose();
+  });
+
   it("closes the clip without a sound when the press is cancelled while it opens", async () => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     await engine.configure(playbackSettings, "");

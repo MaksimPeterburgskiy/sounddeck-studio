@@ -37,6 +37,7 @@ interface Run {
  */
 export class ClipStreamNode {
   onended: (() => void) | null = null;
+  fallbackBuffer?: AudioBuffer;
   private readonly output: GainNode;
   private readonly chunks: ScheduledChunk[] = [];
   private run?: Run;
@@ -234,7 +235,8 @@ export class ClipStreamNode {
       if (this.stopped || this.recovering) throw error;
       this.recovering = true;
       void this.decoding.return().catch(() => undefined);
-      this.decoding = restOf(await this.recover(error), this.region, this.context.sampleRate, this.decodedTo);
+      const buffer = this.fallbackBuffer ?? await this.recover(error);
+      this.decoding = restOf(buffer, this.region, this.context.sampleRate, this.decodedTo);
       return this.decoding.next();
     }
   }
@@ -265,7 +267,7 @@ export class ClipStream {
   private readonly playing: Set<ClipStreamNode>;
   private clockCheck?: ReturnType<typeof setTimeout>;
 
-  constructor(readonly duration: number, private readonly nodes: Map<AudioContext, ClipStreamNode>) {
+  constructor(readonly duration: number, private readonly nodes: Map<AudioContext, ClipStreamNode>, readonly mediaPath: string) {
     this.playing = new Set(nodes.values());
     for (const node of this.playing) {
       node.onended = () => {
@@ -278,6 +280,10 @@ export class ClipStream {
 
   nodeFor(context: AudioContext) {
     return this.nodes.get(context)!;
+  }
+
+  keepFallback(buffer: AudioBuffer) {
+    for (const node of this.playing) node.fallbackBuffer = buffer;
   }
 
   dispose() {
@@ -323,7 +329,7 @@ export class ClipStreams {
     opened.forEach((result, index) => {
       if (result.status === "fulfilled") nodes.set(contexts[index], result.value);
     });
-    const stream = new ClipStream(duration, nodes);
+    const stream = new ClipStream(duration, nodes, mediaPath);
     const failed = opened.find((result) => result.status === "rejected");
     if (failed) {
       stream.dispose();
