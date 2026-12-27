@@ -1,4 +1,6 @@
-import { AudioSampleSink, CustomSource, EncodedPacketSink, FLAC, Input, type InputAudioTrack, type InputFormat, MP3, MP4, OGG, WAVE, WEBM } from "mediabunny";
+import { ADTS, AudioSampleSink, CustomSource, EncodedPacketSink, FLAC, Input, type InputAudioTrack, type InputFormat, MP3, MP4, OGG, WAVE, WEBM } from "mediabunny";
+import { countAacFrames } from "./rawAac";
+import { RecordedOpus } from "./recordedOpus";
 import { ClipResampler } from "./clipResampler";
 
 /** A run of `frames` frames of the clip, starting `offsetSec` into the buffer. */
@@ -24,12 +26,16 @@ const STREAMABLE = new Map<InputFormat, string[]>([
   [OGG, ["vorbis", "opus"]],
   [FLAC, ["flac"]],
   [MP4, ["aac"]],
-  [WEBM, ["opus"]]
+  [WEBM, ["opus"]],
+  [ADTS, ["aac"]]
 ]);
 /** Encoders pad the end by up to a packet. decodeAudioData leaves the padding out. */
 const MAX_PADDING_SEC = 0.04;
 /** Timestamps in WebM are whole milliseconds. */
 const TIMING_SLACK_SEC = 0.002;
+/** For files whose packets were all counted. Less than any packet lasts, so not even one can be missing. */
+const COUNTED_SLACK_SEC = 0.001;
+const AAC_FRAMES = 1024;
 
 /** Loops up to this long are decoded once and repeated from memory. */
 const KEPT_LOOP_SEC = 10;
@@ -48,7 +54,10 @@ export class ClipDecoder {
     /** Source frames in the clip, without the encoder's padding. */
     private readonly length: number,
     /** The first packet's position in WebM. Later timestamps are rounded, so count whole packets from here. */
-    private readonly firstPacket: number | null
+    private readonly firstPacket: number | null,
+    /** Finds the packets of a recording made with MediaRecorder, whose timestamps are unreliable. */
+    private readonly recording: RecordedOpus | null,
+    private readonly rawAac: boolean
   ) {}
 
   /** `duration` is how long the completely decoded clip is. A file that disagrees is damaged or unusual. */
@@ -71,27 +80,33 @@ export class ClipDecoder {
     if (codec === "aac" && config.codec !== "mp4a.40.2") throw new Error("This kind of AAC can't be streamed.");
     if (config.numberOfChannels > 2) throw new Error("Surround audio can't be streamed.");
     if (!(await track.canDecode())) throw new Error("This audio format can't be streamed.");
-    const stated = format === OGG ? await track.computeDuration() : await track.getDurationFromMetadata();
-    if (stated === null || stated < duration - TIMING_SLACK_SEC || stated > duration + MAX_PADDING_SEC) {
+    const packets = new EncodedPacketSink(track);
+    const rawAac = format === ADTS;
+    const recording = format === WEBM && RecordedOpus.matches(config) ? await RecordedOpus.index(packets, config) : null;
+    const counted = recording?.duration ?? (rawAac ? (await countAacFrames(mediaPath)) * AAC_FRAMES / config.sampleRate : null);
+    const stated = counted ?? (format === OGG ? await track.computeDuration() : await track.getDurationFromMetadata());
+    const [shorter, longer] = counted === null ? [TIMING_SLACK_SEC, MAX_PADDING_SEC] : [COUNTED_SLACK_SEC, COUNTED_SLACK_SEC];
+    if (stated === null || stated < duration - shorter || stated > duration + longer) {
       throw new Error("The length in this file doesn't match its audio.");
     }
-    const packets = new EncodedPacketSink(track);
-    if (codec === "opus") {
+    if (codec === "opus" && !recording) {
       // Opus's speech modes add noise that depends on everything decoded before, so trimmed clips would differ.
       const sampled = await Promise.all([0.25, 0.5, 0.75].map((part) => packets.getPacket(duration * part)));
       if (sampled.some((packet) => !packet || packet.data[0] < 0x80)) throw new Error("Speech-mode Opus can't be streamed.");
     }
-    const first = format === WEBM ? await packets.getFirstPacket() : null;
+    const first = format === WEBM && !recording ? await packets.getFirstPacket() : null;
     const firstPacket = first && Math.round(first.timestamp * config.sampleRate);
-    // WAV and FLAC report exact sample counts. The imported duration was rounded to
-    // output frames and can drop the last input sample needed by the resampler.
-    const sourceDuration = format === WAVE || format === FLAC ? stated : duration;
-    return new ClipDecoder(track, config.numberOfChannels, config.sampleRate, Math.round(sourceDuration * config.sampleRate), firstPacket);
+    // Use the exact sample count when available. The imported duration was rounded
+    // to output frames and can drop the last input sample needed by the resampler.
+    const sourceDuration = counted !== null || format === WAVE || format === FLAC ? stated : duration;
+    return new ClipDecoder(track, config.numberOfChannels, config.sampleRate, Math.round(sourceDuration * config.sampleRate), firstPacket, recording, rawAac);
   }
 
   /** Decode a region of the clip at `rate`, piece by piece. */
   async *chunks(region: ClipRegion, rate: number): AsyncGenerator<ClipChunk, void> {
     const start = Math.round(region.startSec * rate);
+    // Encoders can replace noise with instructions to make some up. It depends on everything decoded before.
+    if (this.rawAac && start > 0) throw new Error("Raw AAC can only be streamed from its beginning.");
     const end = Math.max(start + 1, Math.round(region.endSec * rate));
     if (!region.loop) {
       yield* this.decode(start, end, rate);
@@ -138,9 +153,9 @@ export class ClipDecoder {
 
     const slack = TIMING_SLACK_SEC * sourceRate;
     let position: number | undefined;
-    const sink = new AudioSampleSink(this.track);
     const from = Math.max(0, base / sourceRate);
-    for await (const sample of sink.samples(from, endInput / sourceRate + TIMING_SLACK_SEC)) {
+    const to = endInput / sourceRate + TIMING_SLACK_SEC;
+    for await (const sample of this.recording?.samples(from, to) ?? new AudioSampleSink(this.track).samples(from, to)) {
       try {
         if (sample.sampleRate !== sourceRate || sample.numberOfChannels !== channels) throw new Error("The audio format changes partway through this clip.");
         const stamped = Math.round(sample.timestamp * sourceRate);
