@@ -182,7 +182,8 @@ function parseBoard(bytes) {
 
 // The readers resolve to { board, extract }. `extract(visit)` calls
 // `visit(name, copy)` for each stored clip. The visitor must await `copy(output)`,
-// or `copy(null)` to skip the clip.
+// or `copy(null)` to skip the clip. With `fallback`, a BoardFileError from
+// `extract` isn't final: discard the files and use the reader it resolves to.
 
 async function readVersion2(input, fileSize, signal) {
   if (fileSize < HEADER_BYTES) throw new BoardFileError("damaged-file");
@@ -233,15 +234,19 @@ async function readVersion2(input, fileSize, signal) {
   };
 }
 
+function base64Padding(text) {
+  return text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
+}
+
 // Buffered reads through a version 1 file, starting after VERSION_1_START.
-function createTextReader(input, fileSize, signal) {
+function createTextReader(input, fileSize, { signal, chunkBytes = CHUNK_BYTES }) {
   let position = VERSION_1_START.length;
   let bytes = Buffer.alloc(0);
 
   async function readMore() {
     signal.throwIfAborted();
     // Doubling keeps the search for a long board linear.
-    const length = Math.min(Math.max(CHUNK_BYTES, bytes.length), fileSize - position);
+    const length = Math.min(Math.max(chunkBytes, bytes.length), fileSize - position);
     if (!length) throw new BoardFileError("damaged-file");
     const next = await fill(input, Buffer.allocUnsafe(length), position);
     position += length;
@@ -278,8 +283,10 @@ function createTextReader(input, fileSize, signal) {
     async copyDecoded(output) {
       for (;;) {
         const quote = bytes.indexOf(QUOTE);
-        const text = take(quote < 0 ? bytes.length - bytes.length % 4 : quote).toString("latin1");
-        const padding = quote < 0 ? 0 : text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
+        // Hold back the last group of four until the quote arrives, since it may be padded.
+        const length = quote < 0 ? Math.max(0, Math.floor(bytes.length / 4) - 1) * 4 : quote;
+        const text = take(length).toString("latin1");
+        const padding = quote < 0 ? 0 : base64Padding(text);
         const decoded = Buffer.from(text, "base64");
         // Node skips invalid characters, which would quietly corrupt the audio.
         if (decoded.length !== text.length / 4 * 3 - padding) throw new BoardFileError("damaged-file");
@@ -294,57 +301,78 @@ function createTextReader(input, fileSize, signal) {
   };
 }
 
-// Streams the exact layout SoundDeck writes. Resolves to null for anything
-// else, such as a reformatted file, so it can be parsed as ordinary JSON.
-async function readVersion1(input, fileSize, signal) {
-  if (fileSize < VERSION_1_START.length + VERSION_1_END.length) return null;
-  const start = await fill(input, Buffer.alloc(VERSION_1_START.length), 0);
-  const end = await fill(input, Buffer.alloc(VERSION_1_END.length), fileSize - VERSION_1_END.length);
-  if (!start.equals(VERSION_1_START)) return null;
-  // Catches most truncated files before any audio is written.
-  if (!end.equals(VERSION_1_END)) throw new BoardFileError("damaged-file");
+// Streams the exact layout SoundDeck writes, after VERSION_1_START. Resolves to
+// null if the board or the ending differs. A difference further on makes
+// `extract` throw a BoardFileError, and `fallback` reads the file as plain JSON.
+async function readVersion1(input, filePath, fileSize, options) {
+  const ending = Buffer.alloc(VERSION_1_END.length);
+  if (fileSize < VERSION_1_START.length + ending.length) return null;
+  await fill(input, ending, fileSize - ending.length);
+  // Checking the end first catches most truncated files before any audio is written.
+  if (!ending.equals(VERSION_1_END)) return null;
 
-  const reader = createTextReader(input, fileSize, signal);
+  const reader = createTextReader(input, fileSize, options);
   let board;
   try {
     // Quotes inside JSON strings are escaped, so this can only match a key.
     board = parseBoard(await reader.until(VERSION_1_MEDIA));
   } catch (error) {
-    if (error instanceof SyntaxError || error instanceof RangeError) return null;
+    if (error instanceof SyntaxError || error instanceof RangeError || error instanceof BoardFileError) return null;
     throw error;
   }
 
   return {
     board,
+    fallback: () => readJson(filePath, "damaged-file"),
     async extract(visit) {
+      const seen = new Set();
+      const damaged = () => new BoardFileError("damaged-file");
       let character = await reader.character();
-      while (character === '"') {
+      while (character !== "}") {
+        if (character !== '"') throw damaged();
         let name;
         try {
           name = JSON.parse(`"${(await reader.until(Buffer.from('":"'))).toString("utf8")}"`);
         } catch (error) {
-          throw error instanceof SyntaxError ? new BoardFileError("damaged-file") : error;
+          throw error instanceof SyntaxError ? damaged() : error;
         }
+        // JSON keeps the last of two equal keys, so leave that to the fallback.
+        if (seen.has(name)) throw damaged();
+        seen.add(name);
         await visit(name, (output) => reader.copyDecoded(output));
         character = await reader.character();
         if (character === ",") {
           character = await reader.character();
-          if (character !== '"') throw new BoardFileError("damaged-file");
+          if (character !== '"') throw damaged();
+        } else if (character !== "}") {
+          throw damaged();
         }
       }
-      if (character !== "}" || await reader.character() !== "}" || !reader.atEnd()) throw new BoardFileError("damaged-file");
+      if (await reader.character() !== "}" || !reader.atEnd()) throw damaged();
     }
   };
 }
 
-async function readJson(filePath) {
+// Accepts any valid base64, such as wrapped or unpadded text. Node skips or
+// misreads other characters, so check for them.
+function decodeBase64(text) {
+  const decoded = Buffer.from(text, "base64");
+  const ascii = Buffer.byteLength(text) === text.length;
+  if (ascii && decoded.length === text.length / 4 * 3 - base64Padding(text)) return decoded;
+  const compact = text.replace(/\s+/g, "").replace(/=+$/, "");
+  if (!/^[\w+/-]*$/.test(compact) || compact.length % 4 === 1) throw new BoardFileError("damaged-file");
+  return decoded;
+}
+
+// Needs memory for the whole file, so it's only for files that can't be streamed.
+async function readJson(filePath, invalidReason) {
   let payload;
   try {
     payload = JSON.parse(await fs.readFile(filePath, "utf8"));
   } catch (error) {
     // The whole file has to fit in one string, and Node reports that limit differently by size.
     const tooLarge = error instanceof RangeError || ["ERR_STRING_TOO_LONG", "ERR_FS_FILE_TOO_LARGE"].includes(error.code);
-    throw new BoardFileError(tooLarge ? "file-too-large" : "unreadable-file");
+    throw new BoardFileError(tooLarge ? "file-too-large" : invalidReason);
   }
   if (payload?.format !== "sounddeck-board" || !Array.isArray(payload.board?.sounds)) {
     throw new BoardFileError("not-a-board-backup");
@@ -353,18 +381,20 @@ async function readJson(filePath) {
     board: payload.board,
     async extract(visit) {
       for (const [name, data] of Object.entries(payload.media || {})) {
-        if (typeof data === "string") await visit(name, (output) => output?.writeFile(Buffer.from(data, "base64")));
+        if (typeof data === "string") await visit(name, (output) => output?.writeFile(decodeBase64(data)));
       }
     }
   };
 }
 
-async function readBoardFile(input, filePath, { signal }) {
+// `chunkBytes` is for tests.
+async function readBoardFile(input, filePath, { signal, chunkBytes }) {
   const { size } = await input.stat();
-  const start = Buffer.alloc(MAGIC.length);
+  const start = Buffer.alloc(VERSION_1_START.length);
   await input.read(start, 0, start.length, 0);
-  if (start.equals(MAGIC)) return readVersion2(input, size, signal);
-  return await readVersion1(input, size, signal) || readJson(filePath);
+  if (start.subarray(0, MAGIC.length).equals(MAGIC)) return readVersion2(input, size, signal);
+  if (!start.equals(VERSION_1_START)) return readJson(filePath, "unreadable-file");
+  return await readVersion1(input, filePath, size, { signal, chunkBytes }) || readJson(filePath, "damaged-file");
 }
 
 module.exports = { BoardFileError, readBoardFile, writeBoardFile };

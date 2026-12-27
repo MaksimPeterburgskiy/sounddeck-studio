@@ -24,8 +24,8 @@ async function removeFile(file) {
   }
 }
 
-// `root` holds the library and its media. `version1MaxBytes` is for tests.
-function createBoardArchive({ root, mediaRoot, libraryFile, version1MaxBytes }) {
+// `root` holds the library and its media. `version1MaxBytes` and `chunkBytes` are for tests.
+function createBoardArchive({ root, mediaRoot, libraryFile, version1MaxBytes, chunkBytes }) {
   const shutdown = new AbortController();
   const { signal } = shutdown;
   const activeJournals = new Set();
@@ -47,10 +47,13 @@ function createBoardArchive({ root, mediaRoot, libraryFile, version1MaxBytes }) 
     try {
       signal.throwIfAborted();
       return await operation({
+        // Calling this again discards the files from the first attempt.
         async begin(created) {
+          const removed = await Promise.all(files.map(removeFile));
+          if (!removed.every(Boolean)) throw new Error("Couldn't remove partial files");
           files = created;
           // Without a journal a crash can leave files behind, but the transfer still works.
-          await fs.writeFile(journal, JSON.stringify(files), { flag: "wx" }).catch(() => {});
+          await fs.writeFile(journal, JSON.stringify(files)).catch(() => {});
           signal.throwIfAborted();
         },
         finish: () => removeFile(journal)
@@ -116,7 +119,11 @@ function createBoardArchive({ root, mediaRoot, libraryFile, version1MaxBytes }) 
     importBoard: (filePath) => transfer(async ({ begin, finish }) => {
       const input = await fs.open(filePath, "r");
       try {
-        const restored = await restoreBoard(await readBoardFile(input, filePath, { signal }), begin);
+        const reader = await readBoardFile(input, filePath, { signal, chunkBytes });
+        const restored = await restoreBoard(reader, begin).catch(async (error) => {
+          if (!reader.fallback || !(error instanceof BoardFileError)) throw error;
+          return restoreBoard(await reader.fallback(), begin);
+        });
         if (!await finish()) throw new Error("Couldn't finish the import");
         return { ok: true, ...restored };
       } finally {

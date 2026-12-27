@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -27,8 +28,8 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
-function createArchive(version1MaxBytes) {
-  return createBoardArchive({ root, mediaRoot, libraryFile: path.join(root, "library.json"), version1MaxBytes });
+function createArchive(version1MaxBytes, chunkBytes) {
+  return createBoardArchive({ root, mediaRoot, libraryFile: path.join(root, "library.json"), version1MaxBytes, chunkBytes });
 }
 
 async function addSound(name, bytes) {
@@ -187,13 +188,52 @@ describe("board file compatibility", () => {
     }
   });
 
-  it("imports reformatted version 1 files", async () => {
+  it("reads version 1 files wherever the read chunks end", async () => {
+    // One clip per padding length, an empty one, and names with escaped and multibyte characters.
+    const clips = { "a.wav": randomBytes(12), 'b":".wav': randomBytes(13), "c.wav": randomBytes(14), "🎧.wav": randomBytes(0) };
+    const sounds = Object.keys(clips).map((storedName) => ({ storedName, ext: ".wav" }));
+    const text = version1({ sounds }, Object.fromEntries(Object.entries(clips).map(([name, bytes]) => [name, bytes.toString("base64")])));
+    await fs.writeFile(file, text);
+    const parse = vi.spyOn(fs, "readFile");
+    // Every position in the file becomes a chunk boundary for some size.
+    for (let chunkBytes = 1; chunkBytes <= Buffer.byteLength(text); chunkBytes++) {
+      const result = await createArchive(undefined, chunkBytes).importBoard(file);
+      expect(result).toMatchObject({ ok: true, missing: 0 });
+      for (const [index, sound] of result.board.sounds.entries()) {
+        expect(readFileSync(sound.mediaPath).equals(Object.values(clips)[index])).toBe(true);
+      }
+    }
+    expect(parse).not.toHaveBeenCalled();
+  });
+
+  it("imports version 1 files that were edited or reformatted", async () => {
     const bytes = randomBytes(1000);
-    const sounds = [{ storedName: "a.wav" }, { storedName: "missing.wav" }, null];
-    await fs.writeFile(file, JSON.stringify(JSON.parse(version1({ name: "Old", sounds }, { "a.wav": bytes.toString("base64") })), null, 2));
-    const result = await createArchive().importBoard(file);
-    expect(result).toMatchObject({ ok: true, missing: 2, board: { name: "Old" } });
-    expect((await restoredBytes(result))[0].equals(bytes)).toBe(true);
+    const data = bytes.toString("base64");
+    const board = { name: "Old", sounds: [{ storedName: "a.wav" }, { storedName: "missing.wav" }, null] };
+    const text = version1(board, { "a.wav": data });
+    const payload = JSON.parse(text);
+    for (const edited of [
+      JSON.stringify(payload, null, 2),
+      JSON.stringify({ media: payload.media, board, version: 1, format: payload.format }),
+      `${text}\n`,
+      `${text.slice(0, -1)},"note":{}}`,
+      text.replace(',"media":{', ', "media": { '),
+      text.replace(/"}}$/, '" }}'),
+      text.replace('"a.wav":"', '"a.wav":"AAAA","a.wav":"'),
+      text.replace('"a.wav":"', '"other.wav":null,"a.wav":"'),
+      text.replace(data, data.replaceAll("/", "\\/")),
+      text.replace(data, `${data.slice(0, 76)}\\n${data.slice(76).replace(/=+$/, "")}`)
+    ]) {
+      await fs.writeFile(file, edited);
+      const result = await createArchive().importBoard(file);
+      expect(result).toMatchObject({ ok: true, missing: 2, board: { name: "Old" } });
+      expect(await restoredBytes(result)).toEqual([bytes]);
+      // Nothing is left from an attempt that had to start over.
+      expect(await fs.readdir(mediaRoot)).toEqual([result.board.sounds[0].storedName]);
+      await fs.rm(result.board.sounds[0].mediaPath);
+    }
+    await expectRejected(text.replace('"a.wav":"', '"b.wav":"AAAA""a.wav":"'), "damaged-file");
+    for (const invalid of ["*", "\u2038"]) await expectRejected(text.replace(data, `${invalid}${data.slice(1)}`), "damaged-file");
   });
 
   it("writes only app-named audio files inside the media folder", async () => {
