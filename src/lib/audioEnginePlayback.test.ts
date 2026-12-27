@@ -904,6 +904,112 @@ describe("AudioEngine trim and loop math", () => {
   });
 });
 
+describe("AudioEngine reverb overlap", () => {
+  function wetSound(id: string, decaySec = 0.5, mix = 0.25) {
+    return makeSound({ id, outputTarget: "both", effects: normalizeSoundEffects({ reverb: { enabled: true, decaySec, mix } }) });
+  }
+
+  it("keeps three independent tails and only shares overflow with matching output and decay", async () => {
+    const engine = new AudioEngine(dualRouteSettings, vi.fn());
+    try {
+      await engine.configure(dualRouteSettings, "cable-device");
+      for (const id of ["one", "two", "three"]) await engine.play(wetSound(id));
+      await engine.configure({ ...dualRouteSettings, monitorDeviceId: "another" }, "new-cable");
+      await engine.play(wetSound("four", 0.5, 0.75));
+      await engine.play(wetSound("long", 1));
+      engine.setSoundVolume("three", 0.4);
+      for (const context of [monitorContext(), virtualContext()]) {
+        expect(context.convolvers).toHaveLength(4);
+        const [, , shared, long] = context.convolvers;
+        const sends = context.gains.filter((node) => node.connections.includes(shared));
+        expect(sends.map((send) => send.gain.value)).toEqual([0.25, 0.75]);
+        const volumes = sends.map((send) => context.gains.find((gain) => gain.connections.includes(send))!);
+        expect(volumes.map((volume) => volume.gain.value)).toEqual([0.4, 1]);
+        expect(long.buffer?.duration).toBe(1);
+      }
+
+      engine.setSoundEffects("long", wetSound("long").effects);
+      for (const context of [monitorContext(), virtualContext()]) {
+        const [, , shared, long] = context.convolvers;
+        expect(context.gains.filter((node) => node.connections.includes(shared))).toHaveLength(3);
+        expect(long.connections).toHaveLength(0);
+        expect(shared.connections).toHaveLength(1);
+      }
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  it("stops one tap or voice independently and reuses freed capacity without moving live taps", async () => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const sound = { ...wetSound("first"), outputTarget: "monitor" as const };
+      const first = await engine.play(sound);
+      await engine.play(sound);
+      await engine.play({ ...sound, id: "other" });
+      const context = monitorContext();
+      const [one, two, three] = context.convolvers;
+      expect(context.convolvers).toHaveLength(3);
+      engine.stopVoice(sound.id, first as string);
+      await vi.advanceTimersByTimeAsync(21);
+      expect(one.connections).toHaveLength(0);
+      expect(two.connections).toHaveLength(1);
+      expect(three.connections).toHaveLength(1);
+
+      await engine.play({ ...sound, id: "next" });
+      expect(context.convolvers).toHaveLength(4);
+      engine.stop(sound.id);
+      await vi.advanceTimersByTimeAsync(15);
+      engine.stop(sound.id);
+      await vi.advanceTimersByTimeAsync(6);
+      expect(two.connections).toHaveLength(0);
+      expect(three.connections).toHaveLength(1);
+      expect(context.convolvers[3].connections).toHaveLength(1);
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves a shared sibling audible until Stop All and isolates a retrigger during the fade", async () => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const sound = { ...wetSound("one"), outputTarget: "monitor" as const, fadeOutMs: 500 };
+      for (const id of ["one", "two", "three", "four"]) await engine.play({ ...sound, id });
+      const context = monitorContext();
+      const [one, two, shared] = context.convolvers;
+      const gain = context.gains.find((node) => shared.connections.includes(node))!;
+      engine.stop("one");
+      engine.stop("three");
+      expect(gain.gain.linearRampToValueAtTime).not.toHaveBeenCalled();
+      engine.stop("four");
+      expect(gain.gain.linearRampToValueAtTime).toHaveBeenLastCalledWith(0, 0.5);
+      engine.stopAll();
+      expect(gain.gain.linearRampToValueAtTime).toHaveBeenLastCalledWith(0, 0.03);
+
+      await engine.play(sound);
+      expect(context.convolvers).toHaveLength(4);
+      const current = context.convolvers[3];
+      await vi.advanceTimersByTimeAsync(51);
+      for (const old of [one, two, shared]) expect(old.connections).toHaveLength(0);
+      expect(current.connections).toHaveLength(1);
+      context.bufferSources[4].onended?.();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(current.connections).toHaveLength(0);
+      expect(context.state).toBe("suspended");
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("AudioEngine fades", () => {
   it.each([
     ["stop", 200, 300], ["stopAll", 200, 30], ["stopAll", 490, 10], ["solo", 200, 30]
