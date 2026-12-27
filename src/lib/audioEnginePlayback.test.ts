@@ -1468,27 +1468,25 @@ describe("AudioEngine long clips", () => {
     });
   });
 
-  it("finishes an active stream from the editor's buffer after a permanent cut removes the file", async () => {
-    const removed = deferred<void>();
-    openDecoder.mockImplementation(async () => ({
-      async *chunks(_region: ClipRegion, rate: number) {
-        yield { buffer: {} as AudioBuffer, frames: rate };
-        await removed.promise;
-        throw new Error("file removed");
-      }
-    }) as unknown as ClipDecoder);
+  it("keeps the original file after a permanent cut until the last streaming pad stops", async () => {
+    const remove = vi.fn(async () => ({ ok: true }));
+    window.sounddeck.deleteMedia = remove;
     const engine = new AudioEngine(playbackSettings, vi.fn());
-    const sound = long({ trimEndSec: 2 });
+    const sound = long();
     await engine.play(sound);
-    const original = await engine.preload(sound);
-    engine.invalidate(sound.mediaPath);
-    vi.mocked(window.sounddeck.readMedia).mockRejectedValue(new Error("file removed"));
-    removed.resolve();
-
-    await vi.waitFor(() => expect(monitorContext().bufferSources).toHaveLength(2));
-    expect(monitorContext().bufferSources[1].buffer).toBe(original);
-    expect(window.sounddeck.readMedia).toHaveBeenCalledTimes(1);
+    const first = monitorContext().bufferSources[0];
+    const second = engine.play({ ...sound, id: "other" });
+    engine.deleteAfterCut(sound.mediaPath);
+    await second;
+    expect(remove).not.toHaveBeenCalled();
+    engine.stop(sound.id);
+    await vi.waitFor(() => expect(first.stop).toHaveBeenCalled());
+    expect(remove).not.toHaveBeenCalled();
+    engine.stop("other");
+    await vi.waitFor(() => expect(remove).toHaveBeenCalledWith(sound.mediaPath));
+    expect(window.sounddeck.readMedia).not.toHaveBeenCalled();
     await engine.dispose();
+    expect(remove).toHaveBeenCalledOnce();
   });
 
   it("closes the clip without a sound when the press is cancelled while it opens", async () => {

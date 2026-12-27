@@ -131,6 +131,7 @@ export class AudioEngine {
   private disarming?: "required" | Promise<void>;
   private cache = new Map<string, AudioBuffer>();
   private streams = new ClipStreams();
+  private streamFiles = new Map<string, { readers: number; pendingDelete: boolean }>();
   /** Media paths that failed to stream, so they decode completely instead. */
   private unstreamable = new Set<string>();
   /** Bars of streamed clips, so opening the editor again doesn't decode them again. */
@@ -351,10 +352,13 @@ export class AudioEngine {
         if (!decoded) this.stopStreaming(mediaPath, error);
         return decoded ??= this.preload(sound);
       };
+      const release = this.retainStreamFile(mediaPath);
       try {
-        return await this.streams.open(mediaPath, duration, { startSec, endSec: trimEnd, loop: sound.loop && !preview }, contexts, recover);
+        const stream = await this.streams.open(mediaPath, duration, { startSec, endSec: trimEnd, loop: sound.loop && !preview }, contexts, recover);
+        stream.onDispose = release;
+        return stream;
       } catch (error) {
-        this.stopStreaming(mediaPath, error);
+        return recover(error).finally(release);
       }
     }
     return this.preload(sound);
@@ -646,24 +650,45 @@ export class AudioEngine {
 
   /** Drop the cached decoded buffer for a media path (e.g. after that file is removed). */
   invalidate(mediaPath: string) {
-    // A permanent cut deletes the original file. Let voices already playing it
-    // finish from the editor's decoded copy when their range reads fail.
-    const buffer = this.cache.get(mediaPath);
-    if (buffer) {
-      for (const voices of this.active.values()) {
-        for (const { stream } of voices) {
-          if (stream?.mediaPath === mediaPath) stream.keepFallback(buffer);
-        }
-      }
-    }
     this.cache.delete(mediaPath);
     this.streams.forget(mediaPath);
     this.unstreamable.delete(mediaPath);
     this.waveforms.delete(mediaPath);
   }
 
+  private retainStreamFile(mediaPath: string) {
+    // Count opens too: a cut can finish while a pad is still starting.
+    const file = this.streamFiles.get(mediaPath) ?? { readers: 0, pendingDelete: false };
+    this.streamFiles.set(mediaPath, file);
+    file.readers++;
+    return () => {
+      file.readers--;
+      if (file.readers > 0) return;
+      this.streamFiles.delete(mediaPath);
+      if (file.pendingDelete) this.deleteAfterCut(mediaPath);
+    };
+  }
+
+  /** Keep the original readable by playing pads until the last one stops. */
+  deleteAfterCut(mediaPath: string) {
+    const file = this.streamFiles.get(mediaPath);
+    if (file && !this.disposed) {
+      file.pendingDelete = true;
+      return;
+    }
+    this.invalidate(mediaPath);
+    void window.sounddeck.deleteMedia(mediaPath).catch(() => undefined);
+  }
+
   async dispose() {
     this.disposed = true;
+    // On unload there may be no more timers to finish the voices' fades.
+    for (const [path, file] of this.streamFiles) {
+      if (file.pendingDelete) {
+        file.pendingDelete = false;
+        this.deleteAfterCut(path);
+      }
+    }
     this.configureGeneration += 1;
     this.direct?.dispose();
     this.direct = undefined;
