@@ -1,16 +1,44 @@
+// Decoded clips are replaced with new buffers when their audio changes.
+const waveformCache = new WeakMap<AudioBuffer, Map<number, number[]>>();
+
 export function makeWaveform(buffer: AudioBuffer, buckets = 48) {
-  const data = buffer.getChannelData(0);
-  const block = Math.max(1, Math.floor(data.length / buckets));
-  const peaks: number[] = [];
-  for (let i = 0; i < buckets; i += 1) {
-    let sum = 0;
-    const start = i * block;
-    for (let j = 0; j < block && start + j < data.length; j += 1) {
-      sum += Math.abs(data[start + j]);
-    }
-    peaks.push(Math.min(1, Math.sqrt(sum / block) * 2.4));
+  let byBucketCount = waveformCache.get(buffer);
+  if (!byBucketCount) {
+    byBucketCount = new Map();
+    waveformCache.set(buffer, byBucketCount);
   }
-  return peaks;
+  const cached = byBucketCount.get(buckets);
+  if (cached) return cached.slice();
+
+  const data = buffer.getChannelData(0);
+  const waveform = createWaveform(data.length, buckets);
+  waveform.add(data);
+  const peaks = waveform.peaks;
+  byBucketCount.set(buckets, peaks);
+  return peaks.slice();
+}
+
+export function createWaveform(length: number, buckets = 48) {
+  const block = Math.max(1, Math.floor(length / buckets));
+  const sums = Array<number>(buckets).fill(0);
+  let offset = 0;
+  return {
+    add(data: Float32Array) {
+      let i = 0;
+      while (i < data.length && offset < buckets * block) {
+        const bucket = Math.floor(offset / block);
+        const count = Math.min(data.length - i, block - offset % block);
+        let sum = sums[bucket];
+        const end = i + count;
+        for (; i < end; i++) sum += Math.abs(data[i]);
+        sums[bucket] = sum;
+        offset += count;
+      }
+    },
+    get peaks() {
+      return sums.map((sum) => Math.min(1, Math.sqrt(sum / block) * 2.4));
+    }
+  };
 }
 
 export function fitPeaks(peaks: number[], max = 48) {

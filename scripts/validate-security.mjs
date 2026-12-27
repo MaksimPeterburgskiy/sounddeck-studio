@@ -91,6 +91,10 @@ for (const [name, source] of workflows) {
 const badge = requiredWorkflow("download-badge.yml");
 assert(/^permissions:\s*\n\s+contents:\s*read/m.test(badge), "Badge workflow must default to contents: read.");
 
+// The app must start offline, and its privileged window must not load remote code.
+const rendererPage = await readFile(path.join(repoRoot, "index.html"), "utf8");
+assert(!/\b(?:href|src)="(?:https?:)?\/\//.test(rendererPage), "index.html must not load remote resources.");
+
 const packageJson = JSON.parse(await readFile(path.join(repoRoot, "package.json"), "utf8"));
 assert(packageJson.build?.publish?.releaseType === "draft", "Electron Builder releases must remain drafts.");
 assert(

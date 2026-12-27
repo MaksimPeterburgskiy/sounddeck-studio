@@ -102,6 +102,29 @@ function isInsideMediaRoot(root, candidate) {
   );
 }
 
+// Largest piece of a media file one IPC reply carries, so a long clip can't hold up other work.
+const MAX_RANGE_BYTES = 16 * 1024 * 1024;
+
+/** Bytes [start, end) of a file as an ArrayBuffer, shorter if the file ends first. */
+async function readFileRange(filePath, start, end) {
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start || end - start > MAX_RANGE_BYTES) {
+    throw new Error("invalid-range");
+  }
+  const file = await fs.promises.open(filePath, "r");
+  try {
+    const bytes = new Uint8Array(end - start);
+    let length = 0;
+    while (length < bytes.length) {
+      const { bytesRead } = await file.read(bytes, length, bytes.length - length, start + length);
+      if (!bytesRead) return bytes.buffer.slice(0, length);
+      length += bytesRead;
+    }
+    return bytes.buffer;
+  } finally {
+    await file.close();
+  }
+}
+
 // The file's bytes as an ArrayBuffer for IPC. A whole-file read normally owns its backing
 // memory, so only a view into a larger (possibly shared) allocation needs copying out.
 function toArrayBuffer(data) {
@@ -117,5 +140,7 @@ module.exports = {
   storedAudioExtension,
   isHttpUrl,
   isInsideMediaRoot,
+  MAX_RANGE_BYTES,
+  readFileRange,
   toArrayBuffer
 };
