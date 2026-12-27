@@ -114,6 +114,17 @@ async function enumerateAudioDevices(direct: boolean) {
   catch { return undefined; }
 }
 
+// The grid previews the drop, but saves and external clients keep the committed order.
+function reorderPad(board: SoundBoard, soundId: string, index: number) {
+  const from = board.sounds.findIndex((sound) => sound.id === soundId);
+  const dest = Math.max(0, Math.min(index, board.sounds.length - 1));
+  if (from < 0 || from === dest) return board;
+  const sounds = [...board.sounds];
+  const [moved] = sounds.splice(from, 1);
+  sounds.splice(dest, 0, moved);
+  return { ...board, sounds };
+}
+
 function App() {
   const [library, setLibrary] = useState<SoundLibrary | null>(null);
   const libraryRef = useRef<SoundLibrary | null>(null);
@@ -131,6 +142,7 @@ function App() {
   const [urlImportOpen, setUrlImportOpen] = useState(false);
   const [dropActive, setDropActive] = useState(false);
   const [draggingSoundId, setDraggingSoundId] = useState<string>("");
+  const [dragIndex, setDragIndex] = useState<number>();
   const [dragOverBoardId, setDragOverBoardId] = useState<string>("");
   const [lastMessage, setMessage] = useState<string | { audio: string }>("");
   const persistence = useMemo(() => createLibraryPersistence(
@@ -541,8 +553,9 @@ function App() {
 
   const activeBoard = useMemo(() => {
     if (!library) return null;
-    return library.boards.find((board) => board.id === library.activeBoardId) || library.boards[0];
-  }, [library]);
+    const board = library.boards.find((board) => board.id === library.activeBoardId) || library.boards[0];
+    return dragIndex === undefined ? board : reorderPad(board, draggingSoundId, dragIndex);
+  }, [library, draggingSoundId, dragIndex]);
 
   const previousBoardRef = useRef<{ id: string; soundIds: string[] } | null>(null);
 
@@ -792,7 +805,7 @@ function App() {
 
   function updateLibrary(
     updater: (current: SoundLibrary) => SoundLibrary,
-    save: LibraryEdit | "reorder" = "prompt"
+    save: LibraryEdit = "prompt"
   ) {
     const current = libraryRef.current;
     if (!current) return;
@@ -803,7 +816,7 @@ function App() {
       void window.sounddeck.pushControlAudio(next.settings).catch(() => undefined);
     }
     setLibrary(next);
-    if (next !== current && save !== "reorder") {
+    if (next !== current) {
       persistence.changed(next.activeBoardId !== current.activeBoardId ? "board" : save);
     }
   }
@@ -930,44 +943,6 @@ function App() {
     if (editingClipId === soundId) setEditingClipId("");
   }
 
-  // Live reorder while dragging: move the grabbed sound to a target slot
-  // (index among the other pads) so the grid reflows under the cursor. Acts on
-  // the board the drag started from (boardId), not whatever is active now, and
-  // returns the unchanged library when the slot is the same so a stationary
-  // drag doesn't spam saves / hotkey re-registration.
-  function movePadToIndex(boardId: string, sourceId: string, index: number) {
-    updateLibrary((current) => {
-      const board = current.boards.find((candidate) => candidate.id === boardId);
-      if (!board) return current;
-      const from = board.sounds.findIndex((sound) => sound.id === sourceId);
-      if (from < 0) return current;
-      const sounds = [...board.sounds];
-      const [moved] = sounds.splice(from, 1);
-      const dest = Math.max(0, Math.min(index, sounds.length));
-      if (dest === from) return current;
-      sounds.splice(dest, 0, moved);
-      return {
-        ...current,
-        boards: current.boards.map((candidate) => (candidate.id === boardId ? { ...candidate, sounds, updatedAt: now() } : candidate))
-      };
-    }, "reorder");
-  }
-
-  // Restore a specific order on a board (used when a drag is cancelled).
-  function restorePadOrder(boardId: string, orderedIds: string[]) {
-    updateLibrary((current) => {
-      const board = current.boards.find((candidate) => candidate.id === boardId);
-      if (!board) return current;
-      const byId = new Map(board.sounds.map((sound) => [sound.id, sound]));
-      const sounds = orderedIds.map((id) => byId.get(id)).filter(Boolean) as SoundSlot[];
-      if (sounds.length !== board.sounds.length) return current;
-      return {
-        ...current,
-        boards: current.boards.map((candidate) => (candidate.id === boardId ? { ...candidate, sounds } : candidate))
-      };
-    });
-  }
-
   // Pointer-driven drag (not native HTML5 DnD, which fires too coarsely to
   // follow the cursor smoothly). A clone floats under the pointer at 60fps,
   // the grid reorders live, and dropping on a sidebar board moves the sound.
@@ -982,7 +957,6 @@ function App() {
     const pointerId = event.pointerId;
     handle.setPointerCapture?.(pointerId);
     const startBoardId = library.activeBoardId;
-    const originalOrder = activeBoard ? activeBoard.sounds.map((sound) => sound.id) : [];
     const rect = pad.getBoundingClientRect();
     const offsetX = event.clientX - rect.left;
     const offsetY = event.clientY - rect.top;
@@ -1026,7 +1000,7 @@ function App() {
     };
 
     // Move the dragged pad to the grid cell its centre currently overlaps.
-    const placeAtPointer = () => {
+    const indexAtPointer = () => {
       const grid = gridRef.current;
       if (!grid) return;
       // Treat the whole grid (including the dragged pad's own cell) as a
@@ -1072,7 +1046,7 @@ function App() {
         if (col < 0) col = cols - 1; // right of the last column
         target = Math.min(rowIdx * cols + col, total - 1);
       }
-      movePadToIndex(startBoardId, soundId, target);
+      return target;
     };
 
     const apply = () => {
@@ -1088,7 +1062,7 @@ function App() {
       const stamp = performance.now();
       if (stamp - lastReorder < 70) return;
       lastReorder = stamp;
-      placeAtPointer();
+      setDragIndex(indexAtPointer());
     };
 
     const onMove = (moveEvent: PointerEvent) => {
@@ -1114,12 +1088,21 @@ function App() {
       dragCleanupRef.current = null;
     };
 
-    const finish = (commit: boolean, dropBoardId?: string) => {
+    const finish = (dropBoardId?: string, index?: number) => {
       teardown();
       setDraggingSoundId("");
+      setDragIndex(undefined);
       setDragOverBoardId("");
-      if (!commit) restorePadOrder(startBoardId, originalOrder);
-      else if (dropBoardId) moveSound(soundId, dropBoardId);
+      if (dropBoardId) moveSound(soundId, dropBoardId);
+      else if (index !== undefined) {
+        updateLibrary((current) => {
+          const board = current.boards.find((candidate) => candidate.id === startBoardId);
+          if (!board) return current;
+          const next = reorderPad(board, soundId, index);
+          if (next === board) return current;
+          return { ...current, boards: current.boards.map((item) => item === board ? { ...next, updatedAt: now() } : item) };
+        });
+      }
       void persistence.flush();
     };
 
@@ -1127,18 +1110,12 @@ function App() {
       lastX = upEvent.clientX;
       lastY = upEvent.clientY;
       const boardId = boardUnderPointer();
-      if (boardId) {
-        finish(true, boardId);
-        return;
-      }
-      // Flush a final placement: a quick release can land before the next
-      // throttled/animation-frame reorder, leaving the pad a slot behind.
-      placeAtPointer();
-      finish(true);
+      // A quick release can land before the next throttled preview.
+      finish(boardId, boardId ? undefined : indexAtPointer());
     };
-    const onCancel = () => finish(false);
+    const onCancel = () => finish();
     const onKey = (keyEvent: KeyboardEvent) => {
-      if (keyEvent.key === "Escape") finish(false);
+      if (keyEvent.key === "Escape") finish();
     };
 
     window.addEventListener("pointermove", onMove);
