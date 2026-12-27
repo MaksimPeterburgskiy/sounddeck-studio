@@ -327,6 +327,12 @@ export class ClipStreams {
     return stream;
   }
 
+  async waveform(mediaPath: string, duration: number, rate: number, buckets: number, signal: AbortSignal) {
+    const decoder = await this.decoder(mediaPath, duration);
+    signal.throwIfAborted();
+    return decoder.waveform(rate, buckets, signal);
+  }
+
   forget(mediaPath: string) {
     this.decoders.delete(mediaPath);
   }

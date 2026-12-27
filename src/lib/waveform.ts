@@ -8,7 +8,7 @@ export function makeWaveform(buffer: AudioBuffer, buckets = 48) {
     for (let j = 0; j < block && start + j < data.length; j += 1) {
       sum += Math.abs(data[start + j]);
     }
-    peaks.push(Math.min(1, Math.sqrt(sum / block) * 2.4));
+    peaks.push(barHeight(sum / block));
   }
   return peaks;
 }
@@ -20,4 +20,9 @@ export function fitPeaks(peaks: number[], max = 48) {
     const end = Math.floor(((i + 1) * peaks.length) / max);
     return Math.max(...peaks.slice(start, end));
   });
+}
+
+/** How tall to draw a stretch of audio, from its average level. */
+export function barHeight(level: number) {
+  return Math.min(1, Math.sqrt(level) * 2.4);
 }

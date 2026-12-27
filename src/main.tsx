@@ -2388,7 +2388,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
   onClose: () => void;
   mediaUsedElsewhere: (mediaPath: string) => boolean;
 }) {
-  const [buffer, setBuffer] = useState<AudioBuffer | null>(null);
+  const [clip, setClip] = useState<{ duration: number; peaks: number[] } | null>(null);
   const [resetting, spinReset] = useIconSpin();
   const [loadError, setLoadError] = useState(false);
   const [previewState, setPreviewState] = useState<"stopped" | "playing" | "paused">("stopped");
@@ -2399,17 +2399,15 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
   const trackRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    let alive = true;
-    setBuffer(null);
+    const closed = new AbortController();
+    setClip(null);
     setLoadError(false);
-    engine?.preload(sound).then((decoded) => {
-      if (alive) setBuffer(decoded);
+    engine?.waveform(sound, 120, closed.signal).then((loaded) => {
+      if (!closed.signal.aborted) setClip(loaded);
     }).catch(() => {
-      if (alive) setLoadError(true);
+      if (!closed.signal.aborted) setLoadError(true);
     });
-    return () => {
-      alive = false;
-    };
+    return () => closed.abort();
   }, [engine, sound.id, sound.mediaPath]);
 
   // Stop preview playback when leaving the editor.
@@ -2427,8 +2425,8 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose, showDone, cropping]);
 
-  const duration = buffer?.duration ?? sound.duration ?? 0;
-  const peaks = useMemo(() => buffer ? makeWaveform(buffer, 120) : sound.waveform || [], [buffer, sound.waveform]);
+  const duration = clip?.duration ?? sound.duration ?? 0;
+  const peaks = clip?.peaks ?? sound.waveform ?? [];
   const start = Math.min(Math.max(0, sound.trimStartSec ?? 0), duration);
   const end = Math.min(Math.max(start, sound.trimEndSec ?? duration), duration) || duration;
   const rate = sound.playbackRate ?? 1;
@@ -2560,7 +2558,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
     setCropError("");
     const oldPath = sound.mediaPath;
     try {
-      const result = await window.sounddeck.cropMedia({ mediaPath: sound.mediaPath, ext: sound.ext, startSec: start, endSec: end, rate, sampleRate: buffer?.sampleRate });
+      const result = await window.sounddeck.cropMedia({ mediaPath: sound.mediaPath, ext: sound.ext, startSec: start, endSec: end, rate, sampleRate: engine.sampleRate });
       if (!result.ok || !result.mediaPath) {
         setCropError(clipCutError(result.reason));
         setCropping(false);
@@ -2632,7 +2630,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
           <button onClick={onClose} aria-label="Close clip editor"><X size={16} /></button>
         </header>
         {loadError && <p className="clipError">Couldn't load this clip.</p>}
-        <div className={`clipTrack${buffer ? "" : " loading"}`} ref={trackRef} onPointerDown={scrub}>
+        <div className={`clipTrack${loadError || !peaks.length ? " loading" : ""}`} ref={trackRef} onPointerDown={scrub}>
           <div className="clipWave">
             {(peaks.length ? peaks : Array.from({ length: 120 }, () => 0.2)).map((peak, index, all) => {
               const position = (index + 0.5) / all.length;
