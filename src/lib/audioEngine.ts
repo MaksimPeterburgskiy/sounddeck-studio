@@ -7,20 +7,29 @@ import { activeMicChainCount } from "./micFilters";
 import { DirectMicBridge, directMicConfig } from "./directMic";
 import { isDirectMic } from "./windowsAudio";
 
-interface ReverbBus {
+interface ReverbTap {
   destination: GainNode;
+  trimStart: number;
+  duration: number;
+  rate: number;
+  volume: number;
+}
+
+interface ReverbBus {
+  tap: ReverbTap;
+  input: AudioBufferSourceNode;
+  startTime: number;
   decaySec: number;
   convolver: ConvolverNode;
   gain: GainNode;
   users: Set<ActiveEffectChain>;
-  fadeEndsAt?: number;
 }
 
 interface ActiveEffectChain {
   source: AudioBufferSourceNode;
   baseRate: number;
   output: GainNode;
-  tapBus?: GainNode;
+  tap?: ReverbTap;
   fadeEndsAt?: number;
   eq?: [BiquadFilterNode, BiquadFilterNode, BiquadFilterNode];
   compressor?: DynamicsCompressorNode;
@@ -118,8 +127,7 @@ const METER_INTERVAL_MS = 33;
 // Two private taps followed by bounded groups, per output and decay.
 // The first three taps therefore have independent tails without moving a live voice.
 const PRIVATE_REVERB_TAPS = 2;
-// Identical simultaneous taps reinforce each other through the same impulse.
-// Split large bursts without moving existing sends or rescaling live audio.
+// Bound the work to rebalance a group when one copy changes volume.
 const MAX_REVERB_SENDS = 16;
 
 export class AudioEngine {
@@ -130,7 +138,7 @@ export class AudioEngine {
   private monitorBus: GainNode;
   private previewBus: GainNode;
   private isolatedTaps = new Set<ActiveEffectChain>();
-  private reverbBuses = new Set<ReverbBus>();
+  private joinableReverbs = new Set<ReverbBus>();
   private virtualBus: GainNode;
   private direct?: DirectMicBridge;
   private directClipsRunning = false;
@@ -342,17 +350,21 @@ export class AudioEngine {
         source.loopStart = trimStart;
         source.loopEnd = trimEnd;
       }
-      // Keep tails independently controllable for holds, loops, solo,
-      // restart and toggle playback, even when other pads are ringing.
+      // Only plain, simultaneous copies can use the same wet input. Each
+      // copy keeps its own dry source, mix and final volume envelope.
       const canShare = !fresh && sound.triggerMode === "tap" && sound.retriggerMode === "overlap" && !sound.loop && !sound.soloPlay;
-      const tapBus = canShare ? route.bus : undefined;
-      const chain = this.connectEffectChain(source, gain, effects, rate, tapBus);
-      if (!tapBus) gain.connect(route.bus);
-      const now = context.currentTime;
+      const tap = canShare && effects.reverb.enabled && effects.reverb.mix > 0
+        ? { destination: route.bus, trimStart, duration: clipDuration, rate, volume: totalGain }
+        : undefined;
+      const chain = this.connectEffectChain(source, gain, effects, rate, tap);
+      gain.connect(route.bus);
+      const startTime = chain.reverb?.bus?.startTime;
+      const now = startTime ?? context.currentTime;
       gain.gain.setValueAtTime(sound.fadeInMs > 0 ? 0.0001 : totalGain, now);
       if (sound.fadeInMs > 0) gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, totalGain), now + sound.fadeInMs / 1000);
       source.onended = () => this.finishVoice(sound.id, voice);
       if (sound.loop) source.start(0, trimStart);
+      else if (startTime !== undefined) source.start(startTime, trimStart, clipDuration);
       else source.start(0, trimStart, clipDuration);
       voice.sources.push(source);
       voice.gains.push(gain);
@@ -418,7 +430,11 @@ export class AudioEngine {
   /** Apply a new per-sound volume to any currently playing voices of that sound. */
   setSoundVolume(soundId: string, volume: number) {
     for (const voice of this.active.get(soundId) || []) {
-      for (const gain of voice.gains) this.setGainVolume(gain, volume);
+      for (const chain of voice.effects) {
+        this.setGainVolume(chain.output, volume);
+        if (chain.tap) chain.tap.volume = volume;
+        if (chain.reverb?.bus) this.balanceReverb(chain.reverb.bus, true);
+      }
     }
     if (this.previewVoice?.soundId === soundId) {
       for (const gain of this.previewVoice.gains) this.setGainVolume(gain, volume);
@@ -672,9 +688,9 @@ export class AudioEngine {
   }
 
   private connectEffectChain(
-    source: AudioBufferSourceNode, output: GainNode, effects: SoundEffects, baseRate: number, tapBus?: GainNode
+    source: AudioBufferSourceNode, output: GainNode, effects: SoundEffects, baseRate: number, tap?: ReverbTap
   ): ActiveEffectChain {
-    const chain: ActiveEffectChain = { source, output, baseRate, tapBus };
+    const chain: ActiveEffectChain = { source, output, baseRate, tap };
     this.applyEffectsToChain(chain, effects, false);
     return chain;
   }
@@ -693,66 +709,79 @@ export class AudioEngine {
     return [low, mid, high];
   }
 
-  private acquireReverbBus(chain: ActiveEffectChain, destination: GainNode, decaySec: number) {
-    // Sink changes keep their destination node. Different outputs (and sample
-    // rates) never share a convolver, even when they point at the same device.
+  private acquireReverbBus(chain: ActiveEffectChain, tap: ReverbTap, decaySec: number) {
+    const { destination, trimStart, duration } = tap;
     let privateCount = 0;
-    for (const tap of this.isolatedTaps) {
-      if (tap.tapBus === destination && tap.reverb?.decaySec === decaySec) privateCount++;
+    for (const other of this.isolatedTaps) {
+      if (other.tap?.destination === destination && other.reverb?.decaySec === decaySec) privateCount++;
     }
     if (privateCount < PRIVATE_REVERB_TAPS) return undefined;
-    for (const bus of this.reverbBuses) {
-      if (bus.users.size >= MAX_REVERB_SENDS) continue;
-      if (bus.destination === destination && bus.decaySec === decaySec && bus.fadeEndsAt === undefined) {
-        bus.users.add(chain);
-        return bus;
-      }
-    }
+
     const context = destination.context;
+    for (const bus of this.joinableReverbs) {
+      if (bus.startTime < bus.input.context.currentTime || bus.users.size >= MAX_REVERB_SENDS) {
+        this.joinableReverbs.delete(bus);
+        continue;
+      }
+      if (bus.tap.destination !== destination || bus.decaySec !== decaySec ||
+          bus.input.buffer !== chain.source.buffer || bus.tap.rate !== tap.rate ||
+          bus.tap.trimStart !== trimStart || bus.tap.duration !== duration) continue;
+      bus.users.add(chain);
+      return bus;
+    }
+
     const convolver = context.createConvolver();
     convolver.buffer = this.getReverbImpulse(context, decaySec);
     const gain = context.createGain();
-    convolver.connect(gain).connect(destination);
-    const bus: ReverbBus = { destination, decaySec, convolver, gain, users: new Set([chain]) };
-    this.reverbBuses.add(bus);
+    // An independent, unscaled input keeps playing even if the first copy
+    // stops. Only copies scheduled for this exact start can join.
+    const input = context.createBufferSource();
+    input.buffer = chain.source.buffer;
+    input.playbackRate.value = chain.baseRate;
+    input.connect(convolver).connect(gain);
+    // Allow one render quantum for the dry sources to be scheduled with
+    // the wet input. A suspended context has no advancing clock.
+    const startTime = context.currentTime + (context.state === "running" ? 128 / context.sampleRate : 0);
+    input.start(startTime, trimStart, duration);
+    const bus: ReverbBus = { tap, input, startTime, decaySec, convolver, gain, users: new Set([chain]) };
+    this.joinableReverbs.add(bus);
     return bus;
+  }
+
+  // Independent random impulses add in power. Copies of one impulse add
+  // in amplitude. Match the expected wet power, including unequal levels.
+  private balanceReverb(bus: ReverbBus, smooth: boolean) {
+    let sum = 0;
+    let power = 0;
+    for (const user of bus.users) {
+      const level = user.tap!.volume * user.reverb!.mix;
+      sum += level;
+      power += level * level;
+    }
+    const scale = sum ? Math.sqrt(power) / sum : 1;
+    const now = bus.gain.context.currentTime;
+    bus.gain.gain.cancelScheduledValues(now);
+    if (smooth) bus.gain.gain.setTargetAtTime(scale, now, 0.02);
+    else bus.gain.gain.setValueAtTime(scale, now);
   }
 
   private releaseReverbBus(chain: ActiveEffectChain) {
     this.isolatedTaps.delete(chain);
-    const bus = chain.reverb?.bus;
+    const reverb = chain.reverb;
+    const bus = reverb?.bus;
     if (!bus) return;
+    bus.gain.disconnect(reverb.wet);
     bus.users.delete(chain);
     if (bus.users.size) {
-      this.updateReverbFade(bus);
+      this.balanceReverb(bus, true);
     } else {
-      this.reverbBuses.delete(bus);
+      this.joinableReverbs.delete(bus);
+      bus.input.stop();
+      bus.input.disconnect();
+      bus.input.buffer = null;
       bus.convolver.disconnect();
       bus.gain.disconnect();
     }
-  }
-
-  // A stopped send cannot retract samples already mixed into the impulse.
-  // Fade the return only when every remaining user is stopping, and retire
-  // it immediately so a retrigger cannot pick up that tail.
-  private updateReverbFade(bus: ReverbBus) {
-    let end = 0;
-    for (const user of bus.users) {
-      if (user.fadeEndsAt === undefined) return;
-      end = Math.max(end, user.fadeEndsAt);
-    }
-    this.fadeReverbBus(bus, end);
-  }
-
-  private fadeReverbBus(bus: ReverbBus, end: number) {
-    if (bus.fadeEndsAt !== undefined && bus.fadeEndsAt <= end) return;
-    bus.fadeEndsAt = end;
-    const now = bus.gain.context.currentTime;
-    const param = bus.gain.gain;
-    const current = param.value;
-    param.cancelScheduledValues(now);
-    param.setValueAtTime(current, now);
-    param.linearRampToValueAtTime(0, Math.max(now, end));
   }
 
   // Even a flat EQ and an empty convolver cost render time. Disabled dynamics
@@ -770,25 +799,17 @@ export class AudioEngine {
     if (chain.nodes?.length === nodes.length && chain.nodes.every((node, i) => node === nodes[i])) return;
     if (chain.nodes) {
       source.disconnect();
-      if (chain.tapBus) output.disconnect();
       for (const node of chain.nodes) node.disconnect();
     }
     chain.nodes = nodes;
     let tail: AudioNode = source;
     for (const node of serial) tail = tail.connect(node);
-    if (reverb?.bus) {
-      // Apply voice volume and fades to both branches before the wet signals sum.
-      tail.connect(output);
-      output.connect(reverb.dry).connect(reverb.bus.destination);
-      output.connect(reverb.wet).connect(reverb.convolver);
+    if (reverb) {
+      tail.connect(reverb.dry).connect(output);
+      if (reverb.bus) reverb.bus.gain.connect(reverb.wet).connect(output);
+      else tail.connect(reverb.convolver).connect(reverb.wet).connect(output);
     } else {
-      if (reverb) {
-        tail.connect(reverb.dry).connect(output);
-        tail.connect(reverb.convolver).connect(reverb.wet).connect(output);
-      } else {
-        tail.connect(output);
-      }
-      if (chain.tapBus) output.connect(chain.tapBus);
+      tail.connect(output);
     }
   }
 
@@ -804,17 +825,23 @@ export class AudioEngine {
     chain.compressor = effects.compressor.enabled ? chain.compressor ?? context.createDynamicsCompressor() : undefined;
     chain.limiter = effects.limiter.enabled ? chain.limiter ?? context.createDynamicsCompressor() : undefined;
     const mix = effects.reverb.enabled ? effects.reverb.mix : 0;
-    if (mix > 0 && (chain.reverb?.decaySec !== effects.reverb.decaySec || chain.reverb.bus?.fadeEndsAt !== undefined)) {
+    const plain = !chain.eq && !chain.compressor && !chain.limiter && !effects.pitchEnabled;
+    // Editing the input of one copy must not change its siblings. A live
+    // edit always uses that copy's own source from its current position.
+    if ((mix > 0 && chain.reverb?.decaySec !== effects.reverb.decaySec) || (chain.reverb?.bus && !plain)) {
       const { decaySec } = effects.reverb;
-      const bus = chain.tapBus ? this.acquireReverbBus(chain, chain.tapBus, decaySec) : undefined;
-      const convolver = bus?.convolver ?? context.createConvolver();
-      if (!bus) convolver.buffer = this.getReverbImpulse(context, decaySec);
+      const bus = !smooth && plain && chain.tap ? this.acquireReverbBus(chain, chain.tap, decaySec) : undefined;
+      // A lone copy can keep its impulse history when adding input effects.
+      const existing = chain.reverb?.bus?.users.size === 1 && chain.reverb.decaySec === decaySec
+        ? chain.reverb.convolver : undefined;
+      const convolver = bus?.convolver ?? existing ?? context.createConvolver();
+      if (!bus && !existing) convolver.buffer = this.getReverbImpulse(context, decaySec);
       const wet = context.createGain();
       wet.gain.value = 0;
       const dry = chain.reverb?.dry ?? context.createGain();
       this.releaseReverbBus(chain);
       chain.reverb = { dry, wet, convolver, bus, decaySec, mix };
-      if (chain.tapBus && !bus) this.isolatedTaps.add(chain);
+      if (chain.tap && !bus) this.isolatedTaps.add(chain);
     }
     const now = chain.source.context.currentTime;
     const set = (param: AudioParam, value: number) => {
@@ -853,12 +880,7 @@ export class AudioEngine {
       chain.reverb.mix = mix;
       set(chain.reverb.dry.gain, 1 - mix);
       set(chain.reverb.wet.gain, mix);
-      const bus = chain.reverb.bus;
-      // Turning down the sends leaves the existing impulse audible. Smooth
-      // that out as well when the last send switches off.
-      if (bus && !mix && [...bus.users].every((user) => !user.reverb?.mix)) {
-        this.fadeReverbBus(bus, now + 0.15);
-      }
+      if (chain.reverb.bus) this.balanceReverb(chain.reverb.bus, smooth);
     }
     this.wireEffects(chain);
 
@@ -1659,7 +1681,7 @@ export class AudioEngine {
     for (const chain of voice.effects) {
       if (chain.reverb?.bus) {
         chain.fadeEndsAt = chain.source.context.currentTime + fadeSeconds;
-        this.updateReverbFade(chain.reverb.bus);
+        this.joinableReverbs.delete(chain.reverb.bus);
       }
     }
     voice.gains.forEach((gain) => {
@@ -1677,14 +1699,14 @@ export class AudioEngine {
     const deadline = performance.now() + delayMs + 250;
     const finish = () => {
       // currentTime is the render position. Suspending drops queued frames,
-      // so keep the final send alive until the sink plays the return's fade.
+      // so keep the final copy alive until the sink plays its fade.
       for (const chain of voice.effects) {
         const bus = chain.reverb?.bus;
-        if (!bus || bus.users.size !== 1 || bus.fadeEndsAt === undefined) continue;
+        if (!bus || bus.users.size !== 1 || chain.fadeEndsAt === undefined) continue;
         const context = chain.source.context as AudioContext;
         if (this.disposed || context.state !== "running" || performance.now() >= deadline) continue;
         const played = context.getOutputTimestamp?.().contextTime;
-        if (played !== undefined && played < bus.fadeEndsAt) {
+        if (played !== undefined && played < chain.fadeEndsAt) {
           voice.cleanupHandle = window.setTimeout(finish, 20);
           return;
         }
@@ -1729,7 +1751,7 @@ export class AudioEngine {
         this.removeTail(soundId, voice.id);
         continue;
       }
-      // Fade ringing private tails alongside the shared return.
+      // Fade ringing tails alongside playing copies.
       if (voice.cleanupHandle !== undefined) window.clearTimeout(voice.cleanupHandle);
       voice.releaseFadeEndsAt = performance.now() + stopFadeSeconds * 1000;
       this.fadeVoice(voice, stopFadeSeconds);
