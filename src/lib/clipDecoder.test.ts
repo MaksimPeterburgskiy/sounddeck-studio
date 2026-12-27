@@ -267,6 +267,23 @@ describe("ClipDecoder with raw AAC", () => {
     expect(await packetsOf(DURATION, whole, 1024)).toEqual({ length: COUNT * 1024, packets: range(0, COUNT) });
   });
 
+  it("keeps the last AAC sample when the imported length rounds down at 44.1 kHz", async () => {
+    fakeCodecs();
+    serve(aac(6).buffer);
+    const rate = 44100;
+    const exact = (6 * 1024) / 48000;
+    const imported = Math.floor(exact * rate) / rate;
+    const play = async (duration: number) => {
+      const decoder = await ClipDecoder.open("clip.aac", duration);
+      const chunks = decoder.chunks({ ...whole, endSec: imported }, rate);
+      const samples: number[] = [];
+      for await (const { buffer, frames } of chunks) samples.push(...buffer.getChannelData(0).subarray(0, frames));
+      expect(samples).toHaveLength(Math.floor(exact * rate));
+      return samples;
+    };
+    expect(await play(imported)).toEqual(await play(exact));
+  });
+
   it("leaves a trimmed start to a complete decode", async () => {
     fakeCodecs();
     serve(aac().buffer);
