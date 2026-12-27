@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { acceleratorLooksReserved, formatBytes, formatDuration, nextBoard, normalizeLibrary, normalizeRetriggerMode, normalizeSoundEffects, retriggerModeLabel, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./model";
-import type { SoundLibrary, SoundSlot } from "../types";
+import { acceleratorLooksReserved, applySoundDefault, formatBytes, formatDuration, nextBoard, normalizeLibrary, normalizeRetriggerMode, normalizeSoundEffects, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./model";
+import type { SoundDefaults, SoundLibrary, SoundSlot } from "../types";
 
 function soundWithVolume(id: string, volume: number): SoundSlot {
   return {
@@ -78,18 +78,20 @@ describe("model helpers", () => {
     expect(library.settings.noiseSuppressionAttenuationDb).toBe(100);
     expect(library.settings.monitorDeviceLabel).toBe("");
     expect(library.settings.microphoneDeviceLabel).toBe("");
-    expect(library.settings.defaultRetriggerMode).toBe("stop");
+    expect(library.settings.soundDefaults).toEqual({
+      volume: 1, fadeInMs: 0, fadeOutMs: 0, outputTarget: "both",
+      triggerMode: "tap", retriggerMode: "stop", loop: false, soloPlay: true
+    });
   });
 
-  it("keeps a valid default retrigger mode and falls back on garbage", () => {
+  it("migrates the legacy second-press default independently of existing sounds", () => {
     const base = { version: 1, activeBoardId: "a", boards: [{ id: "a", name: "A", color: "#fff", icon: "zap", createdAt: "", updatedAt: "", sounds: [{ ...soundWithVolume("s", 1), retriggerMode: "bogus" as SoundSlot["retriggerMode"] }] }] };
-    expect(normalizeLibrary({ ...base, settings: { defaultRetriggerMode: "overlap" } as SoundLibrary["settings"] }).settings.defaultRetriggerMode).toBe("overlap");
+    expect(normalizeLibrary({ ...base, settings: { defaultRetriggerMode: "overlap" } as unknown as SoundLibrary["settings"] }).settings.soundDefaults.retriggerMode).toBe("overlap");
     const normalized = normalizeLibrary({ ...base, settings: { defaultRetriggerMode: "nope" } as unknown as SoundLibrary["settings"] });
-    expect(normalized.settings.defaultRetriggerMode).toBe("stop");
+    expect(normalized.settings.soundDefaults.retriggerMode).toBe("stop");
     expect(normalized.boards[0].sounds[0].retriggerMode).toBe("restart");
     expect(normalizeRetriggerMode("stop")).toBe("stop");
     expect(normalizeRetriggerMode(undefined, "overlap")).toBe("overlap");
-    expect(retriggerModeLabel("stop")).toBe("Stop");
   });
 
   it("migrates missing mute flags and normalizes saved flags without changing volumes", () => {
@@ -275,7 +277,7 @@ describe("model helpers", () => {
       ext: ".mp3",
       mime: "audio/mpeg",
       size: 1234
-    }, 0, "both");
+    }, 0);
 
     expect(sound?.title).toBe("Airhorn");
     expect(sound?.outputTarget).toBe("both");
@@ -285,14 +287,47 @@ describe("model helpers", () => {
     expect(soundEffectsAreDefault(sound?.effects)).toBe(true);
   });
 
-  it("applies the requested default retrigger mode to imported sounds", () => {
+  it("uses saved playback defaults for imports and keeps an intentional 90% volume on reload", () => {
+    const defaults: SoundDefaults = {
+      volume: 0.9, fadeInMs: 180, fadeOutMs: 350, outputTarget: "monitor",
+      triggerMode: "hold", retriggerMode: "overlap", loop: true, soloPlay: false
+    };
     const result = { ok: true, id: "sound-2", title: "Laugh", sourcePath: "", mediaPath: "/m/sound-2.mp3", storedName: "sound-2.mp3", ext: ".mp3", mime: "audio/mpeg", size: 10 };
-    expect(soundFromImport(result, 0, "both", "overlap")?.retriggerMode).toBe("overlap");
-    expect(soundFromImport(result, 0, "both", "nope" as SoundSlot["retriggerMode"])?.retriggerMode).toBe("stop");
+    const library = normalizeLibrary({ version: 1, activeBoardId: "", boards: [], settings: { soundDefaults: defaults } as SoundLibrary["settings"] });
+    const sound = soundFromImport(result, 0, library.settings.soundDefaults)!;
+    expect(sound).toMatchObject(defaults);
+    library.boards[0].sounds.push(sound);
+    const reloaded = normalizeLibrary(JSON.parse(JSON.stringify(library)));
+    expect(reloaded.settings.soundDefaults).toEqual(defaults);
+    expect(reloaded.boards[0].sounds[0]).toMatchObject(defaults);
+  });
+
+  it("validates saved defaults without copying unrelated fields to new sounds", () => {
+    const soundDefaults = { volume: 2, fadeInMs: -5, fadeOutMs: Infinity, outputTarget: "bad", loop: "false", soloPlay: false, id: "other" };
+    const library = normalizeLibrary({ version: 1, activeBoardId: "", boards: [], settings: { soundDefaults } as unknown as SoundLibrary["settings"] });
+    expect(library.settings.soundDefaults).toEqual({
+      volume: 1, fadeInMs: 0, fadeOutMs: 0, outputTarget: "both",
+      triggerMode: "tap", retriggerMode: "stop", loop: false, soloPlay: false
+    });
+  });
+
+  it("applies just one default across boards and preserves unchanged sounds", () => {
+    const library = normalizeLibrary({ version: 1, activeBoardId: "", boards: [], settings: {} as SoundLibrary["settings"] });
+    library.settings.soundDefaults.fadeInMs = 250;
+    const first = { ...soundWithVolume("one", 0.25), loop: true, hotkey: "F1" };
+    const second = { ...soundWithVolume("two", 0.8), fadeOutMs: 800 };
+    const matching = { ...soundWithVolume("three", 1), fadeInMs: 250 };
+    library.boards = [[first, matching], [second], [matching]].map((sounds, i) => ({ ...library.boards[0], id: String(i), sounds }));
+    const updated = applySoundDefault(library, "fadeInMs");
+    for (const [index, original] of [first, second].entries()) {
+      expect(updated.boards[index].sounds[0]).toEqual({ ...original, fadeInMs: 250, updatedAt: expect.any(String) });
+    }
+    expect(updated.boards[0].sounds[1]).toEqual(matching);
+    expect(updated.boards[2]).toEqual(library.boards[2]);
   });
 
   it("rejects invalid media import results", () => {
-    expect(soundFromImport({ ok: false, sourcePath: "" }, 0, "both")).toBeNull();
+    expect(soundFromImport({ ok: false, sourcePath: "" }, 0)).toBeNull();
     expect(soundFromImport({
       ok: true,
       id: "sound-1",
@@ -301,7 +336,7 @@ describe("model helpers", () => {
       ext: ".mp3",
       mime: "audio/mpeg",
       size: 1234
-    }, 0, "both")).toBeNull();
+    }, 0)).toBeNull();
     // size 0 is treated as invalid because the import guard rejects falsy sizes.
     expect(soundFromImport({
       ok: true,
@@ -312,7 +347,7 @@ describe("model helpers", () => {
       ext: ".mp3",
       mime: "audio/mpeg",
       size: 0
-    }, 0, "both")).toBeNull();
+    }, 0)).toBeNull();
   });
 
   it("normalizes sound effect defaults and clamps invalid values", () => {

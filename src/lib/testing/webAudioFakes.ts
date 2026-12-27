@@ -1,3 +1,4 @@
+import { DEFAULT_SOUND_SETTINGS } from "../model";
 import { NOISE_SUPPRESSION_UNLIMITED_DB } from "../noiseSuppressionModels";
 // Shared Web Audio fakes and fixtures for AudioEngine tests. Extracted from
 // audioEngine.test.ts so multiple test files can drive the engine without a
@@ -388,7 +389,7 @@ const baseSettings: AudioSettings = {
   cycleBoardsHotkey: "",
   hotkeysEnabled: true,
   toggleHotkeysHotkey: "",
-  defaultRetriggerMode: "restart"
+  soundDefaults: { ...DEFAULT_SOUND_SETTINGS, retriggerMode: "restart" }
 };
 
 export function makeAudioSettings(patch: Partial<AudioSettings> = {}): AudioSettings {

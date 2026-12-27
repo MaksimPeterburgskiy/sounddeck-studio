@@ -28,7 +28,6 @@ import {
   Radio,
   RefreshCcw,
   RefreshCw,
-  Repeat,
   RotateCcw,
   Save,
   Scissors,
@@ -40,7 +39,6 @@ import {
   Trash2,
   Upload,
   Volume2,
-  VolumeX,
   X,
   Zap
 } from "lucide-react";
@@ -58,7 +56,7 @@ import type { ControlPlaybackResult, ControlPlaybackVoice, ControlSettingsPatch,
 import type { AudioDeviceStatus, MicrophoneProcessingStatus, ProcessedMicLease } from "./lib/audioEngine";
 import { findVirtualAudioCandidates, getDefaultDeviceLabel, isSelectableMediaDevice, normalizeMonitorDeviceId, normalizeSelectableDeviceId, vbCableCaptureName } from "./lib/devices";
 import type { VirtualAudioCandidate } from "./lib/devices";
-import { acceleratorLooksReserved, formatBytes, formatDuration, getDefaultSoundEffects, makeBoard, nextBoard, normalizeLibrary, normalizeSoundEffects, now, RETRIGGER_MODES, retriggerModeLabel, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./lib/model";
+import { acceleratorLooksReserved, applySoundDefault, formatBytes, formatDuration, getDefaultSoundEffects, makeBoard, nextBoard, normalizeLibrary, normalizeSoundEffects, now, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./lib/model";
 import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, getHotkeyBindings, orderTokens, sameHotkeyBindings, shouldRetryHotkeys } from "./lib/hotkeys";
 import { addSparePadRow, FULL_GRID_PADS, keepPadRows, mountedPads, padAnchorAt, padAnchorTop, padIndexAt, padPosition, padRowCount, samePadLayout, sparePadRows, visiblePadRows } from "./lib/padGrid";
 import type { PadLayout, PadRows } from "./lib/padGrid";
@@ -72,7 +70,8 @@ import { dismissPluginUpdate, isPluginUpdateDismissed, pluginInstallError } from
 import { TitleBar } from "./titleBar";
 import { deleteUnusedMedia, replaceMedia } from "./lib/replaceMedia";
 import { cancelTopLevelDrag } from "./lib/drop";
-import type { AppCapabilities, AudioSettings, CorsairState, HotkeyBinding, HotkeyResult, MediaImportResult, MicChainEntry, MicEqBand, MicFilter, RetriggerMode, SoundBoard, SoundDeckPlatform, SoundEffects, SoundLibrary, SoundSlot, StartupSettings, StreamDeckStatus, UpdateChannel, UpdateChannelState, UpdateStatus, VirtualBackend } from "./types";
+import type { AppCapabilities, AudioSettings, CorsairState, HotkeyBinding, HotkeyResult, MediaImportResult, MicChainEntry, MicEqBand, MicFilter, SoundBoard, SoundDefaults, SoundDeckPlatform, SoundEffects, SoundLibrary, SoundSlot, StartupSettings, StreamDeckStatus, UpdateChannel, UpdateChannelState, UpdateStatus, VirtualBackend } from "./types";
+import { SoundPlaybackFields, VolumeControl } from "./soundPlaybackFields";
 import { SettingsCard, SettingsNotice, SettingsRow, SettingsRowList, Switch } from "./settingsControls";
 import { DirectMicPicker, WindowsAudioSettings, EchoReference, openMicSettings, type WindowsRoute } from "./windowsAudioSettings";
 import { applyWindowsAudioState, isDirectMic, managedBackendForPlatform, windowsCableCandidate } from "./lib/windowsAudio";
@@ -858,10 +857,10 @@ function App() {
   function addImportedSounds(results: MediaImportResult[]) {
     if (!activeBoard) return;
     const successful = results.filter((result) => result.ok);
-    const defaultRetriggerMode = library?.settings.defaultRetriggerMode ?? "stop";
+    const defaults = libraryRef.current?.settings.soundDefaults;
     // A URL batch adds sounds one job at a time, so count from the live board.
     const soundCount = libraryRef.current?.boards.find((board) => board.id === activeBoard.id)?.sounds.length ?? 0;
-    const imported = successful.map((result, index) => soundFromImport(result, soundCount + index, "both", defaultRetriggerMode)).filter(Boolean) as SoundSlot[];
+    const imported = successful.map((result, index) => soundFromImport(result, soundCount + index, defaults)).filter(Boolean) as SoundSlot[];
     if (!imported.length) return;
     updateLibrary((current) => ({
       ...current,
@@ -1317,32 +1316,19 @@ function App() {
     }
   } : null;
 
-  function applyRetriggerModeToAllSounds(mode: RetriggerMode) {
+  function applyToCurrentSounds(key: keyof SoundDefaults) {
     if (!library) return;
-    const total = library.boards.reduce((count, board) => count + board.sounds.length, 0);
-    if (!total) {
-      setMessage("No sounds to update");
-      return;
+    if (key === "volume" && playingIds.length) {
+      const volume = library.settings.soundDefaults.volume;
+      for (const board of library.boards) {
+        for (const sound of board.sounds) {
+          if (sound.volume !== volume && engineRef.current?.isPlaying(sound.id)) engineRef.current.setSoundVolume(sound.id, volume);
+        }
+      }
     }
-    const label = retriggerModeLabel(mode);
-    const confirmed = window.confirm(
-      `Set “On second press” to “${label}” for ${total} sound${total === 1 ? "" : "s"}?\n\n` +
-      "This replaces individual settings on every board."
-    );
-    if (!confirmed) return;
-    const timestamp = now();
-    updateLibrary((current) => ({
-      ...current,
-      boards: current.boards.map((board) => {
-        if (board.sounds.every((sound) => sound.retriggerMode === mode)) return board;
-        return {
-          ...board,
-          updatedAt: timestamp,
-          sounds: board.sounds.map((sound) => sound.retriggerMode === mode ? sound : { ...sound, retriggerMode: mode, updatedAt: timestamp })
-        };
-      })
-    }));
-    setMessage(`Updated ${total} sound${total === 1 ? "" : "s"}`);
+    updateLibrary((current) => applySoundDefault(current, key));
+    const total = library.boards.reduce((count, board) => count + board.sounds.length, 0);
+    setMessage(`Applied to ${total} sound${total === 1 ? "" : "s"}`);
   }
 
   async function changeUpdateChannel(channel: UpdateChannel) {
@@ -1615,7 +1601,8 @@ function App() {
             capabilities={capabilities}
             updateChannel={updateChannel}
             onChangeSettings={changeSettings}
-            onApplyRetriggerToAll={applyRetriggerModeToAllSounds}
+            outputLabels={soundOutputs}
+            onApplyDefault={applyToCurrentSounds}
             onChangeStartup={(enabled, hideOnStartup) => void updateRunAtStartup(enabled, hideOnStartup)}
             onChangeUpdateChannel={(channel) => void changeUpdateChannel(channel)}
           />
@@ -1641,7 +1628,7 @@ function App() {
             preferredMicrophoneLabel={recorderMicrophoneLabel}
             onNotice={setMessage}
             onImport={async (result) => {
-              const sound = soundFromImport(result, activeBoard.sounds.length, "both", library.settings.defaultRetriggerMode);
+              const sound = soundFromImport(result, activeBoard.sounds.length, libraryRef.current?.settings.soundDefaults);
               if (!sound) return;
               updateLibrary((current) => ({
                 ...current,
@@ -2494,49 +2481,6 @@ function Playhead({ engine, soundId, duration, active }: { engine: AudioEngine |
   return <div className="playhead" ref={lineRef} />;
 }
 
-function VolumeControl({ label, value, muted, disabled, onChange, onToggleMute, muteTarget = label }: {
-  label: string;
-  value: number;
-  muted?: boolean;
-  disabled?: boolean;
-  onChange: (value: number) => void;
-  onToggleMute?: () => void;
-  muteTarget?: string;
-}) {
-  return (
-    <div className={`volumeRow${onToggleMute ? " volumeRowWithMute" : ""}`}>
-      {onToggleMute && (
-        <button type="button" className="settingsButton" aria-label={`Mute ${muteTarget}`} title={`${muted ? "Unmute" : "Mute"} ${muteTarget}`} aria-pressed={muted} disabled={disabled} onClick={onToggleMute}>
-          {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
-        </button>
-      )}
-      <input type="range" aria-label={label} min="0" max="1" step="0.01" disabled={disabled} value={value} onChange={(event) => onChange(Number(event.target.value))} />
-      <input
-        type="number"
-        aria-label={`${label} percent`}
-        min="0"
-        max="100"
-        disabled={disabled}
-        value={Math.round(value * 100)}
-        onChange={(event) => {
-          const percent = Number(event.target.value);
-          if (Number.isFinite(percent)) onChange(Math.min(100, Math.max(0, percent)) / 100);
-        }}
-      />
-      <span className="volumeUnit">%</span>
-    </div>
-  );
-}
-
-function VolumeField({ label, value, onChange }: { label: string; value: number; onChange: (value: number) => void }) {
-  return (
-    <label className="volumeField">
-      {label}
-      <VolumeControl label={label} value={value} onChange={onChange} />
-    </label>
-  );
-}
-
 function SoundEditor({ sound, outputLabels, hotkeyTapFallback, onChange, onClose }: {
   sound: SoundSlot;
   outputLabels: Record<SoundSlot["outputTarget"], string>;
@@ -2587,20 +2531,7 @@ function SoundEditor({ sound, outputLabels, hotkeyTapFallback, onChange, onClose
           />
         </div>
       </div>
-      <VolumeField label="Volume" value={sound.volume} onChange={(volume) => onChange({ volume })} />
-      <label>Fade in (ms)<input type="number" min="0" value={sound.fadeInMs} onChange={(event) => onChange({ fadeInMs: Number(event.target.value) })} /></label>
-      <label>Fade out (ms)<input type="number" min="0" value={sound.fadeOutMs} onChange={(event) => onChange({ fadeOutMs: Number(event.target.value) })} /></label>
-      <label>Play through
-        <select value={sound.outputTarget} onChange={(event) => onChange({ outputTarget: event.target.value as SoundSlot["outputTarget"] })}>
-          <option value="both">{outputLabels.both}</option>
-          <option value="monitor">{outputLabels.monitor}</option>
-          <option value="virtual">{outputLabels.virtual}</option>
-        </select>
-      </label>
-      <label>Playback mode<select value={sound.triggerMode} onChange={(event) => onChange({ triggerMode: event.target.value as SoundSlot["triggerMode"] })}><option value="tap">Tap to play</option><option value="hold">Hold to play</option></select></label>
-      <label>On second press<select disabled={sound.triggerMode === "hold"} value={sound.retriggerMode} onChange={(event) => onChange({ retriggerMode: event.target.value as SoundSlot["retriggerMode"] })}>{RETRIGGER_MODES.map((mode) => <option key={mode.value} value={mode.value}>{mode.label}</option>)}</select></label>
-      <label className="check"><input type="checkbox" checked={sound.loop} onChange={(event) => onChange({ loop: event.target.checked })} /> Loop</label>
-      <label className="check"><input type="checkbox" checked={sound.soloPlay} onChange={(event) => onChange({ soloPlay: event.target.checked })} /> Stop other sounds when this plays</label>
+      <SoundPlaybackFields value={sound} outputLabels={outputLabels} onChange={onChange} />
       <div className="inspectorField">
         <span>Hotkey</span>
         <HotkeyCapture action={sound.title} value={sound.hotkey} placeholder="Assign hotkey" onChange={(hotkey) => onChange({ hotkey })} />
@@ -3359,7 +3290,7 @@ function ExternalControlSettings() {
   );
 }
 
-function SettingsPanel({ windowsRoute, settings, soundCount, startupSettings, startupUpdateStatus, capabilities, updateChannel, onChangeSettings, onApplyRetriggerToAll, onChangeStartup, onChangeUpdateChannel }: {
+function SettingsPanel({ windowsRoute, settings, soundCount, startupSettings, startupUpdateStatus, capabilities, updateChannel, onChangeSettings, outputLabels, onApplyDefault, onChangeStartup, onChangeUpdateChannel }: {
   windowsRoute: WindowsRoute | null;
   settings: SoundLibrary["settings"];
   soundCount: number;
@@ -3368,7 +3299,8 @@ function SettingsPanel({ windowsRoute, settings, soundCount, startupSettings, st
   capabilities: AppCapabilities | null;
   updateChannel: UpdateChannelState | null;
   onChangeSettings: (patch: Partial<SoundLibrary["settings"]>) => void;
-  onApplyRetriggerToAll: (mode: RetriggerMode) => void;
+  outputLabels: Record<SoundSlot["outputTarget"], string>;
+  onApplyDefault: (key: keyof SoundDefaults) => void;
   onChangeStartup: (enabled: boolean, hideOnStartup?: boolean) => void;
   onChangeUpdateChannel: (channel: UpdateChannel) => void;
 }) {
@@ -3378,7 +3310,6 @@ function SettingsPanel({ windowsRoute, settings, soundCount, startupSettings, st
   const hideOnStartup = startupSettings.hideOnStartup ?? true;
   const startupNeedsApproval = startupSettings.status === "requires-approval" || startupSettings.status === "not-approved";
   const hiddenStartupDisabled = disabled || startupNeedsApproval;
-  const retriggerMode = settings.defaultRetriggerMode;
   const startupCopy = !startupSupported
     ? startupSettings.reason === "portable-build"
       ? "Install SoundDeck to open it at sign-in."
@@ -3393,29 +3324,13 @@ function SettingsPanel({ windowsRoute, settings, soundCount, startupSettings, st
       : undefined;
   return (
     <div className="settingsPanel">
-      <SettingsCard title="Defaults for new sounds">
-        <SettingsRow
-          icon={<Repeat size={16} />}
-          title="On second press"
-        >
-          <select
-            className="settingsSelect"
-            aria-label="On second press"
-            value={retriggerMode}
-            onChange={(event) => onChangeSettings({ defaultRetriggerMode: event.target.value as RetriggerMode })}
-          >
-            {RETRIGGER_MODES.map((mode) => <option key={mode.value} value={mode.value}>{mode.label}</option>)}
-          </select>
-          <button
-            type="button"
-            className="settingsButton"
-            disabled={!soundCount}
-            title={soundCount ? "Apply to every sound on every board" : "No sounds to update"}
-            onClick={() => onApplyRetriggerToAll(retriggerMode)}
-          >
-            Apply to all sounds
-          </button>
-        </SettingsRow>
+      <SettingsCard id="sound-defaults" title="Defaults for new sounds" description="New imports and recordings use these settings. Each button updates one setting across all boards.">
+        <SoundPlaybackFields
+          value={settings.soundDefaults}
+          outputLabels={outputLabels}
+          onChange={(patch) => onChangeSettings({ soundDefaults: { ...settings.soundDefaults, ...patch } })}
+          bulk={{ soundCount, onApply: onApplyDefault }}
+        />
       </SettingsCard>
 
       {windowsRoute && <WindowsAudioSettings route={windowsRoute} />}
