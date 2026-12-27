@@ -1279,6 +1279,88 @@ describe("AudioEngine preview lifecycle", () => {
     await engine.dispose();
   });
 
+  it("can pause a pending preview at the requested offset while the monitor resumes", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const resume = deferred<void>();
+    monitorContext().resume.mockReturnValueOnce(resume.promise);
+
+    const pending = engine.previewPlay(makeSound(), 0.75, 1);
+    expect(engine.isPreviewing()).toBe(true);
+    await waitForMockCalls(monitorContext().resume, 1);
+    expect(engine.isPreviewing()).toBe(true);
+    engine.previewPause();
+    expect(engine.isPreviewing()).toBe(false);
+    expect(engine.getPreviewPosition()).toBe(0.75);
+    resume.resolve();
+    await pending;
+
+    expect(monitorContext().bufferSources).toHaveLength(0);
+    expect(monitorContext().state).toBe("suspended");
+    await engine.dispose();
+  });
+
+  it("starts with edits made to the preview while it loads", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const sound = makeSound({ volume: 1 });
+    const pending = engine.previewPlay(sound, 0, 1);
+    engine.setSoundEffects(sound.id, normalizeSoundEffects({ pitchEnabled: true, pitchSemitones: 12 }));
+    engine.setSoundVolume(sound.id, 0.4);
+    engine.setSoundEffects("other", undefined);
+    await pending;
+
+    const monitor = monitorContext();
+    expect(monitor.bufferSources[0].detune.value).toBe(1200);
+    expect(monitor.gains.find((gain) => gain.connections.includes(monitor.gains[1]))?.gain.value).toBe(0.4);
+    expect(sound.volume).toBe(1);
+    await engine.dispose();
+  });
+
+  it.each(["decode", "resume"])("clears a failed %s and allows a preview retry", async (stage) => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const failure = new Error(stage);
+    if (stage === "decode") decodeContext().decodeAudioData.mockRejectedValueOnce(failure);
+    else monitorContext().resume.mockRejectedValueOnce(failure);
+
+    await expect(engine.previewPlay(makeSound(), 0, 1)).rejects.toBe(failure);
+    expect(engine.isPreviewing()).toBe(false);
+    await engine.previewPlay(makeSound(), 0, 1);
+    expect(monitorContext().bufferSources).toHaveLength(1);
+    engine.previewPause();
+    expect(monitorContext().state).toBe("suspended");
+    await engine.dispose();
+  });
+
+  it("ignores a late failure from the previous sound while a new preview is loading", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const first = deferred<ArrayBuffer>();
+    const second = deferred<ArrayBuffer>();
+    vi.mocked(window.sounddeck.readMedia).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+
+    const stale = engine.previewPlay(makeSound(), 0, 1);
+    const current = engine.previewPlay(makeSound({ id: "next", mediaPath: "next.wav" }), 1, 1);
+    first.reject(new Error("missing"));
+    await stale;
+    expect(engine.isPreviewing()).toBe(true);
+    expect(engine.getPreviewPosition()).toBe(1);
+    second.resolve(new ArrayBuffer(8));
+    await current;
+    expect(monitorContext().bufferSources[0].start).toHaveBeenCalledWith(0, 1, 1);
+    await engine.dispose();
+  });
+
+  it("replaces the playing source when seeking into a new trim range", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    await engine.previewPlay(makeSound(), 0, 1);
+    const seek = engine.previewSeek(makeSound({ trimStartSec: 1, trimEndSec: 1.5 }), 1.25, true, 1);
+    expect(engine.getPreviewPosition()).toBe(1.25);
+    await seek;
+
+    const [old, current] = monitorContext().bufferSources;
+    expect(old.stop).toHaveBeenCalledOnce();
+    expect(current.start).toHaveBeenCalledWith(0, 1.25, 0.25);
+    await engine.dispose();
+  });
+
   it("cancels a preview start that resolves after the preview was stopped", async () => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     const media = deferred<ArrayBuffer>();

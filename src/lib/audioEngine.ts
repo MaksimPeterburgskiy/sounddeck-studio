@@ -122,6 +122,7 @@ export class AudioEngine {
   private active = new Map<string, ActiveVoice[]>();
   private tails = new Map<string, ActiveVoice[]>();
   private previewVoice: PreviewVoice | null = null;
+  private pendingPreview: SoundSlot | null = null;
   private previewOffset = 0;
   private previewGeneration = 0;
   private micStream?: MediaStream;
@@ -392,6 +393,7 @@ export class AudioEngine {
 
   /** Apply a new per-sound volume to any currently playing voices of that sound. */
   setSoundVolume(soundId: string, volume: number) {
+    if (this.pendingPreview?.id === soundId) this.pendingPreview.volume = volume;
     for (const voice of this.active.get(soundId) || []) {
       for (const gain of voice.gains) this.setGainVolume(gain, volume);
     }
@@ -403,6 +405,7 @@ export class AudioEngine {
   /** Apply new per-sound effects to any currently playing voices and preview audio. */
   setSoundEffects(soundId: string, effects: SoundEffects | undefined) {
     const normalized = normalizeSoundEffects(effects);
+    if (this.pendingPreview?.id === soundId) this.pendingPreview.effects = normalized;
     const voices = this.active.get(soundId) || [];
     for (const voice of voices) {
       const currentElapsed = this.voiceElapsed(voice);
@@ -443,16 +446,26 @@ export class AudioEngine {
     // newer previewPlay) that happens while we await below cancels this stale start.
     this.stopPreviewSources();
     const generation = this.previewGeneration;
-    const buffer = await this.preload(sound);
-    if (generation !== this.previewGeneration || this.disposed) return;
-    let started = false;
+    // Keep live edits made during decode or resume without mutating the library slot.
+    const pending = { ...sound };
+    this.pendingPreview = pending;
+    this.previewOffset = fromSec;
+    let releaseOnExit = false;
     try {
+      const buffer = await this.preload(sound);
+      if (generation !== this.previewGeneration || this.disposed) return;
+      releaseOnExit = true;
       await this.retainOutput(this.monitorContext);
       if (generation !== this.previewGeneration || this.disposed) return;
-      this.startPreview(sound, buffer, fromSec, rate);
-      started = true;
+      this.startPreview(pending, buffer, fromSec, rate);
+      releaseOnExit = false; // The voice now owns the output.
+      return buffer;
+    } catch (error) {
+      // A cancelled start must not report a failure for its replacement.
+      if (generation === this.previewGeneration) throw error;
     } finally {
-      if (!started) this.releaseOutput(this.monitorContext);
+      if (generation === this.previewGeneration) this.pendingPreview = null;
+      if (releaseOnExit) this.releaseOutput(this.monitorContext);
     }
   }
 
@@ -502,7 +515,7 @@ export class AudioEngine {
 
   async previewRestart(sound: SoundSlot, rate: number) {
     const trimStart = Math.min(Math.max(0, sound.trimStartSec ?? 0), sound.duration ?? Infinity);
-    await this.previewPlay(sound, trimStart, rate);
+    return this.previewPlay(sound, trimStart, rate);
   }
 
   async previewSeek(sound: SoundSlot, sec: number, isPlaying: boolean, rate: number) {
@@ -528,11 +541,12 @@ export class AudioEngine {
   }
 
   isPreviewing() {
-    return this.previewVoice !== null;
+    return this.pendingPreview !== null || this.previewVoice !== null;
   }
 
   private stopPreviewSources() {
     this.previewGeneration += 1;
+    this.pendingPreview = null;
     const voice = this.previewVoice;
     this.previewVoice = null;
     if (!voice) return;
