@@ -24,6 +24,7 @@ const { shouldDetachProcessTree, terminateProcessTree } = require("./processTree
 const { ytDlpRuntimeOptions } = require("./ytDlpRuntime.cjs");
 const { createMacTrayTemplateImage, MAC_TRAY_ICON_FILENAME } = require("./trayIcon.cjs");
 const { createShutdownLifecycle, registerWindowShutdown } = require("./shutdownLifecycle.cjs");
+const { saveSessionAudio } = require("./sessionEndSave.cjs");
 const { createUpdateInstallLifecycle } = require("./updateInstallLifecycle.cjs");
 const { createDirectMic } = require("./directMic.cjs");
 const { createWindowsAudio } = require("./windowsAudio.cjs");
@@ -154,6 +155,7 @@ function resetControlRenderer(restoreMic = false) {
   corsairPressTracker.setSuspended(false);
   controlRendererReady = false;
   controlRendererToken = null;
+  pendingSessionAudio = undefined;
   controlRenderer.cancelPending();
   externalControl.setDocument(null);
   cableCaptureDemandSupervisor.setEndpoint(null);
@@ -944,8 +946,12 @@ async function createWindow() {
   // Electron skips app-level quit events during Windows shutdown and logout.
   // Ask early, while Windows is still querying applications. A session end
   // cannot be delayed, and a normal close may only hide the window.
-  window.on("query-session-end", requestLibraryFlush);
-  window.on("session-end", requestLibraryFlush);
+  const flushSession = () => {
+    requestLibraryFlush();
+    if (saveSessionAudio(libraryFile(), pendingSessionAudio, lastLibrarySave)) pendingSessionAudio = undefined;
+  };
+  window.on("query-session-end", flushSession);
+  window.on("session-end", flushSession);
   registerWindowShutdown(window, shutdownLifecycle);
   window.on("close", (event) => {
     requestLibraryFlush();
@@ -1227,6 +1233,7 @@ function requestLibraryFlush() {
 
 let startupSnapshot = {};
 let lastLibrarySave;
+let pendingSessionAudio;
 
 // Both startup readers enter the disk queue. They can reuse a parse only
 // within the same save barrier and while the file on disk is unchanged.
@@ -1260,6 +1267,7 @@ handleTrustedIpc("library:save", (_event, library, token) => {
   if (!owner && (!token || token !== quittingDocument)) return { ok: false };
   if (owner) externalControl.updateLibrary(library, owner);
   startupSnapshot = undefined;
+  pendingSessionAudio = undefined;
   const saving = librarySaveQueue.save(library);
   lastLibrarySave = saving;
   return saving.finally(() => { if (lastLibrarySave === saving) lastLibrarySave = undefined; });
@@ -1563,7 +1571,9 @@ handleTrustedIpc("control:ready", (_event, token) => {
 });
 handleTrustedIpc("control:audio", (_event, settings, token) => {
   const owner = token && externalControl.beginUpdate(token);
-  return { ok: Boolean(owner && externalControl.updateAudio(settings, owner)) };
+  const ok = Boolean(owner && externalControl.updateAudio(settings, owner));
+  if (ok && process.platform === "win32") pendingSessionAudio = settings;
+  return { ok };
 });
 handleTrustedIpc("control:state", (_event, state, token) => {
   const owner = token && externalControl.beginUpdate(token);
