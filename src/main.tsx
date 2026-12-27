@@ -45,6 +45,7 @@ import {
   Zap
 } from "lucide-react";
 import { NOISE_SUPPRESSION_LIMIT_STOPS, NOISE_SUPPRESSION_MODELS, NOISE_SUPPRESSION_UNLIMITED_DB, formatNoiseSuppressionLimit, noiseSuppressionSummary } from "./lib/noiseSuppressionModels";
+import { analyzeImport } from "./lib/importAnalysis";
 import { createAudioControlQueue, persistControlLibrary } from "./lib/audioControlQueue";
 import { AudioEngine, disabledMicrophoneProcessingStatus } from "./lib/audioEngine";
 import { CONTROL_DEFAULT_PORT } from "./lib/controlProtocol";
@@ -812,9 +813,8 @@ function App() {
       ...current,
       boards: current.boards.map((board) => board.id === activeBoard.id ? { ...board, sounds: [...board.sounds, ...imported], updatedAt: now() } : board)
     }));
-    for (const sound of imported) {
-      engineRef.current?.preload(sound).then((buffer) => updateSound(sound.id, { duration: buffer.duration, waveform: makeWaveform(buffer) })).catch(() => undefined);
-    }
+    const engine = engineRef.current;
+    if (engine) void analyzeImport(imported, (sound) => engine.preloadImport(sound, imported.length)).then(updateLibrary);
   }
 
   async function importFiles(files: File[]) {
