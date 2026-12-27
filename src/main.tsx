@@ -3956,7 +3956,11 @@ function HotkeyPanel({ library, results, corsairState, capabilities, onChangeSet
   onChangeSound: (id: string, patch: Partial<SoundSlot>) => void;
   onChangeBoard: (id: string, patch: Partial<SoundBoard>) => void;
 }) {
-  const allSounds = library.boards.flatMap((board) => board.sounds.map((sound) => ({ board, sound })));
+  const soundGroups = useMemo(() => library.boards.map((board) => ({
+    id: board.id,
+    items: board.sounds.map((sound) => ({ board, sound }))
+  })), [library.boards]);
+  const hasSounds = soundGroups.some((group) => group.items.length);
   const soundResults = useMemo(() => new Map(results.map((result) => [result.soundId, result])), [results]);
   const hasMacPermissionIssue = capabilities?.platform === "darwin" && results.some((result) => result.reason === "macos-input-monitoring-permission");
   const stopResult = results.find((candidate) => candidate.type === "stop-all");
@@ -4017,9 +4021,9 @@ function HotkeyPanel({ library, results, corsairState, capabilities, onChangeSet
         })}
       </SettingsCard>
 
-      <SettingsCard title="Play sounds" description={library.boards.length > 1 && allSounds.length > 0 && "You can reuse keys across boards. Only the active board responds."}>
+      <SettingsCard title="Play sounds" description={library.boards.length > 1 && hasSounds && "You can reuse keys across boards. Only the active board responds."}>
         <SettingsRowList
-          items={allSounds}
+          groups={soundGroups}
           renderRow={({ board, sound }, position) => {
             const issue = hotkeyIssue(soundResults.get(sound.id)) || (acceleratorLooksReserved(sound.hotkey) && "Your system may reserve this hotkey.");
             return (
@@ -4036,7 +4040,7 @@ function HotkeyPanel({ library, results, corsairState, capabilities, onChangeSet
             );
           }}
         />
-        {!allSounds.length && <div className="settingsEmpty">Add a sound to a board to assign it a hotkey.</div>}
+        {!hasSounds && <div className="settingsEmpty">Add a sound to a board to assign it a hotkey.</div>}
       </SettingsCard>
       </div>
     </div>

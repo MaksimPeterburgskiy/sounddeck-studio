@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { blockIsRendered } from "./rowBlocks";
+import { blockIsRendered, groupRows } from "./rowBlocks";
+
+it("keeps a sound in the same block when an earlier board grows, but updates its list position", () => {
+  const later = { id: "later", items: ["playing", "next"] };
+  const library = (count: number) => groupRows([{ id: "first", items: Array<string>(count).fill("clip") }, later]);
+  const before = library(24);
+  const after = library(54);
+
+  expect(after.blocks.at(-1)).toEqual({ key: before.blocks.at(-1)!.key, start: 54, rows: later.items });
+  expect(after.total).toBe(56);
+});
 
 const rendered = (count: number, near: number[], focused: number | null) =>
   Array.from({ length: count }, (_, block) => block).filter((block) => blockIsRendered(block, count, new Set(near), focused));
