@@ -232,6 +232,18 @@ describe("createUrlImporter", () => {
     expect(await job).toEqual([expect.objectContaining({ ok: false, canceled: true })]);
   });
 
+  it("stops helpers holding the pipes open after a detached downloader crashes", async () => {
+    const { importer, terminate } = setup((child) => {
+      child.stderr.emit("data", "downloader crashed\n");
+      child.emit("exit", 1);
+    }, { detached: true, stallLimits: { setupMs: 100 } });
+    const [result] = await importer.download(["https://example.com/a"], "job");
+    expect(result).toMatchObject({ ok: false, reason: expect.stringContaining("downloader crashed") });
+    expect(terminate).toHaveBeenCalledOnce();
+    await importer.drain();
+    expect(await fs.readdir(temp)).toEqual([]);
+  });
+
   it("cancels while a copy is still running and removes the copy afterwards", async () => {
     let finishCopy;
     const { importer } = setup(finishDownload, { fs: {
@@ -362,15 +374,45 @@ describe("createStallWatch", () => {
     vi.useFakeTimers();
     const onStall = vi.fn();
     const watch = createStallWatch(onStall);
-    watch.line(downloading(1024));
+    watch.line(downloading(65536));
     for (let attempt = 1; attempt <= 2; attempt++) {
       vi.advanceTimersByTime(20000);
       watch.line(`[download] Got error: Read timed out. Retrying (${attempt}/10)...`);
+      // A server ignoring Range can send the very same prefix on every retry.
+      watch.line("[download] Unable to resume");
+      watch.line("[download] Destination: clip.wav");
       watch.line(downloading(1024));
+      watch.line(downloading(65536));
     }
     expect(onStall).not.toHaveBeenCalled();
     vi.advanceTimersByTime(5000);
     expect(onStall).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets a slow restart catch up when the server cannot resume", () => {
+    vi.useFakeTimers();
+    const onStall = vi.fn();
+    const watch = createStallWatch(onStall);
+    watch.line(downloading(8192));
+    vi.advanceTimersByTime(20000);
+    watch.line("[download] Unable to resume");
+    for (let bytes = 1024; bytes <= 9216; bytes += 1024) {
+      watch.line(downloading(bytes));
+      vi.advanceTimersByTime(10000);
+    }
+    expect(onStall).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(35000);
+    expect(onStall).toHaveBeenCalledOnce();
+  });
+
+  it("watches the next feed item even if it stalls before its first byte", () => {
+    vi.useFakeTimers();
+    const onStall = vi.fn();
+    const watch = createStallWatch(onStall);
+    watch.line("sounddeck-progress finished 8192");
+    watch.line("[info] episode2: Downloading 1 format(s): wav");
+    vi.advanceTimersByTime(45000);
+    expect(onStall).toHaveBeenCalledOnce();
   });
 
   it("allows more time before a transfer starts and for a requested wait", () => {

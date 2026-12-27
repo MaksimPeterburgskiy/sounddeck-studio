@@ -31,21 +31,22 @@ const QUIT_RETRY_MS = 1000;
 // Marks a folder whose job is over, so the next launch need not wait for it
 // to look abandoned.
 const FINISHED_MARKER = ".finished";
-// Every live job either writes to its folder or is stopped as stalled well
-// within this time, including jobs owned by another running copy of the app.
+// Leave recent, unmarked folders alone in case another instance owns them.
 const ABANDONED_AFTER_MS = 60 * 60 * 1000;
 const SLEEP_DETECT_MS = 5000;
 
 // Calls onStall when yt-dlp's output shows no progress for too long.
 function createStallWatch(onStall, { setupMs = SETUP_STALL_MS, transferMs = TRANSFER_STALL_MS } = {}) {
   let limit = setupMs;
-  let lastProgress = "";
+  let furthestByte = 0;
+  let previousBytes = 0;
+  let remainingMs = 0;
   let finished = false;
   let timer;
-  const restart = (extraMs = 0) => {
+  let dueAt;
+  const restart = (delay = limit) => {
     clearTimeout(timer);
-    const delay = limit + extraMs;
-    const dueAt = Date.now() + delay;
+    dueAt = Date.now() + delay;
     timer = setTimeout(() => {
       // Firing late means the computer slept. Let yt-dlp reconnect first.
       if (Date.now() - dueAt > SLEEP_DETECT_MS) restart();
@@ -55,21 +56,41 @@ function createStallWatch(onStall, { setupMs = SETUP_STALL_MS, transferMs = TRAN
   restart();
   return {
     line(text) {
-      if (text.startsWith(PROGRESS_TAG)) {
-        if (text === lastProgress) return;
-        lastProgress = text;
-        finished = !text.includes(" downloading ");
-        limit = transferMs;
+      if (text.startsWith(`${PROGRESS_TAG} finished `)) {
         // Post-processing after a finished transfer reports no progress.
-        if (finished) clearTimeout(timer);
-        else restart();
+        finished = true;
+        furthestByte = 0;
+        previousBytes = 0;
+        clearTimeout(timer);
         return;
       }
-      // Reconnecting is not progress until it delivers new bytes.
-      if (finished || /\bRetrying\b/.test(text)) return;
-      if (/Downloading \d+ format\(s\)/.test(text)) limit = transferMs;
+      if (text.startsWith(`${PROGRESS_TAG} downloading `)) {
+        const bytes = Number(text.split(" ")[2]);
+        if (!Number.isFinite(bytes) || bytes === previousBytes) return;
+        finished = false;
+        limit = transferMs;
+        if (bytes > furthestByte) {
+          furthestByte = bytes;
+          restart();
+        } else if (bytes < previousBytes) {
+          // The server ignored Range. Don't give every replay of the same
+          // prefix another 45 s, but let a slow restart catch up while it
+          // keeps advancing. Preserve the time left when the replay began.
+          remainingMs = dueAt - Date.now();
+        } else {
+          restart(remainingMs);
+        }
+        previousBytes = bytes;
+        return;
+      }
+      if (/Downloading \d+ format\(s\)/.test(text)) {
+        // A single feed URL can start another transfer after a finished one.
+        finished = false;
+        limit = transferMs;
+      }
+      if (finished || furthestByte || /\bRetrying\b/.test(text)) return;
       // Some sites make yt-dlp wait before the transfer may start.
-      restart((Number(/Sleeping ([\d.]+) seconds/.exec(text)?.[1]) || 0) * 1000);
+      restart(limit + (Number(/Sleeping ([\d.]+) seconds/.exec(text)?.[1]) || 0) * 1000);
     },
     stop: () => clearTimeout(timer)
   };
@@ -212,7 +233,13 @@ function createUrlImporter({
         }));
         // Once stopped there is no output left to wait for, and another
         // process can keep the pipes open after yt-dlp itself is gone.
-        child.on("exit", () => { if (stopError || isShuttingDown()) finish(); });
+        child.on("exit", (code) => {
+          if (stopError || isShuttingDown()) return finish();
+          // After a crash a helper can still hold the output pipes open.
+          // The detached process group outlives its leader, so end it now
+          // and let close deliver the downloader's error.
+          if (detached && code !== 0) terminate(child);
+        });
         child.on("close", (code) => finish(() => {
           if (code === 0) {
             resolve();
@@ -330,11 +357,15 @@ function createUrlImporter({
         // The stall watch needs this output even if a user's yt-dlp config
         // turns it off.
         "--no-quiet", "--progress", "--newline",
+        // yt-dlp can grow its read buffer to 4 MiB. After a sudden slowdown,
+        // filling it can take longer than the stall timeout. Report each block
+        // so the watchdog knows how far the first attempt actually got.
+        "--no-resize-buffer", "--buffer-size", "32K", "--progress-delta", "0",
         "--progress-template", `download:${PROGRESS_TAG} %(progress.status)s %(progress.downloaded_bytes)s`,
         "--format", "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-        // The library keeps 80 characters of a title. Trimming here too keeps
-        // the longer staging path within the Windows path limit.
-        "--output", "%(title).180B.%(ext)s", "--trim-filenames", "80",
+        // Keep feed entries with the same truncated title separate. yt-dlp
+        // counts the five-digit directory and slash, plus 80 title characters.
+        "--output", "%(autonumber)05d/%(title).180B.%(ext)s", "--trim-filenames", "86",
         url
       ], { cwd: downloadDir, scratchDir, signal });
       const downloaded = (await listFilesRecursive(downloadDir)).filter(isAudioFile);

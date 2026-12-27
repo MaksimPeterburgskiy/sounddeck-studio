@@ -1733,7 +1733,15 @@ function UrlImportModal({ onClose, onImport }: { onClose: () => void; onImport: 
           <span role="status">{busy ? (currentJob ? `Importing ${currentJob} of ${jobs.length}` : "") : status}</span>
           {busy
             ? <button key="cancel" type="button" className="urlImportCancelAll" disabled={!cancelable.length} onClick={() => cancelJobs(cancelable)}><X size={16} /> Cancel all</button>
-            : <button key="import" type="submit" disabled={!parsedUrls.length}><Download size={16} /> Import</button>}
+            : <button
+                key="import"
+                type="submit"
+                disabled={!parsedUrls.length}
+                onClick={(event) => {
+                  // A fast cancel can put Import under the second click of a double-click.
+                  if (event.detail > 1) event.preventDefault();
+                }}
+              ><Download size={16} /> Import</button>}
         </div>
         {failures.length > 0 && (
           <div className="urlImportErrors" role="alert">
