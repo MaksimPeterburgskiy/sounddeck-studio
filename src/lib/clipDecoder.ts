@@ -119,6 +119,8 @@ export class ClipDecoder {
         if (bucket < buckets) sums[bucket] += Math.abs(data[frame]);
       }
     }
+    // A header-only WAV can report zero duration and yield no chunks without a timing error.
+    if (!position) throw new Error("This clip has no audio.");
     return sums.map((sum) => barHeight(sum / block));
   }
 
