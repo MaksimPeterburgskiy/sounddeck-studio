@@ -42,7 +42,7 @@ const BADGE_FONT = 20;
 const BADGE_GAP = 6;
 const MAX_CACHE_ENTRIES = 512;
 const MAX_CACHE_BYTES = 16 * 1024 * 1024;
-const cache = new Map<string, string>();
+const cache = new Map<string, { prefix: string; suffix: string }>();
 let cacheBytes = 0;
 
 function escapeXml(value: string): string {
@@ -79,6 +79,21 @@ function glyphColor(color: string): string {
   return luminance[0] * 0.2126 + luminance[1] * 0.7152 + luminance[2] * 0.0722 > 0.2 ? "#11181b" : "#ffffff";
 }
 
+function progressBar(playing: ControlPlaybackVoice | undefined, now: number): string {
+  if (!playing) return "";
+  const elapsed = Number.isFinite(now) ? Math.max(0, now - playing.startedAt) : 0;
+  const indeterminate = playing.loop || !Number.isFinite(playing.duration) || playing.duration <= 0;
+  // Quantize to rendered pixels and discrete loop frames, avoiding redundant image updates.
+  const progress = !indeterminate
+    ? Math.round(Math.min(1, elapsed / (playing.duration * 1000)) * BAR_WIDTH)
+    : 0;
+  const loopStep = indeterminate ? Math.floor(elapsed / 125) % 16 : 0;
+  const bar = `<rect data-progress-track="top" x="16" y="12" width="${BAR_WIDTH}" height="5" rx="2.5" fill="#071916" fill-opacity="0.85"/>${indeterminate
+    ? `<rect x="${16 + Math.round((BAR_WIDTH - 30) * (1 - Math.abs(loopStep / 8 - 1)))}" y="12" width="30" height="5" rx="2.5" fill="#62ffe7" data-progress="indeterminate"/>`
+    : `<rect x="16" y="12" width="${progress}" height="5" rx="2.5" fill="#62ffe7" data-progress="determinate" data-progress-pixels="${progress}"/>`}`;
+  return encodeURIComponent(bar);
+}
+
 /** Produces a 144px SVG. Titles remain separate so Stream Deck can override them. */
 export function keyImage(input: KeyImageInput): string {
   const color = safeColor(input.color);
@@ -95,20 +110,15 @@ export function keyImage(input: KeyImageInput): string {
   const titleHeight = Math.min(128, lines * lineHeight);
   const alignment = lines ? input.titleLayout?.titleAlignment ?? "bottom" : "bottom";
   const ring = input.playing || input.playingRing ? "playing" : input.active ? "active" : "idle";
-  const now = input.now ?? Date.now();
-  const elapsed = input.playing && Number.isFinite(now) ? Math.max(0, now - input.playing.startedAt) : 0;
-  const indeterminate = Boolean(input.playing && (input.playing.loop || !Number.isFinite(input.playing.duration) || input.playing.duration <= 0));
-  // Quantize to rendered pixels and discrete loop frames, avoiding redundant image updates.
-  const progress = input.playing && !indeterminate
-    ? Math.round(Math.min(1, elapsed / (input.playing.duration * 1000)) * BAR_WIDTH)
-    : 0;
-  const loopStep = indeterminate ? Math.floor(elapsed / 125) % 16 : 0;
-  const cacheKey = JSON.stringify([color, image, glyph, Boolean(input.playing), progress, indeterminate, loopStep, Boolean(input.dimmed), Boolean(input.warning), Boolean(input.active), input.icon, input.iconOn, input.badge, ring, titleHeight, alignment]);
+  // Only the progress bar changes between animation frames. Keep the encoded
+  // artwork and overlays in the same bounded cache across all pixel positions.
+  const bar = progressBar(input.playing, input.now ?? Date.now());
+  const cacheKey = JSON.stringify([color, image, glyph, Boolean(input.dimmed), Boolean(input.warning), Boolean(input.active), input.icon, input.iconOn, input.badge, ring, titleHeight, alignment]);
   const existing = cache.get(cacheKey);
   if (existing) {
     cache.delete(cacheKey);
     cache.set(cacheKey, existing);
-    return existing;
+    return existing.prefix + bar + existing.suffix;
   }
 
   const iconColor = input.iconOn ? DEFAULT_COLOR : "#8fa5a4";
@@ -145,23 +155,20 @@ export function keyImage(input: KeyImageInput): string {
   const badge = input.badge ? `<text data-badge="status" x="${Math.round(groupLeft + size + BADGE_GAP)}" y="${Math.round(centerY + BADGE_FONT * 0.36)}" fill="${input.iconOn ? "#ffffff" : "#8fa5a4"}" font-family="Arial, sans-serif" font-size="${BADGE_FONT}" font-weight="700">${escapeXml(input.badge)}</text>` : "";
   const shadeTop = Math.max(8, titleTop - 12);
   const shade = lines ? `<rect x="8" y="${shadeTop}" width="128" height="${Math.min(136, titleTop + titleHeight) - shadeTop}" rx="12" fill="url(#titleShade)"/>` : "";
-  const bar = input.playing
-    ? `<rect data-progress-track="top" x="16" y="12" width="${BAR_WIDTH}" height="5" rx="2.5" fill="#071916" fill-opacity="0.85"/>${indeterminate
-      ? `<rect x="${16 + Math.round((BAR_WIDTH - 30) * (1 - Math.abs(loopStep / 8 - 1)))}" y="12" width="30" height="5" rx="2.5" fill="#62ffe7" data-progress="indeterminate"/>`
-      : `<rect x="16" y="12" width="${progress}" height="5" rx="2.5" fill="#62ffe7" data-progress="determinate" data-progress-pixels="${progress}"/>`}`
-    : "";
   const warning = input.warning ? icon('warning="true"', keyIcons.warning, "#ffb020", "") : "";
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="144" height="144" viewBox="0 0 144 144"><defs><linearGradient id="titleShade" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity="0.8"/></linearGradient></defs><rect width="144" height="144" rx="18" fill="#11181b"/><rect data-pad="${input.icon ? "control" : "sound"}" x="8" y="8" width="128" height="128" rx="12" fill="${input.icon ? "#11181b" : color}"/>${content}${badge}${shade}<rect data-ring="${ring}" x="2.5" y="2.5" width="139" height="139" rx="16.5" fill="none" stroke="${ring === "playing" ? "#62ffe7" : ring === "active" ? "#ffffff" : "#283f3e"}" stroke-width="${ring === "playing" ? 4 : ring === "active" ? 3 : 1}"/>${bar}${input.dimmed ? '<rect width="144" height="144" rx="18" fill="#000000" fill-opacity="0.6" data-dimmed="true"/>' : ""}${warning}</svg>`;
-  const result = `data:image/svg+xml,${encodeURIComponent(svg)}`;
-  const bytes = (cacheKey.length + result.length) * 2;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="144" height="144" viewBox="0 0 144 144"><defs><linearGradient id="titleShade" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity="0.8"/></linearGradient></defs><rect width="144" height="144" rx="18" fill="#11181b"/><rect data-pad="${input.icon ? "control" : "sound"}" x="8" y="8" width="128" height="128" rx="12" fill="${input.icon ? "#11181b" : color}"/>${content}${badge}${shade}<rect data-ring="${ring}" x="2.5" y="2.5" width="139" height="139" rx="16.5" fill="none" stroke="${ring === "playing" ? "#62ffe7" : ring === "active" ? "#ffffff" : "#283f3e"}" stroke-width="${ring === "playing" ? 4 : ring === "active" ? 3 : 1}"/>`;
+  const overlays = `${input.dimmed ? '<rect width="144" height="144" rx="18" fill="#000000" fill-opacity="0.6" data-dimmed="true"/>' : ""}${warning}</svg>`;
+  const prefix = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+  const suffix = encodeURIComponent(overlays);
+  const bytes = (cacheKey.length + prefix.length + suffix.length) * 2;
   if (bytes <= MAX_CACHE_BYTES) {
-    cache.set(cacheKey, result);
+    cache.set(cacheKey, { prefix, suffix });
     cacheBytes += bytes;
     while (cache.size > MAX_CACHE_ENTRIES || cacheBytes > MAX_CACHE_BYTES) {
       const oldest = cache.entries().next().value!;
-      cacheBytes -= (oldest[0].length + oldest[1].length) * 2;
+      cacheBytes -= (oldest[0].length + oldest[1].prefix.length + oldest[1].suffix.length) * 2;
       cache.delete(oldest[0]);
     }
   }
-  return result;
+  return prefix + bar + suffix;
 }
