@@ -594,6 +594,70 @@ describe("external control protocol and dispatch", () => {
     expect(onCommand).not.toHaveBeenCalled();
   });
 
+  it("publishes the first empty library only once", async () => {
+    await create({}, true, false);
+    const connection = await session();
+    bridge.updateLibrary({ boards: [] });
+    bridge.updateLibrary({ boards: [] });
+    connection.send({ type: "command", id: "read", command: "library.get", args: {} });
+    expect(await connection.next()).toMatchObject({ event: "library.changed", data: { boards: [] } });
+    expect(await connection.next()).toMatchObject({ type: "result", id: "read" });
+  });
+
+  it("reports image replacements, removals and additions but ignores rebuilt equal strings", async () => {
+    await create();
+    const connection = await session();
+    const summary = bridge.getSnapshot().library;
+    const replacement = "data:image/png;base64,aWNvbmU=";
+    // Keep hasImage true even when the image is no longer fetchable.
+    for (const [image, changed, expected] of [
+      [Buffer.from(icon).toString(), false, icon],
+      [replacement, true, replacement],
+      ["invalid", true, null],
+      [icon, true, icon]
+    ]) {
+      const next = structuredClone(library);
+      next.boards[0].sounds[0].image = image;
+      bridge.updateLibrary(next);
+      connection.send({ type: "command", id: "read", command: "sound.image", args: { soundId: "sound-new" } });
+      if (changed) expect(await connection.next()).toEqual({ type: "event", event: "library.changed", data: summary });
+      expect(await connection.next()).toMatchObject({ id: "read", ok: true, data: { image: expected } });
+    }
+  });
+
+  it("reports a change in image order even when the summary and final images match", async () => {
+    await create();
+    const withFirstImage = (image) => ({
+      ...library, boards: [{ ...library.boards[0], sounds: [
+        { id: "a", image }, { id: "b", image: icon }, { id: "a", image: icon }
+      ] }]
+    });
+    // The second 'a' wins in both cases. Only the first valid occurrence moves.
+    bridge.updateLibrary(withFirstImage(icon));
+    const summary = bridge.getSnapshot().library;
+    const connection = await session();
+    bridge.updateLibrary(withFirstImage("invalid"));
+    expect(await connection.next()).toEqual({ type: "event", event: "library.changed", data: summary });
+  });
+
+  it("broadcasts a title edit to every client only when the published title changes", async () => {
+    await create();
+    const connections = [await session(), await session()];
+    const next = structuredClone(library);
+    const title = "x".repeat(256);
+    next.boards[1].sounds[0].title = title;
+    bridge.updateLibrary(next);
+    next.boards[1].sounds[0].title += "truncated";
+    bridge.updateLibrary(next);
+    for (const connection of connections) {
+      connection.send({ type: "command", id: "read", command: "library.get", args: {} });
+      const change = await connection.next();
+      expect(change.event).toBe("library.changed");
+      expect(change.data.boards[1].sounds[0].title).toBe(title);
+      expect(await connection.next()).toEqual({ type: "result", id: "read", ok: true, data: change.data });
+    }
+  });
+
   it("keeps ordinary libraries whole and bounds hostile summaries well below the plugin frame limit", async () => {
     await create();
     const ordinary = Array.from({ length: 5000 }, (_, index) => ({ id: `sound-${index}`, title: `Sound ${index}`, color: "#1db7a6" }));

@@ -3,10 +3,11 @@ import { AudioEngine } from "./audioEngine";
 import { normalizeSoundEffects } from "./model";
 import { beginAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./controlReadiness";
 import { createSoundPlayQueue } from "./soundPlayQueue";
-import { FakeAudioContext, FakeOfflineAudioContext, deferred, makeAudioSettings, makeSound, voiceGains, waitForMockCalls } from "./testing/webAudioFakes";
+import { FakeAudioBuffer, FakeAudioContext, FakeOfflineAudioContext, deferred, makeAudioSettings, makeSound, voiceGains, waitForMockCalls } from "./testing/webAudioFakes";
 import { getDefaultSoundEffects } from "./model";
 import { PressTracker } from "./pressTracker";
 import { SoundTriggers } from "./soundTriggers";
+import { makeWaveform } from "./waveform";
 
 const playbackSettings = makeAudioSettings({
   micPassthrough: false,
@@ -55,6 +56,39 @@ afterEach(() => {
 });
 
 describe("AudioEngine output routing", () => {
+  it.each(["monitor", "virtual"] as const)("waits for a retry when a pending %s switch fails despite an unchanged device list", async (target) => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const settings = { ...dualRouteSettings, monitorDeviceId: "preferred-output" };
+    const engine = new AudioEngine(settings, vi.fn());
+    await engine.configure(settings, "cable-device");
+    const sink = deferred<void>();
+    const output = target === "monitor" ? monitorContext() : virtualContext();
+    output.setSinkId.mockReturnValueOnce(sink.promise);
+    const configuration = { current: engine.configure(settings, "cable-device") };
+    const devices = new EventTarget() as MediaDevices;
+    vi.useFakeTimers();
+    const cleanup = watchAudioDeviceChanges(devices, configuration, () => engine.configure(settings, "cable-device"), {
+      outputsReady: () => engine.hasPreferredOutputs(),
+      outputsUnchanged: async () => true
+    });
+    try {
+      devices.dispatchEvent(new Event("devicechange"));
+      const triggers = new SoundTriggers(() => engine, () => configuration.current);
+      const play = triggers.trigger(makeSound({ outputTarget: target }), undefined, true);
+      await vi.advanceTimersByTimeAsync(10);
+      sink.reject(new DOMException("temporarily unavailable", "NotFoundError"));
+      await vi.advanceTimersByTimeAsync(589);
+      expect(output.bufferSources).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await play).toEqual(expect.any(String));
+      expect(output.sinkId).toBe(target === "monitor" ? "preferred-output" : "cable-device");
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+      await engine.dispose();
+    }
+  });
+
   it.each([["decode", false], ["resume", false], ["decode", true], ["resume", true]])("waits for routing requested during %s before starting an external voice (cancelled: %s)", async (stage, cancelled) => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     const configuration = { current: engine.configure(playbackSettings, "") };
@@ -387,7 +421,7 @@ describe("AudioEngine output routing", () => {
     await engine.dispose();
   });
 
-  it.each([false, true])("waits from devicechange through debounce, refresh and both monitor retries (fallback succeeds: %s)", async (fallbackSucceeds) => {
+  it.each([false, true])("waits from devicechange through debounce, refresh and the monitor fallback (fallback succeeds: %s)", async (fallbackSucceeds) => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const settings = { ...playbackSettings, monitorDeviceId: "preferred-output" };
     const engine = new AudioEngine(settings, vi.fn());
@@ -395,9 +429,8 @@ describe("AudioEngine output routing", () => {
     await configuration.current;
     vi.useFakeTimers();
     const refresh = deferred<void>();
-    const preferred = deferred<void>();
     const fallback = deferred<void>();
-    monitorContext().setSinkId.mockReturnValueOnce(preferred.promise).mockReturnValueOnce(fallback.promise);
+    monitorContext().setSinkId.mockReturnValueOnce(fallback.promise);
     const devices = new EventTarget() as MediaDevices;
     const retry = vi.fn(() => refresh.promise.then(() => engine.retryPreferredDevices({ recheckMonitor: true })));
     const cleanup = watchAudioDeviceChanges(devices, configuration, retry);
@@ -417,10 +450,6 @@ describe("AudioEngine output routing", () => {
       expect(play).not.toHaveBeenCalled();
       refresh.resolve();
       await waitForMockCalls(monitorContext().setSinkId, 2);
-      expect(monitorContext().setSinkId).toHaveBeenLastCalledWith("preferred-output");
-      expect(play).not.toHaveBeenCalled();
-      preferred.reject(new DOMException("output unavailable", "NotFoundError"));
-      await waitForMockCalls(monitorContext().setSinkId, 3);
       expect(monitorContext().setSinkId).toHaveBeenLastCalledWith("");
       expect(play).not.toHaveBeenCalled();
       expect(result).not.toHaveBeenCalled();
@@ -435,7 +464,6 @@ describe("AudioEngine output routing", () => {
     } finally {
       cleanup();
       refresh.resolve();
-      preferred.resolve();
       fallback.resolve();
       await pending;
       await engine.dispose();
@@ -475,16 +503,77 @@ describe("AudioEngine output routing", () => {
     await engine.dispose();
   });
 
-  it.each(["monitor", "both"] as const)("rejects a %s play after both monitor sinks fail and allows playback after retry", async (outputTarget) => {
+  it.each([
+    ["monitor", true], ["monitor", false], ["virtual", true]
+  ] as const)("recovers a lost %s output (default available: %s)", async (route, defaultAvailable) => {
+    const settings = { ...dualRouteSettings, monitorDeviceId: "headphones" };
+    const engine = new AudioEngine(settings, vi.fn());
+    await engine.configure(settings, "cable-device");
+    const context = route === "monitor" ? monitorContext() : virtualContext();
+    const lost = route === "monitor" ? "headphones" : "cable-device";
+    const other = route === "monitor" ? virtualContext() : monitorContext();
+    if (!defaultAvailable) {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      context.setSinkId.mockRejectedValueOnce(new DOMException("default unavailable", "NotFoundError"));
+    }
+    // Chromium never settles resume() on an output that has gone. It settles
+    // once the context is resumed on another one.
+    const resumed = deferred<void>();
+    let available = false;
+    vi.spyOn(context, "resume").mockImplementation(async () => {
+      if (!available && context.sinkId === lost) return resumed.promise;
+      resumed.resolve();
+    });
+    const sync = async () => {
+      await engine.syncOutputDevices((deviceId) => available || deviceId !== lost);
+      await engine.retryPreferredDevices({ recheckMonitor: route === "monitor" && !available });
+    };
+    const duringLoss = engine.play(makeSound({ outputTarget: "both" }));
+    await waitForMockCalls(vi.mocked(context.resume), 1);
+    await sync();
+
+    expect(await duringLoss).toEqual(expect.any(String));
+    expect(await engine.play(makeSound({ outputTarget: "both" }))).toEqual(expect.any(String));
+    expect(context.sinkId).toEqual(route === "monitor" && defaultAvailable ? "" : { type: "none" });
+    expect(other.bufferSources).toHaveLength(2);
+    // Losing the cable must not send its sound to the speakers.
+    expect(await engine.play(makeSound({ outputTarget: "virtual" }))).toEqual(route === "monitor" ? expect.any(String) : false);
+
+    available = true;
+    await sync();
+    expect(context.sinkId).toBe(lost);
+    expect(await engine.play(makeSound({ outputTarget: route }))).toEqual(expect.any(String));
+    await engine.dispose();
+  });
+
+  it("releases a play stuck on an output that returned before the device scan", async () => {
+    const settings = { ...dualRouteSettings, monitorDeviceId: "headphones" };
+    const engine = new AudioEngine(settings, vi.fn());
+    await engine.configure(settings, "cable-device");
+    const monitor = monitorContext();
+    const resumed = deferred<void>();
+    monitor.suspend.mockClear();
+    monitor.resume.mockImplementation(async () => {
+      if (monitor.suspend.mock.calls.length) resumed.resolve();
+      return resumed.promise;
+    });
+    monitor.dispatchEvent(new Event("error"));
+    const play = engine.play(makeSound({ outputTarget: "both" }));
+    await waitForMockCalls(monitor.resume, 1);
+    await engine.syncOutputDevices(() => true);
+    expect(monitor.sinkId).toBe("headphones");
+    expect(await play).toEqual(expect.any(String));
+    await engine.dispose();
+  });
+
+  it.each(["monitor", "both"] as const)("rejects a %s play after the monitor and its fallback fail and allows playback after retry", async (outputTarget) => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const settings = { ...playbackSettings, monitorDeviceId: "preferred-output" };
     const status = vi.fn();
     const engine = new AudioEngine(settings, status);
     const sound = makeSound({ outputTarget });
     await engine.configure(settings, "");
-    monitorContext().setSinkId
-      .mockRejectedValueOnce(new DOMException("output unavailable", "NotFoundError"))
-      .mockRejectedValueOnce(new DOMException("default unavailable", "NotFoundError"));
+    monitorContext().setSinkId.mockRejectedValueOnce(new DOMException("default unavailable", "NotFoundError"));
 
     await engine.retryPreferredDevices({ recheckMonitor: true });
 
@@ -904,6 +993,293 @@ describe("AudioEngine trim and loop math", () => {
   });
 });
 
+describe("AudioEngine reverb overlap", () => {
+  function wetSound(id: string, decaySec = 0.5, mix = 0.25) {
+    return makeSound({ id, outputTarget: "both", effects: normalizeSoundEffects({ reverb: { enabled: true, decaySec, mix } }) });
+  }
+
+  function outputs(context: FakeAudioContext, node: { connections: unknown[] }) {
+    return context.gains.filter((gain) => node.connections.includes(gain));
+  }
+
+  it("keeps a muted copy quiet if Stop All cancels its scheduled start gain", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const sound = { ...wetSound("tap"), outputTarget: "monitor" as const, volume: 0 };
+      const context = monitorContext();
+      // Future automation doesn't change the current AudioParam value yet.
+      const createGain = context.createGain.bind(context);
+      vi.spyOn(context, "createGain").mockImplementation(() => {
+        const node = createGain();
+        context.gains.at(-1)!.gain.setValueAtTime.mockImplementation((value, time = 0) => {
+          if (time <= context.currentTime) node.gain.value = value;
+        });
+        return node;
+      });
+      for (let i = 0; i < 4; i++) await engine.play(sound);
+      engine.stopAll();
+      for (const { gain } of voiceGains(context)) {
+        expect(gain.setValueAtTime).toHaveBeenLastCalledWith(0.0001, context.currentTime);
+      }
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  it("balances the wet return by each copy's volume and mix on each output", async () => {
+    const engine = new AudioEngine(dualRouteSettings, vi.fn());
+    try {
+      await engine.configure(dualRouteSettings, "cable-device");
+      for (const id of ["one", "two", "three"]) await engine.play(wetSound(id));
+      await engine.configure({ ...dualRouteSettings, monitorDeviceId: "another" }, "new-cable");
+      await engine.play(wetSound("four", 0.5, 0.75));
+      await engine.play(wetSound("long", 1));
+      engine.setSoundVolume("three", 0.4);
+      for (const context of [monitorContext(), virtualContext()]) {
+        const [, , shared, long] = context.convolvers;
+        const [balance] = outputs(context, shared);
+        const returns = outputs(context, balance);
+        expect(returns.map((wet) => wet.gain.value)).toEqual([0.25, 0.75]);
+        expect(returns.map((wet) => outputs(context, wet)[0].gain.value)).toEqual([0.4, 1]);
+        expect(balance.gain.value * (0.1 + 0.75)).toBeCloseTo(Math.hypot(0.1, 0.75));
+        expect(long.buffer?.duration).toBe(1);
+      }
+
+      engine.setSoundEffects("three", wetSound("three", 0.5, 0.5).effects);
+      engine.setSoundEffects("four", normalizeSoundEffects({ ...wetSound("four").effects, pitchEnabled: true, pitchSemitones: 2 }));
+      for (const context of [monitorContext(), virtualContext()]) {
+        const [balance] = outputs(context, context.convolvers[2]);
+        expect(balance.gain.value).toBe(1);
+        expect(outputs(context, balance).map((wet) => wet.gain.value)).toEqual([0.5]);
+        expect(context.bufferSources.some((source) => source.detune.value === 200 && source.connections.includes(context.convolvers[4]))).toBe(true);
+      }
+
+      // Flat EQ on the last copy must keep the existing wet envelope and tail.
+      const context = monitorContext();
+      const shared = context.convolvers[2];
+      const [wet] = outputs(context, outputs(context, shared)[0]);
+      engine.setSoundEffects("three", normalizeSoundEffects({ ...wetSound("three", 0.5, 0.5).effects, eq: { enabled: true } }));
+      expect(shared.connections[0]).toBe(wet);
+      expect(wet.gain.value).toBe(0.5);
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  it("keeps independent wet power for fifty synchronized copies", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const sound = { ...wetSound("tap", 0.5, 1), outputTarget: "monitor" as const };
+      for (let i = 0; i < 50; i++) await engine.play(sound);
+      const context = monitorContext();
+      // A one-quantum offset between private and grouped sources can
+      // cancel the dry signal even when all taps arrive on the same frame.
+      const starts = context.bufferSources.map((source) => source.start.mock.calls[0][0]);
+      expect(new Set(starts).size).toBe(1);
+      const groups = context.convolvers.slice(2).map((node) => outputs(context, node)[0]);
+      expect(groups.map((gain) => gain.connections.length)).toEqual([16, 16, 16]);
+      const powers = groups.map((gain) => (gain.gain.value * gain.connections.length) ** 2);
+      expect(powers.reduce((sum, power) => sum + power, 2)).toBeCloseTo(50);
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  it("isolates different inputs, live processing and later starts", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const sound = { ...wetSound("tap"), outputTarget: "monitor" as const };
+      for (let i = 0; i < 3; i++) await engine.play(sound);
+      const context = monitorContext();
+      for (const patch of [
+        { mediaPath: "other.wav" }, { trimStartSec: 0.1 }, { trimEndSec: 1 }, { playbackRate: 2 },
+        { effects: normalizeSoundEffects({ ...sound.effects, eq: { enabled: true } }) }
+      ]) await engine.play({ ...sound, ...patch });
+      context.currentTime += 0.1;
+      await engine.play(sound);
+      expect(context.convolvers).toHaveLength(9);
+      expect(outputs(context, context.convolvers[2])[0].connections).toHaveLength(1);
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  it("finishes the original wet fade when an input edit arrives during bypass", async () => {
+    vi.useFakeTimers();
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const sound = { ...wetSound("tap"), outputTarget: "monitor" as const };
+      for (const id of ["one", "two", "three", "four"]) await engine.play({ ...sound, id });
+      const context = monitorContext();
+      const [balance] = outputs(context, context.convolvers[2]);
+      const off = getDefaultSoundEffects();
+      engine.setSoundEffects("three", off);
+      context.currentTime = 0.15;
+      await vi.advanceTimersByTimeAsync(150);
+      engine.setSoundEffects("three", { ...off, pitchEnabled: true, pitchSemitones: 2 });
+      expect(balance.connections).toHaveLength(2);
+      expect(context.convolvers).toHaveLength(3);
+      context.currentTime = 0.21;
+      await vi.advanceTimersByTimeAsync(60);
+      expect(balance.connections).toHaveLength(1);
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps explicit release and replacement modes independent of ringing overlap taps", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const sound = { ...wetSound("tap"), outputTarget: "monitor" as const };
+      for (let i = 0; i < 3; i++) await engine.play(sound);
+      const context = monitorContext();
+      const shared = context.convolvers[2];
+      const modes = [
+        { soloPlay: true }, { loop: true }, { triggerMode: "hold" },
+        { retriggerMode: "stop" }, { retriggerMode: "restart", id: "other" }
+      ] as const;
+      for (const mode of modes) await engine.play({ ...sound, ...mode });
+      // A live mix change must keep these voices on private paths.
+      engine.setSoundEffects("tap", wetSound("tap", 0.5, 0.75).effects);
+      expect(context.convolvers).toHaveLength(3 + modes.length);
+      expect(outputs(context, shared)[0].connections).toHaveLength(1);
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  it("stops one tap or voice independently and reuses freed capacity without moving live taps", async () => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const sound = { ...wetSound("first"), outputTarget: "monitor" as const };
+      const first = await engine.play(sound);
+      await engine.play(sound);
+      await engine.play({ ...sound, id: "other" });
+      const context = monitorContext();
+      const [one, two, three] = context.convolvers;
+      expect(context.convolvers).toHaveLength(3);
+      engine.stopVoice(sound.id, first as string);
+      await vi.advanceTimersByTimeAsync(21);
+      expect(one.connections).toHaveLength(0);
+      expect(two.connections).toHaveLength(1);
+      expect(three.connections).toHaveLength(1);
+
+      await engine.play({ ...sound, id: "next" });
+      expect(context.convolvers).toHaveLength(4);
+      engine.stop(sound.id);
+      await vi.advanceTimersByTimeAsync(15);
+      engine.stop(sound.id);
+      await vi.advanceTimersByTimeAsync(6);
+      expect(two.connections).toHaveLength(0);
+      expect(three.connections).toHaveLength(1);
+      expect(context.convolvers[3].connections).toHaveLength(1);
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["playing", "ringing", "stalled"] as const)("waits for shared reverb on Stop All with %s audio", async (phase) => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const sound = { ...wetSound("tap"), outputTarget: "monitor" as const };
+      for (let i = 0; i < 6; i++) await engine.play(sound);
+      const context = monitorContext();
+      const shared = context.convolvers[2];
+      let played = 1;
+      Object.assign(context, { getOutputTimestamp: () => ({ contextTime: played }) });
+      if (phase === "ringing") {
+        for (const source of context.bufferSources) source.onended?.();
+      }
+      context.currentTime = 1;
+      engine.stopAll();
+      expect(engine.isPlaying(sound.id)).toBe(false);
+      for (const convolver of context.convolvers) expect(convolver.connections).toHaveLength(1);
+
+      // Rendering has finished the 30 ms ramp, but the sink still has 20 ms queued.
+      context.currentTime = 1.05;
+      played = 1.01;
+      await vi.advanceTimersByTimeAsync(51);
+      expect(shared.connections).toHaveLength(1);
+      expect(context.state).toBe("running");
+
+      if (phase === "stalled") {
+        // Do not keep a lost output alive indefinitely.
+        await vi.advanceTimersByTimeAsync(300);
+      } else {
+        context.currentTime = 1.09;
+        played = 1.05;
+        await vi.advanceTimersByTimeAsync(50);
+      }
+      expect(shared.connections).toHaveLength(0);
+      // The output may still have frames queued after the return disconnects.
+      if (phase !== "stalled") played = context.currentTime;
+      await vi.advanceTimersByTimeAsync(phase === "stalled" ? 300 : 50);
+      expect(context.state).toBe("suspended");
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("fades just the stopped copy, including its tail, and retires the input with the last copy", async () => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const sound = { ...wetSound("tap"), outputTarget: "monitor" as const, fadeOutMs: 500 };
+      await engine.play(sound);
+      await engine.play(sound);
+      const third = await engine.play(sound);
+      await engine.play(sound);
+      const context = monitorContext();
+      const shared = context.convolvers[2];
+      const input = context.bufferSources.find((source) => source.connections.includes(shared))!;
+      const [balance] = outputs(context, shared);
+      const [left, right] = outputs(context, balance);
+      const [firstVolume] = outputs(context, left);
+      const [secondVolume] = outputs(context, right);
+      engine.stopVoice("tap", third as string);
+      expect(firstVolume.gain.exponentialRampToValueAtTime).toHaveBeenLastCalledWith(0.0001, 0.5);
+      expect(secondVolume.gain.value).toBe(1);
+      // Halfway through the exponential fade, the first copy is at -40 dB.
+      // The survivor should be near solo level already, before disconnection.
+      firstVolume.gain.value = 0.01;
+      await vi.advanceTimersByTimeAsync(250);
+      expect(balance.gain.value * 1.01).toBeCloseTo(Math.hypot(1, 0.01));
+      await vi.advanceTimersByTimeAsync(271);
+      expect(balance.connections).toEqual([right]);
+      expect(balance.gain.value).toBe(1);
+      expect(input.connections).toEqual([shared]);
+
+      engine.stopAll();
+      expect(secondVolume.gain.exponentialRampToValueAtTime).toHaveBeenLastCalledWith(0.0001, 0.03);
+      await engine.play(sound);
+      const current = context.convolvers[3];
+      await vi.advanceTimersByTimeAsync(51);
+      expect(input.connections).toHaveLength(0);
+      expect(input.buffer).toBeNull();
+      expect(shared.connections).toHaveLength(0);
+      expect(current.connections).toHaveLength(1);
+      context.bufferSources.find((source) => source.onended)?.onended?.();
+      await vi.advanceTimersByTimeAsync(501);
+      expect(current.connections).toHaveLength(0);
+      expect(context.state).toBe("suspended");
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("AudioEngine fades", () => {
   it.each([
     ["stop", 200, 300], ["stopAll", 200, 30], ["stopAll", 490, 10], ["solo", 200, 30]
@@ -1190,6 +1566,88 @@ describe("AudioEngine preview lifecycle", () => {
     await engine.dispose();
   });
 
+  it("can pause a pending preview at the requested offset while the monitor resumes", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const resume = deferred<void>();
+    monitorContext().resume.mockReturnValueOnce(resume.promise);
+
+    const pending = engine.previewPlay(makeSound(), 0.75, 1);
+    expect(engine.isPreviewing()).toBe(true);
+    await waitForMockCalls(monitorContext().resume, 1);
+    expect(engine.isPreviewing()).toBe(true);
+    engine.previewPause();
+    expect(engine.isPreviewing()).toBe(false);
+    expect(engine.getPreviewPosition()).toBe(0.75);
+    resume.resolve();
+    await pending;
+
+    expect(monitorContext().bufferSources).toHaveLength(0);
+    expect(monitorContext().state).toBe("suspended");
+    await engine.dispose();
+  });
+
+  it("starts with edits made to the preview while it loads", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const sound = makeSound({ volume: 1 });
+    const pending = engine.previewPlay(sound, 0, 1);
+    engine.setSoundEffects(sound.id, normalizeSoundEffects({ pitchEnabled: true, pitchSemitones: 12 }));
+    engine.setSoundVolume(sound.id, 0.4);
+    engine.setSoundEffects("other", undefined);
+    await pending;
+
+    const monitor = monitorContext();
+    expect(monitor.bufferSources[0].detune.value).toBe(1200);
+    expect(monitor.gains.find((gain) => gain.connections.includes(monitor.gains[1]))?.gain.value).toBe(0.4);
+    expect(sound.volume).toBe(1);
+    await engine.dispose();
+  });
+
+  it.each(["decode", "resume"])("clears a failed %s and allows a preview retry", async (stage) => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const failure = new Error(stage);
+    if (stage === "decode") decodeContext().decodeAudioData.mockRejectedValueOnce(failure);
+    else monitorContext().resume.mockRejectedValueOnce(failure);
+
+    await expect(engine.previewPlay(makeSound(), 0, 1)).rejects.toBe(failure);
+    expect(engine.isPreviewing()).toBe(false);
+    await engine.previewPlay(makeSound(), 0, 1);
+    expect(monitorContext().bufferSources).toHaveLength(1);
+    engine.previewPause();
+    expect(monitorContext().state).toBe("suspended");
+    await engine.dispose();
+  });
+
+  it("ignores a late failure from the previous sound while a new preview is loading", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const first = deferred<ArrayBuffer>();
+    const second = deferred<ArrayBuffer>();
+    vi.mocked(window.sounddeck.readMedia).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+
+    const stale = engine.previewPlay(makeSound(), 0, 1);
+    const current = engine.previewPlay(makeSound({ id: "next", mediaPath: "next.wav" }), 1, 1);
+    first.reject(new Error("missing"));
+    await stale;
+    expect(engine.isPreviewing()).toBe(true);
+    expect(engine.getPreviewPosition()).toBe(1);
+    second.resolve(new ArrayBuffer(8));
+    await current;
+    expect(monitorContext().bufferSources[0].start).toHaveBeenCalledWith(0, 1, 1);
+    await engine.dispose();
+  });
+
+  it("replaces the playing source when seeking into a new trim range", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    await engine.previewPlay(makeSound(), 0, 1);
+    const seek = engine.previewSeek(makeSound({ trimStartSec: 1, trimEndSec: 1.5 }), 1.25, true, 1);
+    expect(engine.getPreviewPosition()).toBe(1.25);
+    await seek;
+
+    const [old, current] = monitorContext().bufferSources;
+    expect(old.stop).toHaveBeenCalledOnce();
+    expect(current.start).toHaveBeenCalledWith(0, 1.25, 0.25);
+    await engine.dispose();
+  });
+
   it("cancels a preview start that resolves after the preview was stopped", async () => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     const media = deferred<ArrayBuffer>();
@@ -1293,6 +1751,26 @@ describe("AudioEngine lifecycle and cache", () => {
     engine.invalidate("shared.wav");
     await engine.play(makeSound({ id: "a", mediaPath: "shared.wav" }));
     expect(decodeContext().decodeAudioData).toHaveBeenCalledTimes(2);
+
+    await engine.dispose();
+  });
+
+  it.each(["cut.wav", "original.wav"])("computes fresh waveform peaks when a slot uses decoded media at %s", async (mediaPath) => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const sound = makeSound({ mediaPath: "original.wav" });
+    const original = await engine.preload(sound);
+    const replacement = new FakeAudioBuffer(1, 120);
+    replacement.getChannelData(0).fill(1);
+    decodeContext().decodeAudioData.mockResolvedValueOnce(replacement as unknown as AudioBuffer);
+
+    expect(makeWaveform(original, 120)).toEqual(Array(120).fill(0));
+
+    // A cut gets a new path. Reusing a path requires invalidating its decode first.
+    if (mediaPath === sound.mediaPath) engine.invalidate(sound.mediaPath);
+    const decoded = await engine.preload({ ...sound, mediaPath });
+
+    expect(makeWaveform(decoded, 120)).toEqual(Array(120).fill(1));
+    expect(makeWaveform(original, 120)).toEqual(Array(120).fill(0));
 
     await engine.dispose();
   });

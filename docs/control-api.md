@@ -182,7 +182,7 @@ While SoundDeck captures a hotkey, commands that change state return `busy` exce
 
 ### Results and timeouts
 
-- `sound.play` and `sound.press` confirm the trigger action once audio routing settles. A successful result can arrive while audio is still playing. With no enabled output route, the result is `unavailable`. Other playback and board commands acknowledge dispatch.
+- `sound.play` and `sound.press` confirm the trigger action once audio routing settles. If SoundDeck confirms that a device change leaves the selected outputs ready and unchanged, commands can proceed before the full device scan. A successful result can arrive while audio is still playing. With no enabled output route, the result is `unavailable`. Other playback and board commands acknowledge dispatch.
 - The renderer processes setting and volume commands one at a time in receipt order. A successful HTTP or WebSocket reply confirms the values applied in memory. Any change has been queued for saving. An unchanged value needs no new write. Replies normally wait for routing, including device refreshes and retries for preferred devices.
 - The renderer must receive play, press, setting, and volume commands within **5 seconds**. Late commands return `unavailable` without taking effect.
 

@@ -18,6 +18,7 @@ async function setup(frameLength: number, latencySamples: number, infer?: (frame
   const worker = {
     onmessage: null as ((event: { data: unknown }) => void) | null,
     start: vi.fn(),
+    close: vi.fn(),
     postMessage: vi.fn((frame: Frame) => {
       if (frame.type === "reset") {
         worker.onmessage?.({ data: { type: "resetComplete" } });
@@ -48,6 +49,16 @@ function render(processor: Processor, samples: number, start = 0, source = signa
 describe("noise suppression audio worklet", () => {
   beforeEach(() => vi.resetModules());
   afterEach(() => vi.unstubAllGlobals());
+
+  it("stops processing and closes the worker channel on disposal", async () => {
+    const { processor, worker, ready } = await setup(128, 0);
+    ready();
+    render(processor, 128);
+    processor.port.onmessage({ data: { type: "dispose" } });
+    expect(processor.process([[new Float32Array(128)]], [[new Float32Array(128)]])).toBe(false);
+    expect(worker.close).toHaveBeenCalledOnce();
+    expect(worker.postMessage).toHaveBeenCalledOnce();
+  });
 
   it("passes raw audio before ready and asserts the configured frame size without reallocating", async () => {
     const { processor, worker } = await setup(256, 0);
