@@ -52,6 +52,9 @@ export function installDevBridge() {
         boards: [{ id: "board-default", name: "Main Board", color: "#1db7a6", icon: "zap", createdAt, updatedAt: createdAt, sounds: [] }]
       };
     },
+    onLibraryFlush() {
+      return () => undefined;
+    },
     async saveLibrary(library: SoundLibrary) {
       localStorage.setItem(storageKey, JSON.stringify(library));
       return { ok: true };
@@ -188,6 +191,9 @@ export function installDevBridge() {
     },
     async regenerateControlToken() {
       return this.setControlSettings({});
+    },
+    async pushControlAudio() {
+      return { ok: true };
     },
     async pushControlState() {
       return { ok: true };

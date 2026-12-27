@@ -45,8 +45,9 @@ import {
   Zap
 } from "lucide-react";
 import { NOISE_SUPPRESSION_LIMIT_STOPS, NOISE_SUPPRESSION_MODELS, NOISE_SUPPRESSION_UNLIMITED_DB, formatNoiseSuppressionLimit, noiseSuppressionSummary } from "./lib/noiseSuppressionModels";
-import { analyzeImport } from "./lib/importAnalysis";
-import { createAudioControlQueue, persistControlLibrary } from "./lib/audioControlQueue";
+import { analyzeImport, type ApplyAnalysis } from "./lib/importAnalysis";
+import { createLibraryPersistence, soundEditMode, type LibraryEdit } from "./lib/libraryPersistence";
+import { createAudioControlQueue } from "./lib/audioControlQueue";
 import { AudioEngine, disabledMicrophoneProcessingStatus } from "./lib/audioEngine";
 import { CONTROL_DEFAULT_PORT } from "./lib/controlProtocol";
 import { beginAudioConfiguration, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
@@ -102,6 +103,17 @@ function getActiveMonitorLabel(devices: MediaDeviceInfo[], activeDeviceId: strin
   return devices.find((device) => device.kind === "audiooutput" && device.deviceId === activeDeviceId)?.label || defaultOutputLabel || "the system default output";
 }
 
+// The grid previews the drop, but saves and external clients keep the committed order.
+function reorderPad(board: SoundBoard, soundId: string, index: number) {
+  const from = board.sounds.findIndex((sound) => sound.id === soundId);
+  const dest = Math.max(0, Math.min(index, board.sounds.length - 1));
+  if (from < 0 || from === dest) return board;
+  const sounds = [...board.sounds];
+  const [moved] = sounds.splice(from, 1);
+  sounds.splice(dest, 0, moved);
+  return { ...board, sounds };
+}
+
 async function enumerateAudioDevices(direct: boolean) {
   // Browser routes need permission to reveal device labels. A Direct scan
   // must never briefly open the default browser mic to discover speakers.
@@ -125,8 +137,6 @@ function useEventCallback<Args extends unknown[]>(handler: (...args: Args) => vo
 function App() {
   const [library, setLibrary] = useState<SoundLibrary | null>(null);
   const libraryRef = useRef<SoundLibrary | null>(null);
-  const controlSavedLibrariesRef = useRef(new WeakSet<SoundLibrary>());
-  const [persistenceRevision, setPersistenceRevision] = useState(0);
   const [view, setView] = useState<View>("board");
   const [selectedSoundId, setSelectedSoundId] = useState<string>("");
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -141,8 +151,12 @@ function App() {
   const [urlImportOpen, setUrlImportOpen] = useState(false);
   const [dropActive, setDropActive] = useState(false);
   const [draggingSoundId, setDraggingSoundId] = useState<string>("");
+  const [dragIndex, setDragIndex] = useState<number>();
   const [dragOverBoardId, setDragOverBoardId] = useState<string>("");
   const [lastMessage, setMessage] = useState<string | { audio: string }>("");
+  const persistence = useMemo(() => createLibraryPersistence(
+    () => libraryRef.current, window.sounddeck.saveLibrary, () => setMessage("Couldn't save the library. Check available disk space.")
+  ), []);
   const gridRef = useRef<HTMLDivElement>(null);
   const padRectsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
   const flipAnimsRef = useRef<Map<string, Animation>>(new Map());
@@ -180,8 +194,7 @@ function App() {
   const configuredSettingsRef = useRef<SoundLibrary["settings"] | null>(null);
   const audioControlQueue = useMemo(() => createAudioControlQueue({
     getSettings: () => libraryRef.current?.settings ?? null,
-    writeSettings: (settings) => updateLibrary((current) => ({ ...current, settings })),
-    persist: (deadlineSignal) => persistControlLibrary(libraryRef.current!, controlSavedLibrariesRef.current, window.sounddeck.saveLibrary, deadlineSignal, () => setPersistenceRevision((revision) => revision + 1)),
+    writeSettings: (settings) => updateLibrary((current) => ({ ...current, settings }), "burst"),
     waitForConfiguration: () => waitForAudioConfiguration(() => audioConfigurationRef.current)
   }), []);
   const soundTriggers = useMemo(() => new SoundTriggers(() => engineRef.current, () => audioConfigurationRef.current), []);
@@ -331,6 +344,7 @@ function App() {
         library.settings.directMicEndpointId = "";
       }
       libraryRef.current = library;
+      persistence.initialize(loaded);
       setLibrary(library);
       if (!backup) {
         const scan = audioScan.current;
@@ -348,10 +362,23 @@ function App() {
   }, [platform]);
 
   useEffect(() => {
-    // External mutations own their save; UI edits and rollback snapshots use this path.
-    if (!library || library !== libraryRef.current || draggingSoundId || controlSavedLibrariesRef.current.has(library)) return;
-    void window.sounddeck.saveLibrary(library).catch(() => undefined);
-  }, [library, draggingSoundId, persistenceRevision]);
+    const finishInput = () => {
+      if (!dragCleanupRef.current) void persistence.flush();
+    };
+    window.addEventListener("pointerup", persistence.release, true);
+    window.addEventListener("pointercancel", persistence.release, true);
+    window.addEventListener("blur", finishInput, true);
+    window.addEventListener("beforeunload", persistence.flush);
+    const unsubscribe = window.sounddeck.onLibraryFlush(() => { void persistence.flush(); });
+    return () => {
+      window.removeEventListener("pointerup", persistence.release, true);
+      window.removeEventListener("pointercancel", persistence.release, true);
+      window.removeEventListener("blur", finishInput, true);
+      unsubscribe();
+      window.removeEventListener("beforeunload", persistence.flush);
+      void persistence.flush();
+    };
+  }, [persistence]);
 
   const { virtualOutputMode, virtualOutputDeviceId, virtualBackend } = library?.settings || {};
   const managedBackup = platform === "win32" && virtualOutputMode === "managed" && virtualBackend === "windows-vbcable";
@@ -536,8 +563,9 @@ function App() {
 
   const activeBoard = useMemo(() => {
     if (!library) return null;
-    return library.boards.find((board) => board.id === library.activeBoardId) || library.boards[0];
-  }, [library]);
+    const board = library.boards.find((board) => board.id === library.activeBoardId) || library.boards[0];
+    return dragIndex === undefined ? board : reorderPad(board, draggingSoundId, dragIndex);
+  }, [library, draggingSoundId, dragIndex]);
 
   const previousBoardRef = useRef<{ id: string; soundIds: string[] } | null>(null);
 
@@ -802,13 +830,22 @@ function App() {
     });
   }
 
-  function updateLibrary(updater: (current: SoundLibrary) => SoundLibrary) {
+  function updateLibrary(
+    updater: (current: SoundLibrary) => SoundLibrary,
+    save: LibraryEdit = "prompt"
+  ) {
     const current = libraryRef.current;
     if (!current) return;
     const next = updater(current);
     libraryRef.current = next;
-    if (next.settings !== current.settings) configureAudio(next.settings);
+    if (next.settings !== current.settings) {
+      configureAudio(next.settings);
+      void window.sounddeck.pushControlAudio(next.settings).catch(() => undefined);
+    }
     setLibrary(next);
+    if (next !== current) {
+      persistence.changed(next.activeBoardId !== current.activeBoardId ? "board" : save);
+    }
   }
 
   function updateBoard(boardId: string, patch: Partial<SoundBoard>) {
@@ -829,11 +866,11 @@ function App() {
         ...board,
         sounds: board.sounds.map((sound) => sound.id === soundId ? { ...sound, ...patch, updatedAt: now() } : sound)
       }))
-    }));
+    }), soundEditMode(patch, editingClipSound?.effects));
   }
 
   const mediaStore = {
-    save: () => persistControlLibrary(libraryRef.current!, controlSavedLibrariesRef.current, window.sounddeck.saveLibrary),
+    save: async () => { if (!(await persistence.flush()).ok) throw new Error("Library save failed"); },
     getLibrary: () => libraryRef.current,
     deleteMedia: (mediaPath: string) => {
       engineRef.current?.invalidate(mediaPath);
@@ -857,9 +894,14 @@ function App() {
     updateLibrary((current) => ({
       ...current,
       boards: current.boards.map((board) => board.id === activeBoard.id ? { ...board, sounds: [...board.sounds, ...imported], updatedAt: now() } : board)
-    }));
+    }), "import");
     const engine = engineRef.current;
-    if (engine) void analyzeImport(imported, (sound) => engine.preloadImport(sound, imported.length), updateLibrary).then(updateLibrary);
+    if (!engine) return;
+    const commit = (apply: ApplyAnalysis) => {
+      updateLibrary(apply, "import");
+      void persistence.flush();
+    };
+    void analyzeImport(imported, (sound) => engine.preloadImport(sound, imported.length), commit).then(commit);
   }
 
   async function importFiles(files: File[]) {
@@ -946,44 +988,6 @@ function App() {
     });
   }
 
-  // Live reorder while dragging: move the grabbed sound to a target slot
-  // (index among the other pads) so the grid reflows under the cursor. Acts on
-  // the board the drag started from (boardId), not whatever is active now, and
-  // returns the unchanged library when the slot is the same so a stationary
-  // drag doesn't spam saves / hotkey re-registration.
-  function movePadToIndex(boardId: string, sourceId: string, index: number) {
-    updateLibrary((current) => {
-      const board = current.boards.find((candidate) => candidate.id === boardId);
-      if (!board) return current;
-      const from = board.sounds.findIndex((sound) => sound.id === sourceId);
-      if (from < 0) return current;
-      const sounds = [...board.sounds];
-      const [moved] = sounds.splice(from, 1);
-      const dest = Math.max(0, Math.min(index, sounds.length));
-      if (dest === from) return current;
-      sounds.splice(dest, 0, moved);
-      return {
-        ...current,
-        boards: current.boards.map((candidate) => (candidate.id === boardId ? { ...candidate, sounds, updatedAt: now() } : candidate))
-      };
-    });
-  }
-
-  // Restore a specific order on a board (used when a drag is cancelled).
-  function restorePadOrder(boardId: string, orderedIds: string[]) {
-    updateLibrary((current) => {
-      const board = current.boards.find((candidate) => candidate.id === boardId);
-      if (!board) return current;
-      const byId = new Map(board.sounds.map((sound) => [sound.id, sound]));
-      const sounds = orderedIds.map((id) => byId.get(id)).filter(Boolean) as SoundSlot[];
-      if (sounds.length !== board.sounds.length) return current;
-      return {
-        ...current,
-        boards: current.boards.map((candidate) => (candidate.id === boardId ? { ...candidate, sounds } : candidate))
-      };
-    });
-  }
-
   // Pointer-driven drag (not native HTML5 DnD, which fires too coarsely to
   // follow the cursor smoothly). A clone floats under the pointer at 60fps,
   // the grid reorders live, and dropping on a sidebar board moves the sound.
@@ -992,10 +996,10 @@ function App() {
     const grid = gridRef.current;
     const pad = grid?.querySelector(`.pad[data-sound-id="${CSS.escape(soundId)}"]`) as HTMLElement | null;
     if (!pad || !library) return;
+    void persistence.flush();
     event.preventDefault();
     const pointerId = event.pointerId;
     const startBoardId = library.activeBoardId;
-    const originalOrder = activeBoard ? activeBoard.sounds.map((sound) => sound.id) : [];
     const rect = pad.getBoundingClientRect();
     const offsetX = event.clientX - rect.left;
     const offsetY = event.clientY - rect.top;
@@ -1043,8 +1047,8 @@ function App() {
       return hit && hit.id !== startBoardId ? hit.id : "";
     };
 
-    // Move the dragged pad to the grid cell its centre currently overlaps.
-    const placeAtPointer = () => {
+    // The same hit test drives the preview and the final drop.
+    const placeAtPointer = (movePadToIndex: (boardId: string, sourceId: string, index: number) => void) => {
       const grid = gridRef.current;
       if (!grid) return;
       // Treat the whole grid (including the dragged pad's own cell) as a
@@ -1106,7 +1110,7 @@ function App() {
       const stamp = performance.now();
       if (stamp - lastReorder < 70) return;
       lastReorder = stamp;
-      placeAtPointer();
+      placeAtPointer((_boardId, _sourceId, index) => setDragIndex(index));
     };
 
     const onMove = (moveEvent: PointerEvent) => {
@@ -1128,30 +1132,36 @@ function App() {
       dragCleanupRef.current = null;
     };
 
-    const finish = (commit: boolean, dropBoardId?: string) => {
+    const commitPadMove = (boardId: string, sourceId: string, index: number) => {
+      updateLibrary((current) => {
+        const board = current.boards.find((candidate) => candidate.id === boardId);
+        if (!board) return current;
+        const next = reorderPad(board, sourceId, index);
+        if (next === board) return current;
+        return { ...current, boards: current.boards.map((item) => item === board ? { ...next, updatedAt: now() } : item) };
+      });
+    };
+
+    const finish = () => {
       teardown();
       setDraggingSoundId("");
+      setDragIndex(undefined);
       setDragOverBoardId("");
-      if (!commit) restorePadOrder(startBoardId, originalOrder);
-      else if (dropBoardId) moveSound(soundId, dropBoardId);
+      void persistence.flush();
     };
 
     const onUp = (upEvent: PointerEvent) => {
       lastX = upEvent.clientX;
       lastY = upEvent.clientY;
       const boardId = boardUnderPointer();
-      if (boardId) {
-        finish(true, boardId);
-        return;
-      }
-      // Flush a final placement: a quick release can land before the next
-      // throttled/animation-frame reorder, leaving the pad a slot behind.
-      placeAtPointer();
-      finish(true);
+      // A quick release can land before the next throttled preview.
+      if (boardId) moveSound(soundId, boardId);
+      else placeAtPointer(commitPadMove);
+      finish();
     };
-    const onCancel = () => finish(false);
+    const onCancel = () => finish();
     const onKey = (keyEvent: KeyboardEvent) => {
-      if (keyEvent.key === "Escape") finish(false);
+      if (keyEvent.key === "Escape") finish();
     };
     const preventSelection = (selectEvent: Event) => selectEvent.preventDefault();
 
@@ -1187,6 +1197,11 @@ function App() {
     deleteMediaFiles(removed);
   }
 
+  async function exportBoard(board: SoundBoard) {
+    await persistence.flush();
+    await window.sounddeck.exportBoard(board);
+  }
+
   async function restoreBoard() {
     // Switching boards while the import runs must not redirect the replacement.
     const boardId = activeBoard?.id;
@@ -1216,7 +1231,7 @@ function App() {
     setMessage(replaced.name === imported.name ? `Restored ${imported.name}` : `Replaced board with ${imported.name}`);
   }
 
-  function changeSettings(patch: Partial<SoundLibrary["settings"]>) {
+  function changeSettings(patch: Partial<SoundLibrary["settings"]>, save?: "continuous") {
     if (!libraryRef.current) return;
     if ("stopAllHotkey" in patch || "cycleBoardsHotkey" in patch || "toggleHotkeysHotkey" in patch) registrationRef.current = null;
     pendingAudioSettingsRef.current.push(beginAudioConfiguration(audioConfigurationRef));
@@ -1230,13 +1245,12 @@ function App() {
       if (!normalizedPatch.monitorDeviceId) normalizedPatch.monitorDeviceLabel = "";
     }
     if ("virtualOutputDeviceId" in normalizedPatch) normalizedPatch.virtualOutputDeviceId = normalizeSelectableDeviceId(normalizedPatch.virtualOutputDeviceId);
-    audioControlQueue.recordWrites(Object.keys(normalizedPatch) as Array<keyof SoundLibrary["settings"]>);
     updateLibrary((current) => {
       const settings = { ...current.settings, ...normalizedPatch };
       settings.monitorDeviceId = normalizeMonitorDeviceId(settings.monitorDeviceId, settings.virtualOutputDeviceId);
       if (!settings.monitorDeviceId) settings.monitorDeviceLabel = "";
       return { ...current, settings };
-    });
+    }, save);
   }
 
   async function syncAudioDevices(state: WindowsAudioState | null, source: "refresh" | WindowsAudioAction, scan: number) {
@@ -1523,9 +1537,9 @@ function App() {
           )}
           {view === "board" && (
             <div className="topActions">
-              <button title="Open the library folder" onClick={() => void window.sounddeck.revealLibrary()}><FolderOpen size={16} /> Library</button>
+              <button title="Open the library folder" onClick={async () => { await persistence.flush(); await window.sounddeck.revealLibrary(); }}><FolderOpen size={16} /> Library</button>
               <button onClick={() => setUrlImportOpen(true)}><Link size={16} /> Import from URL</button>
-              <button title={`Save ${activeBoard.name} and its sounds to a .sdboard file`} onClick={() => void window.sounddeck.exportBoard(activeBoard)}><Upload size={16} /> Export board</button>
+              <button title={`Save ${activeBoard.name} and its sounds to a .sdboard file`} onClick={() => void exportBoard(activeBoard)}><Upload size={16} /> Export board</button>
               <button title={`Import a .sdboard file to replace ${activeBoard.name} and its sounds`} onClick={() => void restoreBoard()}><Download size={16} /> Import board</button>
             </div>
           )}
@@ -1642,7 +1656,7 @@ function App() {
               updateLibrary((current) => ({
                 ...current,
                 boards: current.boards.map((board) => board.id === activeBoard.id ? { ...board, sounds: [...board.sounds, sound], updatedAt: now() } : board)
-              }));
+              }), "burst");
               engineRef.current?.preload(sound).then((buffer) => updateSound(sound.id, { duration: buffer.duration, waveform: makeWaveform(buffer) })).catch(() => undefined);
               setView("board");
             }}
@@ -3173,7 +3187,7 @@ function MicFilterChain({ settings, processingStatus, engine, onChange }: {
   settings: AudioSettings;
   processingStatus: MicrophoneProcessingStatus;
   engine: AudioEngine | null;
-  onChange: (patch: Partial<AudioSettings>) => void;
+  onChange: (patch: Partial<AudioSettings>, save?: "continuous") => void;
 }) {
   const chain = settings.micChain;
   const [editingId, setEditingId] = useState("");
@@ -3582,7 +3596,7 @@ function MicFilterEditor({ entry, settings, noiseSuppressionStatus, onChange, on
   entry: MicChainEntry;
   settings: AudioSettings;
   noiseSuppressionStatus: MicrophoneProcessingStatus["noiseSuppression"];
-  onChange: (patch: Partial<AudioSettings>) => void;
+  onChange: (patch: Partial<AudioSettings>, save?: "continuous") => void;
   onClose: () => void;
 }) {
   const [band, setBand] = useState(3);
@@ -3628,7 +3642,7 @@ function MicFilterEditor({ entry, settings, noiseSuppressionStatus, onChange, on
                 <input type="range" min={0} max={NOISE_SUPPRESSION_LIMIT_STOPS.length - 1} step={1}
                   value={NOISE_SUPPRESSION_LIMIT_STOPS.indexOf(settings.noiseSuppressionAttenuationDb)}
                   aria-valuetext={formatNoiseSuppressionLimit(settings.noiseSuppressionAttenuationDb)}
-                  onChange={(event) => onChange({ noiseSuppressionAttenuationDb: NOISE_SUPPRESSION_LIMIT_STOPS[Number(event.target.value)] })} />
+                  onChange={(event) => onChange({ noiseSuppressionAttenuationDb: NOISE_SUPPRESSION_LIMIT_STOPS[Number(event.target.value)] }, "continuous")} />
                 <output>{formatNoiseSuppressionLimit(settings.noiseSuppressionAttenuationDb)}</output>
               </label>
               <p className="micEditorNote">Higher settings cut more noise but can make your voice sound thin.</p>
@@ -3640,10 +3654,10 @@ function MicFilterEditor({ entry, settings, noiseSuppressionStatus, onChange, on
     );
   }
   const definition = micFilterDefinition(entry.type);
-  const update = (params: MicFilter["params"]) => onChange({
+  const update = (params: MicFilter["params"], save?: "continuous") => onChange({
     micChain: updateMicFilter(settings.micChain, entry.id, (filter) => ({ ...filter, params } as MicFilter))
-  });
-  const setParam = (key: string, value: number) => update({ ...entry.params, [key]: value } as MicFilter["params"]);
+  }, save);
+  const setParam = (key: string, value: number) => update({ ...entry.params, [key]: value } as MicFilter["params"], "continuous");
   const sliders = (definition.fields as MicParamField[]).map((field) => (
     <MicParamSlider key={field.key} field={field} value={(entry.params as unknown as Record<string, number>)[field.key]} onChange={(value) => setParam(field.key, value)} />
   ));
@@ -3668,7 +3682,7 @@ function MicFilterEditor({ entry, settings, noiseSuppressionStatus, onChange, on
   } else if (entry.type === "eq") {
     const params = entry.params;
     const selected = params.bands[band];
-    const setBandValue = (patch: Partial<MicEqBand>) => update({ bands: params.bands.map((candidate, index) => index === band ? { ...candidate, ...patch } : candidate) });
+    const setBandValue = (patch: Partial<MicEqBand>) => update({ bands: params.bands.map((candidate, index) => index === band ? { ...candidate, ...patch } : candidate) }, patch.enabled === undefined ? "continuous" : undefined);
     body = (
       <>
         <MicFrequencyGraph
@@ -3881,7 +3895,7 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
   preferredMonitorLabel: string;
   activeMonitorLabel: string;
   onRefresh: () => void | Promise<void>;
-  onChange: (patch: Partial<SoundLibrary["settings"]>) => void;
+  onChange: (patch: Partial<SoundLibrary["settings"]>, save?: "continuous") => void;
 }) {
   const settings = library.settings;
   const direct = isDirectMic(settings) && windowsRoute;
@@ -3976,12 +3990,12 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
         )}
         <DeviceVolume source="Mic" destination={volumeDestination} value={settings.micVirtualVolume} muted={settings.micVirtualMuted}
           onToggleMute={() => onChange({ micVirtualMuted: !settings.micVirtualMuted })} disabled={!settings.micPassthrough}
-          onChange={(micVirtualVolume) => onChange({ micVirtualVolume, micVirtualMuted: false })} />
+          onChange={(micVirtualVolume) => onChange({ micVirtualVolume, micVirtualMuted: false }, "continuous")} />
         <DeviceSwitch icon={<AudioLines size={16} />} label={`Send soundboard to ${sendTo}`}
           checked={settings.soundboardToVirtualMic} onChange={(soundboardToVirtualMic) => onChange({ soundboardToVirtualMic })} />
         <DeviceVolume source="Soundboard" destination={volumeDestination} value={settings.soundboardVirtualVolume} muted={settings.soundboardVirtualMuted}
           onToggleMute={() => onChange({ soundboardVirtualMuted: !settings.soundboardVirtualMuted })} disabled={!settings.soundboardToVirtualMic}
-          onChange={(soundboardVirtualVolume) => onChange({ soundboardVirtualVolume, soundboardVirtualMuted: false })} />
+          onChange={(soundboardVirtualVolume) => onChange({ soundboardVirtualVolume, soundboardVirtualMuted: false }, "continuous")} />
       </SettingsCard>
 
       <SettingsCard title={direct ? "Voice processing" : "Microphone"}>
@@ -4052,12 +4066,12 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
           checked={settings.monitorToHeadphones} onChange={(monitorToHeadphones) => onChange({ monitorToHeadphones })} />
         <DeviceVolume source="Soundboard" destination="in headphones" value={settings.soundboardMonitorVolume} muted={settings.soundboardMonitorMuted}
           onToggleMute={() => onChange({ soundboardMonitorMuted: !settings.soundboardMonitorMuted })} disabled={!settings.monitorToHeadphones}
-          onChange={(soundboardMonitorVolume) => onChange({ soundboardMonitorVolume, soundboardMonitorMuted: false })} />
+          onChange={(soundboardMonitorVolume) => onChange({ soundboardMonitorVolume, soundboardMonitorMuted: false }, "continuous")} />
         <DeviceSwitch icon={<Ear size={16} />} label="Hear microphone in headphones"
           checked={settings.monitorMicToHeadphones} onChange={(monitorMicToHeadphones) => onChange({ monitorMicToHeadphones })} />
         <DeviceVolume source="Mic" destination="in headphones" value={settings.micMonitorVolume} muted={settings.micMonitorMuted}
           onToggleMute={() => onChange({ micMonitorMuted: !settings.micMonitorMuted })} disabled={!settings.monitorMicToHeadphones}
-          onChange={(micMonitorVolume) => onChange({ micMonitorVolume, micMonitorMuted: false })} />
+          onChange={(micMonitorVolume) => onChange({ micMonitorVolume, micMonitorMuted: false }, "continuous")} />
       </SettingsCard>
     </div>
   );

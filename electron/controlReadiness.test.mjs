@@ -48,6 +48,26 @@ describe("preload control readiness", () => {
     expect(outgoing.ipcRenderer.invoke).toHaveBeenLastCalledWith("control:ready", "old-document");
   });
 
+  it("keeps the mixer and save in order and starts a shutdown flush before returning", async () => {
+    const { sounddeck, ipcRenderer } = preload();
+    const settings = { micVirtualVolume: 0.5 };
+    const preview = sounddeck.pushControlAudio(settings);
+    ipcRenderer.emit("control-ready-token", {}, "document");
+    const pending = sounddeck.saveLibrary({ settings });
+    await Promise.all([preview, pending]);
+
+    const final = { settings: { micVirtualVolume: 0.7 } };
+    const unsubscribe = sounddeck.onLibraryFlush(() => sounddeck.saveLibrary(final));
+    ipcRenderer.emit("library:flush", {});
+    unsubscribe();
+    ipcRenderer.emit("library:flush", {});
+    expect(ipcRenderer.invoke.mock.calls).toEqual([
+      ["control:audio", settings, "document"],
+      ["library:save", { settings }, "document"],
+      ["library:save", final, "document"]
+    ]);
+  });
+
   it("tags all cache updates and playback results with their source document", async () => {
     const document = preload();
     const library = { boards: [] };

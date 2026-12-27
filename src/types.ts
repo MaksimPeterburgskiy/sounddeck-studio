@@ -390,6 +390,7 @@ declare global {
   interface Window {
     sounddeck: {
       loadLibrary: () => Promise<SoundLibrary>;
+      onLibraryFlush: (callback: () => void) => () => void;
       saveLibrary: (library: SoundLibrary) => Promise<{ ok: boolean }>;
       exportBoard: (board: SoundBoard) => Promise<{ ok: boolean; canceled?: boolean; filePath?: string }>;
       importBoard: () => Promise<{ ok: boolean; canceled?: boolean; reason?: string; board?: SoundBoard }>;
@@ -435,6 +436,7 @@ declare global {
       getStreamDeckStatus: () => Promise<StreamDeckStatus>;
       setControlSettings: (patch: ControlSettingsPatch) => Promise<ControlStatus>;
       regenerateControlToken: () => Promise<ControlStatus>;
+      pushControlAudio: (settings: AudioSettings) => Promise<{ ok: boolean }>;
       pushControlState: (state: Pick<ControlLiveState, "playback">) => Promise<{ ok: boolean }>;
       controlReady: () => Promise<{ ok: boolean }>;
       onControlStatus: (callback: (status: ControlStatus) => void) => () => void;

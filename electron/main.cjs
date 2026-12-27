@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Tray, nativeImage, ipcMain, dialog, shell, systemPreferences } = require("electron");
+const { app, BrowserWindow, Menu, Tray, nativeImage, ipcMain, dialog, shell, systemPreferences, powerMonitor } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs/promises");
 const { renameSync } = require("node:fs");
@@ -25,6 +25,7 @@ const { ytDlpRuntimeOptions } = require("./ytDlpRuntime.cjs");
 const { createUrlImporter } = require("./urlImport.cjs");
 const { createMacTrayTemplateImage, MAC_TRAY_ICON_FILENAME } = require("./trayIcon.cjs");
 const { createShutdownLifecycle, registerWindowShutdown } = require("./shutdownLifecycle.cjs");
+const { saveSessionAudio } = require("./sessionEndSave.cjs");
 const { createUpdateInstallLifecycle } = require("./updateInstallLifecycle.cjs");
 const { createDirectMic } = require("./directMic.cjs");
 const { createWindowsAudio } = require("./windowsAudio.cjs");
@@ -157,6 +158,7 @@ function resetControlRenderer(restoreMic = false) {
   corsairPressTracker.setSuspended(false);
   controlRendererReady = false;
   controlRendererToken = null;
+  pendingSessionAudio = undefined;
   controlRenderer.cancelPending();
   externalControl.setDocument(null);
   cableCaptureDemandSupervisor.setEndpoint(null);
@@ -187,6 +189,7 @@ const externalControl = createExternalControlBridge({
 });
 
 let micRestoration;
+let quittingDocument;
 const shutdownLifecycle = createShutdownLifecycle({
   onShutdown: (reason) => {
     isQuitting = true;
@@ -194,6 +197,8 @@ const shutdownLifecycle = createShutdownLifecycle({
     // An intentional exit releases the original mic, including during a
     // call. Updates, crashes and renderer reloads must preserve the latch.
     const restore = !allowWindowCloseForUpdate && (reason === "quit" || reason === "session-end");
+    // The current document can still flush its last edit during beforeunload.
+    quittingDocument = controlRendererToken;
     micRestoration = resetControlRenderer(restore);
     hotkeyEngine.stop();
     corsairPressTracker.releaseAll();
@@ -822,7 +827,11 @@ async function createWindow() {
   mainWindow = window;
   resetControlRenderer();
   const clearControlRendererState = () => {
-    if (mainWindow === window) resetControlRenderer();
+    if (mainWindow === window) {
+      quittingDocument = undefined;
+      if (controlRendererToken) startupSnapshot = undefined;
+      resetControlRenderer();
+    }
   };
   window.webContents.on("did-start-navigation", (details) => {
     if (details.isMainFrame && !details.isSameDocument) clearControlRendererState();
@@ -854,9 +863,17 @@ async function createWindow() {
   }
 
   // Electron skips app-level quit events during Windows shutdown and logout.
-  // session-end is irreversible, so cleanup here without delaying the OS query.
+  // Ask early, while Windows is still querying applications. A session end
+  // cannot be delayed, and a normal close may only hide the window.
+  const flushSession = () => {
+    requestLibraryFlush();
+    if (saveSessionAudio(libraryFile(), pendingSessionAudio, lastLibrarySave)) pendingSessionAudio = undefined;
+  };
+  window.on("query-session-end", flushSession);
+  window.on("session-end", flushSession);
   registerWindowShutdown(window, shutdownLifecycle);
   window.on("close", (event) => {
+    requestLibraryFlush();
     if (isQuitting || allowWindowCloseForUpdate) return;
     event.preventDefault();
     window.hide();
@@ -1078,7 +1095,8 @@ function setupAutoUpdates() {
 app.whenReady().then(async () => {
   await createWindow();
   if (shutdownLifecycle.isShuttingDown() || !mainWindow) return;
-  void externalControl.start(() => librarySaveQueue.load());
+  powerMonitor.on("suspend", requestLibraryFlush);
+  void externalControl.start(() => librarySaveQueue.load(startupSnapshot));
   app.on("activate", () => {
     if (shutdownLifecycle.isShuttingDown()) return;
     if (mainWindow) {
@@ -1101,6 +1119,7 @@ app.on("before-quit", (event) => {
     return;
   }
   if (shutdownLifecycle.isShuttingDown()) return;
+  requestLibraryFlush();
   shutdownLifecycle.beginShutdown("quit");
   const cleanup = [];
   // Let any pending setup finish and release the resulting microphone
@@ -1123,37 +1142,73 @@ app.on("before-quit", (event) => {
   });
 });
 
-app.on("will-quit", () => {
+app.on("will-quit", (event) => {
   shutdownLifecycle.beginShutdown();
+  // All windows have now unloaded. The last queued save covers earlier writes.
+  if (lastLibrarySave) {
+    event.preventDefault();
+    void lastLibrarySave.promise.catch(error => console.error("Library save failed on quit", error)).finally(() => app.quit());
+  }
 });
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 
-// One disk queue coalesces cumulative saves and keeps reads behind accepted
-// writes. Cache publication retains the ownership captured at IPC receipt.
+function requestLibraryFlush() {
+  sendToMainWindow("library:flush");
+}
+
+let startupSnapshot = {};
+let lastLibrarySave;
+let pendingSessionAudio;
+const writeLibrary = createAtomicLibrarySave(libraryFile(), { fileSystem: fs, replace: renameSync });
+
+// Both startup readers enter the disk queue. They can reuse a parse only
+// within the same save barrier and while the file on disk is unchanged.
 const librarySaveQueue = createLibrarySaveQueue({
-  load: async () => {
+  load: async (snapshot) => {
     await ensureLibrary();
-    return readJson(libraryFile());
+    const file = libraryFile();
+    if (!snapshot) return readJson(file);
+    const { dev, ino, size, mtimeNs, ctimeNs } = await fs.stat(file, { bigint: true });
+    const revision = `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+    if (snapshot.revision !== revision) {
+      snapshot.library = await readJson(file);
+      snapshot.revision = revision;
+    }
+    return snapshot.library;
   },
-  save: createAtomicLibrarySave(libraryFile(), { fileSystem: fs, replace: renameSync })
+  save: async (library, signal) => {
+    try {
+      return await writeLibrary(library, signal);
+    } catch (error) {
+      // On quit the renderer can disappear before it can retry. Give only
+      // the latest snapshot one more attempt within the same queue timeout.
+      if (!isQuitting || signal.aborted || lastLibrarySave?.library !== library) throw error;
+      return writeLibrary(library, signal);
+    }
+  }
 });
 
 handleTrustedIpc("library:load", (_event, token) => {
   const owner = token && externalControl.beginUpdate(token);
   if (!owner) throw new Error("Obsolete library document");
-  return librarySaveQueue.load().then((library) => {
+  return librarySaveQueue.load(startupSnapshot).then((library) => {
+    startupSnapshot = undefined;
     externalControl.updateLibrary(library, owner);
     return library;
   });
 });
 handleTrustedIpc("library:save", (_event, library, token) => {
   const owner = token && externalControl.beginUpdate(token);
-  if (!owner) return { ok: false };
-  externalControl.updateLibrary(library, owner);
-  return librarySaveQueue.save(library);
+  if (!owner && (!token || token !== quittingDocument)) return { ok: false };
+  if (owner) externalControl.updateLibrary(library, owner);
+  startupSnapshot = undefined;
+  pendingSessionAudio = undefined;
+  const saving = librarySaveQueue.save(library);
+  lastLibrarySave = { promise: saving, library };
+  return saving.finally(() => { if (lastLibrarySave?.promise === saving) lastLibrarySave = undefined; });
 });
 
 handleTrustedIpc("library:reveal", async () => {
@@ -1423,6 +1478,12 @@ handleTrustedIpc("control:ready", (_event, token) => {
   if (!controlRendererToken || token !== controlRendererToken) return { ok: false };
   controlRendererReady = true;
   return { ok: true };
+});
+handleTrustedIpc("control:audio", (_event, settings, token) => {
+  const owner = token && externalControl.beginUpdate(token);
+  const ok = Boolean(owner && externalControl.updateAudio(settings, owner));
+  if (ok && process.platform === "win32") pendingSessionAudio = settings;
+  return { ok };
 });
 handleTrustedIpc("control:state", (_event, state, token) => {
   const owner = token && externalControl.beginUpdate(token);

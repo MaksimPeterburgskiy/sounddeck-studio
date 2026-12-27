@@ -158,6 +158,7 @@ function createExternalControlBridge({
   let generation = 0;
   let appliedLibraryGeneration = 0;
   let appliedLiveGeneration = 0;
+  let appliedAudioGeneration = 0;
   // Both library and live updates can publish the active board.
   let appliedBoardGeneration = 0;
 
@@ -261,13 +262,28 @@ function createExternalControlBridge({
     return true;
   }
 
+  function publishAudioChanges(previous) {
+    if (JSON.stringify(previous.settings) !== JSON.stringify(audio.settings)) event("settings.changed", audio.settings);
+    if (JSON.stringify(previous.volumes) !== JSON.stringify(audio.volumes)) event("volumes.changed", audio.volumes);
+  }
+
+  // Mixer gestures publish settings without resending every board and image.
+  function updateAudio(settings, owner = beginUpdate()) {
+    if (!currentUpdate(owner, appliedAudioGeneration)) return false;
+    const previous = audio;
+    appliedAudioGeneration = owner.generation;
+    audio = audioState(settings);
+    publishAudioChanges(previous);
+    return true;
+  }
+
   function updateLibrary(value, owner = beginUpdate()) {
     if (!currentUpdate(owner, appliedLibraryGeneration)) return false;
     const requestedBoardId = value?.activeBoardId ?? "";
     if (typeof requestedBoardId !== "string" || (requestedBoardId !== "" && !id(requestedBoardId))) throw new Error("Invalid active board");
-    const nextAudio = audioState(value?.settings);
-    const settingsChanged = JSON.stringify(audio.settings) !== JSON.stringify(nextAudio.settings);
-    const volumesChanged = JSON.stringify(audio.volumes) !== JSON.stringify(nextAudio.volumes);
+    // A pending library load can supply the boards without reverting newer audio.
+    const previousAudio = audio;
+    const nextAudio = currentUpdate(owner, appliedAudioGeneration) ? audioState(value?.settings) : audio;
     const boards = [];
     // Reserve the envelope and the longest valid active ID, including the
     // completeness marker, before accounting for metadata entries.
@@ -305,6 +321,7 @@ function createExternalControlBridge({
       : live.activeBoardId;
     const boardChanged = live.activeBoardId !== activeBoardId;
     appliedLibraryGeneration = owner.generation;
+    if (nextAudio !== audio) appliedAudioGeneration = owner.generation;
     if (updatesBoard) appliedBoardGeneration = owner.generation;
     libraryPublished = true;
     library = { boards, ...(incomplete ? { incomplete: true } : {}) };
@@ -313,8 +330,7 @@ function createExternalControlBridge({
     audio = nextAudio;
     if (changed) event("library.changed", getLibrary());
     if (boardChanged) event("board.changed", { activeBoardId });
-    if (settingsChanged) event("settings.changed", audio.settings);
-    if (volumesChanged) event("volumes.changed", audio.volumes);
+    publishAudioChanges(previousAudio);
     return true;
   }
 
@@ -771,10 +787,9 @@ function createExternalControlBridge({
   function start(loadLibrary) {
     stopped = false;
     const owner = { token: documentToken, generation };
-    const hadLibrary = libraryPublished;
     return serial(async () => {
       await initialize();
-      if (loadLibrary && !hadLibrary) {
+      if (loadLibrary && !libraryPublished) {
         try {
           const value = await loadLibrary();
           updateLibrary(value, owner);
@@ -835,7 +850,7 @@ function createExternalControlBridge({
     });
   }
 
-  return { start, stop, getState, getSettings, setSettings, regenerateToken, beginUpdate, setDocument, updateLibrary, updateLiveState, getSnapshot };
+  return { start, stop, getState, getSettings, setSettings, regenerateToken, beginUpdate, setDocument, updateLibrary, updateAudio, updateLiveState, getSnapshot };
 }
 
 module.exports = { createExternalControlBridge, launcherPath, PROTOCOL_VERSION, DEFAULT_PORT, MAX_IMAGE_DATA_BYTES, HTTP_PRESS_TIMEOUT_MS };
