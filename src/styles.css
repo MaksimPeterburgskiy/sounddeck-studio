@@ -572,8 +572,18 @@ small { color: var(--text-dim); font-size: 12px; }
   grid-template-columns: repeat(auto-fill, minmax(218px, 1fr));
   gap: 16px;
   padding-bottom: 32px;
-  /* PadGrid keeps its own scroll position when the columns reflow. */
-  overflow-anchor: none;
+}
+/* PadGrid keeps its own scroll position when the columns reflow. */
+.soundGrid.windowed { overflow-anchor: none; }
+/* Empty cards behind the pads, for scrolling that outruns the next render. The
+   element never changes while scrolling and has its own layer, so the browser
+   doesn't repaint it as pads mount. Cards are 4px smaller on each side than a
+   pad, so a pad that lifts on hover still covers its own. */
+.padPlaceholders {
+  --gap: 16px;
+  grid-column: 1 / -1;
+  will-change: transform;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Crect x='4.5' y='4.5' rx='8' style='width:calc(100%25 - 25px);height:calc(100%25 - 25px)' fill='%23121419' stroke='%23262b34'/%3E%3C/svg%3E") 0 0 / calc(var(--pad-w) + var(--gap)) calc(var(--pad-h) + var(--gap));
 }
 /* An empty copy of the grid: reports its columns without any pads in the way. */
 .soundGrid.padRuler { height: 0; padding: 0; }
@@ -2235,6 +2245,10 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
   .sideNavDivider { grid-column: 1 / -1; }
   .boards { max-height: 170px; }
   .soundGrid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; padding-bottom: 60vh; }
+  .padPlaceholders {
+    --gap: 10px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Crect x='4.5' y='4.5' rx='8' style='width:calc(100%25 - 19px);height:calc(100%25 - 19px)' fill='%23121419' stroke='%23262b34'/%3E%3C/svg%3E");
+  }
   .wave { gap: 1px; }
   .pad { min-height: 200px; }
   .inspector {

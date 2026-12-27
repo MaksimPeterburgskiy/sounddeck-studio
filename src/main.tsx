@@ -57,7 +57,7 @@ import { findVirtualAudioCandidates, getDefaultDeviceLabel, isSelectableMediaDev
 import type { VirtualAudioCandidate } from "./lib/devices";
 import { acceleratorLooksReserved, formatBytes, formatDuration, getDefaultSoundEffects, makeBoard, nextBoard, normalizeLibrary, normalizeSoundEffects, now, RETRIGGER_MODES, retriggerModeLabel, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./lib/model";
 import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, getHotkeyBindings, orderTokens, sameHotkeyBindings } from "./lib/hotkeys";
-import { mountedPads, padAnchorAt, padAnchorTop, padIndexAt, padPosition, padRowCount, samePadLayout, visiblePadRows } from "./lib/padGrid";
+import { FULL_GRID_PADS, mountedPads, padAnchorAt, padAnchorTop, padIndexAt, padPosition, padRowCount, samePadLayout, visiblePadRows } from "./lib/padGrid";
 import type { PadLayout, PadRows } from "./lib/padGrid";
 import { fitPeaks, makeWaveform } from "./lib/waveform";
 import { compressorCurveDb, eqResponseDb, expanderCurveDb, highPassResponseDb, limiterCurveDb } from "./lib/micCurves";
@@ -972,21 +972,58 @@ function App() {
     // Move the dragged pad to the grid cell its centre currently overlaps.
     const placeAtPointer = () => {
       const grid = gridRef.current;
-      const layout = padLayoutRef.current;
-      const count = libraryRef.current?.boards.find((board) => board.id === startBoardId)?.sounds.length;
-      if (!grid || !layout || !count) return;
-      // Treat the whole grid (including the dragged pad's own cell) as a
-      // uniform row x column matrix and resolve the card to a target cell,
-      // then move the pad there. Including the dragged cell keeps the grid
-      // hole-free, so "end of a row" is a real cell and the corners are stable.
-      // Cells come from the layout rather than the DOM: off-screen pads aren't
-      // mounted, and in-flight slide animations would skew the boxes.
-      const origin = grid.getBoundingClientRect();
+      if (!grid) return;
       // Resolve placement from the dragged card's centre (not the grab point,
       // which sits in a corner) — it tracks where the card visually sits.
       const pointX = lastX - offsetX + rect.width / 2;
       const pointY = lastY - offsetY + rect.height / 2;
-      const target = padIndexAt(layout, count, pointX - origin.left, pointY - origin.top);
+      // A windowed grid has no boxes to read for its off-screen pads.
+      const layout = padLayoutRef.current;
+      if (layout) {
+        const count = libraryRef.current?.boards.find((board) => board.id === startBoardId)?.sounds.length || 1;
+        const { left, top } = grid.getBoundingClientRect();
+        movePadToIndex(startBoardId, soundId, padIndexAt(layout, count, pointX - left, pointY - top));
+        return;
+      }
+      // Treat the whole grid (including the dragged pad's own cell) as a
+      // uniform row x column matrix and resolve the card to a target cell,
+      // then move the pad there. Including the dragged cell keeps the grid
+      // hole-free, so "end of a row" is a real cell and the corners are stable.
+      // Layout coords (offset*) are used so in-flight slide animations don't
+      // skew the boxes.
+      const pads = Array.from(grid.querySelectorAll<HTMLElement>(".pad[data-sound-id]"));
+      if (!pads.length) return;
+      const origin = (pads[0].offsetParent ?? document.body).getBoundingClientRect();
+      const boxes = pads.map((padEl) => ({
+        top: origin.top + padEl.offsetTop,
+        bottom: origin.top + padEl.offsetTop + padEl.offsetHeight,
+        right: origin.left + padEl.offsetLeft + padEl.offsetWidth
+      }));
+      const total = boxes.length;
+      // Column count = pads sharing the first row's top.
+      let cols = 0;
+      while (cols < total && boxes[cols].top <= boxes[0].top + 4) cols += 1;
+      cols = Math.max(1, cols);
+      const colRights = boxes.slice(0, cols).map((box) => box.right);
+      // Distinct rows, top to bottom.
+      const rows: { top: number; bottom: number }[] = [];
+      for (const box of boxes) {
+        const last = rows[rows.length - 1];
+        if (!last || box.top > last.top + 4) rows.push({ top: box.top, bottom: box.bottom });
+        else last.bottom = Math.max(last.bottom, box.bottom);
+      }
+      let target: number;
+      if (pointY > rows[rows.length - 1].bottom) {
+        target = total - 1; // below everything → end of the list
+      } else {
+        // Both axes use the cell's far edge (bottom / right) so the card's
+        // centre maps into whichever cell it visually overlaps.
+        let rowIdx = rows.findIndex((row) => pointY <= row.bottom);
+        if (rowIdx < 0) rowIdx = 0; // above the grid → first row
+        let col = colRights.findIndex((right) => pointX <= right);
+        if (col < 0) col = cols - 1; // right of the last column
+        target = Math.min(rowIdx * cols + col, total - 1);
+      }
       movePadToIndex(startBoardId, soundId, target);
     };
 
@@ -1720,19 +1757,21 @@ type PadActions = {
 };
 
 function measurePadLayout(ruler: HTMLElement, grid: HTMLElement): PadLayout | null {
-  const pad = grid.querySelector<HTMLElement>(".pad");
-  if (!pad) return null;
+  const pads = Array.from(grid.querySelectorAll(".pad"));
+  if (!pads.length) return null;
   const { gridTemplateColumns, columnGap, rowGap } = getComputedStyle(ruler);
   const columns = gridTemplateColumns.split(" ");
-  // Rows stretch pads to the last measured height, so read this one unstretched.
-  pad.style.alignSelf = "start";
-  const rowHeight = parseFloat(getComputedStyle(pad).height);
-  pad.style.alignSelf = "";
+  // Rows stretch their pads, so read the heights unstretched. The tallest wins.
+  grid.style.alignItems = "start";
+  const rowHeight = Math.max(...pads.map((pad) => parseFloat(getComputedStyle(pad).height)));
+  grid.style.alignItems = "";
   return { columns: columns.length, columnWidth: parseFloat(columns[0]), columnGap: parseFloat(columnGap), rowHeight, rowGap: parseFloat(rowGap) };
 }
 
-// Mounts only the rows near the viewport. The grid keeps a track for every row,
-// so mounted pads sit in their real cells and the page keeps its full height.
+// Boards of up to FULL_GRID_PADS mount every pad in a plain CSS grid. Larger ones
+// are windowed: only the rows near the viewport are mounted. A windowed grid keeps
+// a track for every row, so mounted pads sit in their real cells and the page
+// keeps its full height.
 function PadGrid({ gridRef, layoutRef, sounds, outputLabels, engine, selectedId, playingIds, failedHotkeys, draggingId, onPlay, onRelease, ...actions }: PadActions & {
   gridRef: React.RefObject<HTMLDivElement | null>;
   layoutRef: React.RefObject<PadLayout | null>;
@@ -1751,12 +1790,16 @@ function PadGrid({ gridRef, layoutRef, sounds, outputLabels, engine, selectedId,
   const rulerRef = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<{ index: number; offset: number } | null>(null);
   const anchoredScrollRef = useRef(-1);
+  const pendingTopRef = useRef<number | null>(null);
+  const lastTopRef = useRef(0);
   const orderRef = useRef<SoundSlot[]>([]);
   const slidesRef = useRef(new WeakMap<Element, Animation>());
 
+  const windowed = sounds.length > FULL_GRID_PADS;
+
   const showRows = (layout: PadLayout, top: number) => {
-    layoutRef.current = layout;
-    const rows = visiblePadRows(layout, sounds.length, top, window.innerHeight);
+    const rows = visiblePadRows(layout, sounds.length, top, window.innerHeight, top - lastTopRef.current);
+    lastTopRef.current = top;
     setView((current) => current?.layout === layout && current.rows.first === rows.first && current.rows.last === rows.last ? current : { layout, rows });
   };
 
@@ -1766,48 +1809,78 @@ function PadGrid({ gridRef, layoutRef, sounds, outputLabels, engine, selectedId,
     if (grid && layout) showRows(layout, -grid.getBoundingClientRect().top);
   });
 
-  // Reflowing the columns moves every pad to a different row. Scroll with the
-  // pad that was at the top, and keep it until the user scrolls so that
-  // resizing back and forth returns to the same place.
+  // A new layout moves every pad. Scroll with the pad that was at the top, and
+  // keep it until the user scrolls so that resizing back and forth returns to
+  // the same place. The browser's scroll anchoring covers a fully mounted grid.
+  const changeLayout = (previous: PadLayout, layout: PadLayout) => {
+    const top = -gridRef.current!.getBoundingClientRect().top;
+    if (windowed && top > 0) anchorRef.current ??= padAnchorAt(previous, top);
+    const nextTop = windowed && anchorRef.current ? padAnchorTop(layout, anchorRef.current) : top;
+    if (nextTop !== top) pendingTopRef.current = nextTop;
+    showRows(layout, nextTop);
+  };
+
   const updateLayout = useEventCallback(() => {
     const grid = gridRef.current;
     const previous = view?.layout;
     const layout = grid && rulerRef.current && measurePadLayout(rulerRef.current, grid);
-    if (!grid || !previous || !layout || samePadLayout(previous, layout)) return;
-    const top = -grid.getBoundingClientRect().top;
-    if (top > 0) anchorRef.current ??= padAnchorAt(previous, top);
-    const anchor = anchorRef.current;
-    const nextTop = anchor ? padAnchorTop(layout, anchor) : top;
-    flushSync(() => showRows(layout, nextTop));
-    if (!anchor) return;
-    window.scrollBy(0, grid.getBoundingClientRect().top + nextTop);
-    anchoredScrollRef.current = window.scrollY;
+    if (!previous) return;
+    // An empty board has nothing to measure, so measure again once it has a pad.
+    if (!layout) setView(null);
+    else if (!samePadLayout(previous, layout)) flushSync(() => changeLayout(previous, layout));
   });
 
   useLayoutEffect(updateRows, [sounds.length, updateRows]);
 
+  const layout = view?.layout;
+  useLayoutEffect(() => {
+    layoutRef.current = windowed && layout ? layout : null;
+  }, [windowed, layout, layoutRef]);
+
+  useLayoutEffect(() => {
+    if (pendingTopRef.current === null) return;
+    window.scrollBy(0, gridRef.current!.getBoundingClientRect().top + pendingTopRef.current);
+    anchoredScrollRef.current = window.scrollY;
+    pendingTopRef.current = null;
+  }, [layout, gridRef]);
+
+  // Windowed rows must all be one height. A pad that needs more grows its row
+  // and pushes the last pad down, so give every row that height instead.
+  useLayoutEffect(() => {
+    const grid = gridRef.current;
+    if (!windowed || !layout || !grid) return;
+    const pads = grid.querySelectorAll<HTMLElement>(".pad");
+    const drift = pads[pads.length - 1].offsetTop - pads[0].offsetTop - padPosition(layout, sounds.length - 1).y;
+    if (Math.abs(drift) <= 1) return;
+    const measured = rulerRef.current && measurePadLayout(rulerRef.current, grid);
+    if (measured && measured.rowHeight > layout.rowHeight) changeLayout(layout, { ...layout, rowHeight: measured.rowHeight });
+  }, [windowed, view, sounds]);
+
   useEffect(() => {
+    const observer = new ResizeObserver(updateLayout);
+    observer.observe(rulerRef.current!);
+    return () => observer.disconnect();
+  }, [updateLayout]);
+
+  useEffect(() => {
+    if (!windowed) return;
     // Render in the same frame as the scroll so fast scrolling doesn't outrun the pads.
     const onScroll = () => {
       if (Math.abs(window.scrollY - anchoredScrollRef.current) >= 1) anchorRef.current = null;
       flushSync(updateRows);
     };
-    const observer = new ResizeObserver(updateLayout);
-    observer.observe(rulerRef.current!);
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("resize", updateRows);
     return () => {
-      observer.disconnect();
       window.removeEventListener("scroll", onScroll);
       window.removeEventListener("resize", updateRows);
     };
-  }, [updateLayout, updateRows]);
+  }, [windowed, updateRows]);
 
   // Fade in pads that are new to the board, and slide the others to their new
   // slots whenever the order changes. Pads that only scroll into view do neither.
   // Slides start from the previous slot rather than the on-screen position, so
   // rapid reorders don't compound into jumpy deltas.
-  const layout = view?.layout;
   useLayoutEffect(() => {
     const previous = orderRef.current;
     if (!layout || (previous.length === sounds.length && previous.every((sound, index) => sound.id === sounds[index].id))) return;
@@ -1858,15 +1931,23 @@ function PadGrid({ gridRef, layoutRef, sounds, outputLabels, engine, selectedId,
       if (sound.id === focusedId) pinned.push(index - 1, index, index + 1);
     });
   }
-  const mounted = view ? mountedPads(view.layout, sounds.length, view.rows, pinned) : sounds.length ? [0] : [];
+  const columns = view?.layout.columns ?? 1;
+  const mounted = !windowed ? sounds.map((_, index) => index)
+    : view ? mountedPads(view.layout, sounds.length, view.rows, pinned) : [0];
 
   return (
     <>
       <div className="soundGrid padRuler" ref={rulerRef} aria-hidden="true" />
       <div
-        className="soundGrid"
+        className={windowed ? "soundGrid windowed" : "soundGrid"}
         ref={gridRef}
-        style={view && sounds.length ? { gridTemplateRows: `repeat(${padRowCount(view.layout, sounds.length)}, ${view.layout.rowHeight}px)` } : undefined}
+        role={windowed ? "feed" : undefined}
+        aria-label={windowed ? "Sounds" : undefined}
+        style={windowed && view ? {
+          gridTemplateRows: `repeat(${padRowCount(view.layout, sounds.length)}, minmax(${view.layout.rowHeight}px, auto))`,
+          "--pad-w": `${view.layout.columnWidth}px`,
+          "--pad-h": `${view.layout.rowHeight}px`
+        } as React.CSSProperties : undefined}
         onFocus={(event) => setFocusedId(event.target.closest<HTMLElement>(".pad")?.dataset.soundId ?? "")}
         onBlur={(event) => {
           // Moving to another pad is handled by its focus event. Unpinning here
@@ -1876,6 +1957,7 @@ function PadGrid({ gridRef, layoutRef, sounds, outputLabels, engine, selectedId,
           setFocusedId("");
         }}
       >
+        {windowed && view && <div className="padPlaceholders" style={{ gridRow: `1 / ${Math.floor(sounds.length / columns) + 1}` }} aria-hidden="true" />}
         {mounted.map((index) => {
           const sound = sounds[index];
           return (
@@ -1883,8 +1965,10 @@ function PadGrid({ gridRef, layoutRef, sounds, outputLabels, engine, selectedId,
               key={sound.id}
               {...actions}
               sound={sound}
-              row={view ? Math.floor(index / view.layout.columns) + 1 : undefined}
-              column={view ? index % view.layout.columns + 1 : undefined}
+              row={windowed ? Math.floor(index / columns) + 1 : undefined}
+              column={windowed ? index % columns + 1 : undefined}
+              position={windowed ? index + 1 : undefined}
+              boardSize={windowed ? sounds.length : undefined}
               outputLabel={outputLabels[sound.outputTarget]}
               engine={engine}
               selected={selectedId === sound.id}
@@ -1903,8 +1987,11 @@ function PadGrid({ gridRef, layoutRef, sounds, outputLabels, engine, selectedId,
 
 const SoundPad = React.memo(function SoundPad(props: PadActions & {
   sound: SoundSlot;
+  // Set when only part of the board is mounted.
   row?: number;
   column?: number;
+  position?: number;
+  boardSize?: number;
   outputLabel: string;
   engine: AudioEngine | null;
   selected: boolean;
@@ -1951,6 +2038,9 @@ const SoundPad = React.memo(function SoundPad(props: PadActions & {
     <article
       className={`pad${props.selected ? " selected" : ""}${props.playing ? " playing" : ""}${props.dragging ? " dragging" : ""}`}
       data-sound-id={sound.id}
+      aria-label={props.position ? sound.title : undefined}
+      aria-posinset={props.position}
+      aria-setsize={props.boardSize}
       style={{ "--pad": sound.color, gridRow: props.row, gridColumn: props.column } as React.CSSProperties}
     >
       <div

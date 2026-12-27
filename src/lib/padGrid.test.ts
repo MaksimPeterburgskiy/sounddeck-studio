@@ -10,6 +10,13 @@ describe("visiblePadRows", () => {
     expect(visiblePadRows(layout, 1000, 2500, 900)).toEqual({ first: 8, last: 15 });
   });
 
+  it("looks ahead by the last scroll, up to a screen, but not after a jump", () => {
+    expect(visiblePadRows(layout, 1000, 2500, 900, 500)).toEqual({ first: 8, last: 17 });
+    expect(visiblePadRows(layout, 1000, 2500, 900, -500)).toEqual({ first: 6, last: 15 });
+    expect(visiblePadRows(layout, 1000, 2500, 900, 1500)).toEqual({ first: 8, last: 19 });
+    expect(visiblePadRows(layout, 1000, 2500, 900, 5000)).toEqual({ first: 8, last: 15 });
+  });
+
   it("stays inside the board", () => {
     expect(visiblePadRows(layout, 1000, -300, 900)).toEqual({ first: 0, last: 4 });
     expect(visiblePadRows(layout, 1000, 62000, 900)).toEqual({ first: 246, last: 249 });

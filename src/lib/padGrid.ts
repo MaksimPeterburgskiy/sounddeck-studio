@@ -1,5 +1,6 @@
-// Geometry for the board's pad grid. Every pad is the same size, so rows,
-// pad positions and drop targets all follow from one measured pad.
+// Geometry for large boards, which only mount the pads near the viewport. Every
+// row is the same height, so rows, pad positions and drop targets all follow
+// from one measured layout.
 
 export interface PadLayout {
   columns: number;
@@ -14,6 +15,9 @@ export interface PadRows {
   first: number;
   last: number;
 }
+
+/** Largest board that mounts every pad. */
+export const FULL_GRID_PADS = 200;
 
 const OVERSCAN_ROWS = 2;
 
@@ -38,12 +42,15 @@ export function padPosition(layout: PadLayout, index: number) {
 
 /**
  * Rows to mount for a viewport `top` px below the grid's top edge (negative
- * while the grid starts below the top of the viewport).
+ * while the grid starts below the top of the viewport). `travel` is how far the
+ * last scroll moved. Up to a screen of rows is added in that direction so a fast
+ * fling doesn't outrun the pads. A jump of over four screens isn't a fling.
  */
-export function visiblePadRows(layout: PadLayout, count: number, top: number, viewportHeight: number): PadRows {
+export function visiblePadRows(layout: PadLayout, count: number, top: number, viewportHeight: number, travel = 0): PadRows {
+  const ahead = Math.abs(travel) > 4 * viewportHeight ? 0 : clamp(travel, -viewportHeight, viewportHeight);
   const lastRow = Math.max(0, padRowCount(layout, count) - 1);
-  const first = Math.floor(top / rowStride(layout)) - OVERSCAN_ROWS;
-  const last = Math.floor((top + viewportHeight) / rowStride(layout)) + OVERSCAN_ROWS;
+  const first = Math.floor((top + Math.min(0, ahead)) / rowStride(layout)) - OVERSCAN_ROWS;
+  const last = Math.floor((top + viewportHeight + Math.max(0, ahead)) / rowStride(layout)) + OVERSCAN_ROWS;
   return { first: clamp(first, 0, lastRow), last: clamp(last, 0, lastRow) };
 }
 
