@@ -3324,7 +3324,7 @@ function SettingsPanel({ windowsRoute, settings, soundCount, startupSettings, st
       : undefined;
   return (
     <div className="settingsPanel">
-      <SettingsCard id="sound-defaults" title="Defaults for new sounds" description="New imports and recordings use these settings. Each button updates one setting across all boards.">
+      <SettingsCard id="sound-defaults" title="Defaults for new sounds" description="New imports and recordings use these settings.">
         <SoundPlaybackFields
           value={settings.soundDefaults}
           outputLabels={outputLabels}
