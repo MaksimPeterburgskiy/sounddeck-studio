@@ -116,6 +116,8 @@ export class ClipStreamNode {
     old.gain.gain.linearRampToValueAtTime(0, faded);
     for (const source of old.sources) source.stop(faded);
     this.run = this.createRun(time, position);
+    // The source can start one frame before its scheduled gain change.
+    this.run.gain.gain.value = 0;
     this.run.gain.gain.setValueAtTime(0, time);
     this.run.gain.gain.linearRampToValueAtTime(1, faded);
     while (this.chunks.length && this.chunks[0].position + this.chunks[0].frames <= position) this.chunks.shift();
