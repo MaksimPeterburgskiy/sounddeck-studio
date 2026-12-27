@@ -25,9 +25,9 @@ describe("visiblePadRows", () => {
 });
 
 describe("spare rows", () => {
-  it("allows a screen on each side, within what a fully mounted board can hold", () => {
+  it("allows a screen on each side, within the limit on mounted pads", () => {
     expect(sparePadRows(layout, { first: 8, last: 15 }, 900)).toBe(4);
-    // 45 rows needed of the 50 that hold 200 pads.
+    // 45 rows needed of the 50 that make up the limit of 200 pads.
     expect(sparePadRows(layout, { first: 0, last: 44 }, 10000)).toBe(1);
     expect(sparePadRows({ ...layout, columns: 16 }, { first: 0, last: 14 }, 2160)).toBe(0);
   });

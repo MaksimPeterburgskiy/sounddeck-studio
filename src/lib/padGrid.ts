@@ -16,8 +16,14 @@ export interface PadRows {
   last: number;
 }
 
-/** Largest board that mounts every pad. */
-export const FULL_GRID_PADS = 200;
+/**
+ * Largest board that mounts every pad. Smaller boards open fast enough and
+ * scroll with less work when nothing has to mount on the way.
+ */
+export const FULL_GRID_PADS = 100;
+
+/** Pads a larger board may mount once its spare rows are in. */
+const MOUNTED_PADS = 200;
 
 const OVERSCAN_ROWS = 2;
 
@@ -57,11 +63,11 @@ export function visiblePadRows(layout: PadLayout, count: number, top: number, vi
 /**
  * How many rows beyond the needed ones to mount on each side while scrolling is
  * paused: up to a screen. The total, including rows that were scrolled past and
- * not dropped yet, stays within what a fully mounted board can hold.
+ * not dropped yet, stays within MOUNTED_PADS unless the needed rows exceed it.
  */
 export function sparePadRows(layout: PadLayout, needed: PadRows, viewportHeight: number) {
   const screen = Math.ceil(viewportHeight / rowStride(layout));
-  const room = Math.floor(FULL_GRID_PADS / layout.columns) - (needed.last - needed.first + 1);
+  const room = Math.floor(MOUNTED_PADS / layout.columns) - (needed.last - needed.first + 1);
   return clamp(Math.floor(room / 4), 0, screen);
 }
 
