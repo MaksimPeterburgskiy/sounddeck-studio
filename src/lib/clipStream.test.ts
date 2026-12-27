@@ -54,13 +54,19 @@ afterEach(() => {
 });
 
 describe("ClipStreamNode", () => {
-  it("plays pieces end to end and decodes only a few seconds ahead", async () => {
+  it("plays pieces end to end while building up a few seconds of lead", async () => {
     const { decoder, state } = decoderOf(120);
     const node = await open(decoder);
     const begin = node.start();
     await settle();
 
-    expect(state.decoded).toBeLessThan(25);
+    // A few pieces at first, so other clips that are playing keep the processor.
+    expect(state.decoded).toBeLessThan(8);
+    await finish(context.bufferSources.slice(0, 4));
+    await finish(context.bufferSources.slice(4, 8));
+    const ahead = state.decoded - 8;
+    expect(ahead).toBeGreaterThan(18);
+    expect(ahead).toBeLessThan(25);
     starts().forEach(([time, offset, duration], index) => {
       expect(time).toBeCloseTo(begin + index / 2, 9);
       expect(offset).toBe(0);
@@ -70,7 +76,7 @@ describe("ClipStreamNode", () => {
     });
 
     const before = state.decoded;
-    await finish(context.bufferSources.slice(0, 4));
+    await finish(context.bufferSources.slice(8, 12));
     expect(state.decoded).toBe(before + 4);
     node.stop();
   });

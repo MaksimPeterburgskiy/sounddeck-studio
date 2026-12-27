@@ -2,6 +2,8 @@ import type { ClipChunk, ClipDecoder, ClipRegion } from "./clipDecoder";
 
 /** Audio scheduled ahead of playback, so a busy window doesn't interrupt the clip. */
 const AHEAD_SEC = 10;
+/** Chunks decoded in one go. Building up the lead gradually leaves the processor to what is already playing. */
+const FILL_CHUNKS = 4;
 /** Clips whose file index stays in memory, so playing them again starts sooner. */
 const OPEN_CLIPS = 4;
 const SPEED_FADE_SEC = 0.02;
@@ -187,7 +189,7 @@ export class ClipStreamNode {
     if (this.filling || this.complete || !this.run) return;
     this.filling = true;
     try {
-      while (!this.stopped && this.timeOf(this.decodedTo, this.run) < this.context.currentTime + AHEAD_SEC) {
+      for (let count = 0; count < FILL_CHUNKS && this.timeOf(this.decodedTo, this.run) < this.context.currentTime + AHEAD_SEC; count += 1) {
         const { value, done } = await this.decoding.next();
         if (this.stopped) return;
         if (done) {
