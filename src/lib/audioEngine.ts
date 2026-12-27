@@ -265,8 +265,11 @@ export class AudioEngine {
     else await new Promise<void>((resolve) => this.waitingImports.push(resolve));
     try {
       if (this.disposed) return;
-      // Keep small imports warm. For larger batches, divide a fixed PCM
-      // allowance evenly so cache admission doesn't depend on decode order.
+      // Playback may have finished decoding while we waited for a slot.
+      const cached = this.cache.get(sound.mediaPath);
+      if (cached) return cached;
+      // Divide the cache allowance evenly across large batches. Chunked
+      // WAVs also have a limit in small batches.
       const maxBytes = batchSize <= 8 ? Infinity : BULK_IMPORT_CACHE_BYTES / batchSize;
       const wavBudget = Math.min(maxBytes, WAV_IMPORT_CACHE_BYTES / batchSize);
       const wav = await analyzePcmWav(sound, this.decodeContext, wavBudget).catch(() => undefined);

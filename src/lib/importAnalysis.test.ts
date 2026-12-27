@@ -80,6 +80,16 @@ describe("import analysis", () => {
     expect(result[7].waveform).toEqual(Array(48).fill(0));
   });
 
+  it("reuses a large WAV already decoded by playback before import analysis", async () => {
+    const sound = makeSound({ mediaPath: "played.wav", size: 64 * 1024 * 1024 });
+    Object.assign(FakeOfflineAudioContext.latest, { sampleRate: 48000 });
+    window.sounddeck.readMediaRange = vi.fn();
+    const played = await engine.preload(sound);
+
+    expect(await engine.preloadImport(sound, 9)).toBe(played);
+    expect(window.sounddeck.readMediaRange).not.toHaveBeenCalled();
+  });
+
   it("uses the normal decoder when a large WAV cannot be probed", async () => {
     const sound = makeSound({ mediaPath: "large.wav", size: 64 * 1024 * 1024 });
     Object.assign(FakeOfflineAudioContext.latest, { sampleRate: 48000 });
