@@ -1364,10 +1364,10 @@ handleTrustedIpc("media:read", async (_event, mediaPath, speculative = false) =>
   if (!speculative) foregroundRead++;
   const generation = foregroundRead;
   const data = await fs.readFile(resolved);
-  if (speculative && generation !== foregroundRead) return null;
   // Direct carries 10 ms mic packets on this same IPC path. Copying a large
   // WAV can exceed its 45 ms deadline, even if the renderer was idle at read time.
-  if (speculative && data.byteLength > 8 * 1024 ** 2 && directMic.getStatus().state === "active") return null;
+  if (speculative && data.byteLength > 8 * 1024 ** 2 && directMic.getStatus().state === "active") return "direct-mic";
+  if (speculative && generation !== foregroundRead) return "playback";
   return toArrayBuffer(data);
 });
 

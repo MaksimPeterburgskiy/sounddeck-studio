@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { PreloadSkipReason } from "../types";
 import { AudioEngine } from "./audioEngine";
 import { normalizeSoundEffects } from "./model";
 import { beginAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./controlReadiness";
@@ -69,7 +70,7 @@ describe("AudioEngine idle reads", () => {
   it("skips a suppressed transfer without retrying it or blocking the next clip", async () => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     try {
-      const read = vi.mocked(window.sounddeck.readMedia).mockResolvedValueOnce(null);
+      const read = vi.mocked(window.sounddeck.readMedia).mockResolvedValueOnce("direct-mic");
       engine.preloadHotkeys([
         makeSound({ mediaPath: "large", hotkey: "A", duration: 60 }),
         makeSound({ mediaPath: "small", hotkey: "B", duration: 15 })
@@ -82,10 +83,26 @@ describe("AudioEngine idle reads", () => {
     }
   });
 
+  it("retries an interrupted idle read even when the foreground clip has already started", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const idle = deferred<ArrayBuffer | PreloadSkipReason>();
+      const read = vi.mocked(window.sounddeck.readMedia).mockReturnValueOnce(idle.promise);
+      engine.preloadHotkeys([makeSound({ mediaPath: "idle", hotkey: "A", duration: 15 })]);
+      await vi.advanceTimersByTimeAsync(4100);
+      await engine.play(makeSound({ mediaPath: "foreground" }));
+      idle.resolve("playback");
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(read.mock.calls.map(([path]) => path)).toEqual(["idle", "foreground", "idle"]);
+    } finally {
+      await engine.dispose();
+    }
+  });
+
   it.each([false, true])("prioritizes a cold press during an idle read (idle clip also pressed: %s)", async (joined) => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     try {
-      const idle = deferred<ArrayBuffer | null>();
+      const idle = deferred<ArrayBuffer | PreloadSkipReason>();
       const foreground = deferred<ArrayBuffer>();
       const read = vi.mocked(window.sounddeck.readMedia);
       read.mockReturnValueOnce(idle.promise).mockReturnValueOnce(foreground.promise);
@@ -96,7 +113,7 @@ describe("AudioEngine idle reads", () => {
       // The main process can suppress an idle IPC reply. A press that already
       // joined it must then get a foreground read without waiting for idle time.
       const second = joined && engine.play(clip);
-      idle.resolve(joined ? null : new ArrayBuffer(8));
+      idle.resolve(joined ? "playback" : new ArrayBuffer(8));
       await vi.advanceTimersByTimeAsync(100);
       if (joined) expect(await second).toEqual(expect.any(String));
       else expect(decodeContext().decodeAudioData).not.toHaveBeenCalled();

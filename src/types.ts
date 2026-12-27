@@ -283,6 +283,8 @@ export interface SoundLibrary {
   boards: SoundBoard[];
 }
 
+export type PreloadSkipReason = "playback" | "direct-mic";
+
 export interface MediaImportResult {
   ok: boolean;
   id?: string;
@@ -397,7 +399,7 @@ declare global {
       downloadMedia: (urls: string[]) => Promise<MediaImportResult[]>;
       readMedia: {
         (mediaPath: string): Promise<ArrayBuffer>;
-        (mediaPath: string, speculative: boolean): Promise<ArrayBuffer | null>;
+        (mediaPath: string, speculative: boolean): Promise<ArrayBuffer | PreloadSkipReason>;
       };
       onCableCaptureDemand: (outputLabel: string, callback: (demand: boolean | null) => void) => () => void;
       getWindowsAudio: () => Promise<WindowsAudioState>;

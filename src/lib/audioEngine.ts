@@ -123,9 +123,10 @@ export class AudioEngine {
   // the buffer for a path the slot has since been re-pointed at (e.g. after a permanent cut).
   private cache = new DecodedAudioCache(async (mediaPath, beforeDecode) => {
     const data = await window.sounddeck.readMedia(mediaPath, !!beforeDecode);
-    beforeDecode?.(data === null);
-    // If a press joined a speculative read that yielded to another key, retry on demand.
-    return this.decodeContext.decodeAudioData(data ?? await window.sounddeck.readMedia(mediaPath));
+    const skipped = typeof data === "string";
+    beforeDecode?.(skipped ? data : undefined);
+    // A press that joined a suppressed idle read still needs the audio.
+    return this.decodeContext.decodeAudioData(skipped ? await window.sounddeck.readMedia(mediaPath) : data);
   });
   private hotkeyPreloader: HotkeyPreloader;
   private active = new Map<string, ActiveVoice[]>();

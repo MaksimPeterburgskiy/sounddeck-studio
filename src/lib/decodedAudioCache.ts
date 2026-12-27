@@ -1,3 +1,5 @@
+import type { PreloadSkipReason } from "../types";
+
 const MIB = 1024 * 1024;
 
 /** How long an unused clip larger than the whole budget stays decoded. */
@@ -37,7 +39,7 @@ export class DecodedAudioCache {
   private longClipTimer?: ReturnType<typeof setTimeout>;
 
   constructor(
-    private decode: (mediaPath: string, beforeDecode?: (interrupted: boolean) => void) => Promise<AudioBuffer>,
+    private decode: (mediaPath: string, beforeDecode?: (reason?: PreloadSkipReason) => void) => Promise<AudioBuffer>,
     private budgetBytes = decodedAudioBudget()
   ) {}
 
@@ -147,14 +149,15 @@ export class DecodedAudioCache {
   private startLoad(mediaPath: string, retry?: () => void) {
     // The read can take long enough for another key to arrive. Yield before starting
     // non-cancellable Web Audio work, unless a press has claimed this very clip.
-    const beforeDecode = (interrupted: boolean) => {
+    const beforeDecode = (reason?: PreloadSkipReason) => {
       if (!load.prefetch) return;
       if (!this.loads.has(load)) throw new DOMException("Preload cancelled", "AbortError");
       const busy = [...this.loads].some(other => other !== load && other.joinable);
-      if (interrupted || busy) {
+      if (reason || busy) {
         this.loads.delete(load);
-        // A skipped transfer during live mic capture should not spin on the same file.
-        if (busy) retry?.();
+        // Playback may have finished before the IPC reply arrived. Only the
+        // live mic limit should skip this candidate for the rest of the scan.
+        if (reason !== "direct-mic") retry?.();
         throw new DOMException("Preload skipped", "AbortError");
       }
     };
