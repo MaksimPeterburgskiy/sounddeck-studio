@@ -688,7 +688,7 @@ export class AudioEngine {
 
   /**
    * Wire high → [compressor] → [limiter] → dry/convolver, including only the enabled nodes.
-   * Chromium's DynamicsCompressorNode adds ~5 ms of lookahead latency and fades in from
+   * Chromium's DynamicsCompressorNode adds 6 ms of lookahead latency and fades in from
    * silence while its internal envelope warms up — even at pass-through settings — so
    * disabled dynamics nodes must stay out of the signal path entirely.
    */
@@ -769,7 +769,12 @@ export class AudioEngine {
   }
 
   private effectTailMs(effects: ActiveEffectChain[]) {
-    return Math.max(0, ...effects.map((chain) => chain.reverb && chain.reverb.mix > 0 ? chain.reverb.decaySec * 1000 : 0));
+    return Math.max(0, ...effects.map((chain) => {
+      if (chain.reverb && chain.reverb.mix > 0) return chain.reverb.decaySec * 1000;
+      // The compressor and limiter can hold 6 ms each after the source ends.
+      // Allow another render block before disconnecting them.
+      return chain.compressorWired || chain.limiterWired ? 20 : 0;
+    }));
   }
 
   private getReverbImpulse(context: BaseAudioContext, decaySec: number) {
@@ -1576,16 +1581,16 @@ export class AudioEngine {
     };
     const tailMs = this.effectTailMs(voice.effects);
     const other = voice.sources.find((source) => source !== ended);
-    if (other && !tailMs) {
-      // The two devices render independently. Without a reverb tail keeping
-      // the graph alive, the first ending can cut off the other source.
-      const fallback = window.setTimeout(cleanup, OUTPUT_TIMEOUT_MS);
-      voice.cleanupHandle = fallback;
+    // The devices render independently. Start the effect tail after both
+    // sources finish, with a fallback if the other device stops rendering.
+    const timer = window.setTimeout(cleanup, other ? Math.max(OUTPUT_TIMEOUT_MS, tailMs) : tailMs);
+    voice.cleanupHandle = timer;
+    if (other) {
       other.onended = () => {
-        if (voice.cleanupHandle === fallback) cleanup();
+        if (voice.cleanupHandle !== timer) return;
+        window.clearTimeout(timer);
+        voice.cleanupHandle = window.setTimeout(cleanup, tailMs);
       };
-    } else {
-      voice.cleanupHandle = window.setTimeout(cleanup, tailMs);
     }
   }
 

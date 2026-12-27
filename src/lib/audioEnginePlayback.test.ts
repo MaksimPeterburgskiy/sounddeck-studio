@@ -1346,6 +1346,31 @@ describe("AudioEngine lifecycle and cache", () => {
     }
   });
 
+  it("keeps the compressor and limiter connected after the slower source ends", async () => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(dualRouteSettings, vi.fn());
+    try {
+      await engine.configure(dualRouteSettings, "cable-device");
+      const effects = getDefaultSoundEffects();
+      effects.compressor.enabled = effects.limiter.enabled = true;
+      await engine.play(makeSound({ outputTarget: "both", effects }));
+      virtualContext().bufferSources[0].onended!();
+      await vi.advanceTimersByTimeAsync(30);
+      monitorContext().bufferSources[0].onended!();
+      await vi.advanceTimersByTimeAsync(11);
+      expect(monitorContext().state).toBe("running");
+      expect(monitorContext().bufferSources[0].disconnect).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(monitorContext().state).toBe("suspended");
+      expect(virtualContext().state).toBe("suspended");
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it("bounds the wait for an output whose playback timestamp stops advancing", async () => {
     vi.useFakeTimers();
     window.setTimeout = setTimeout;
