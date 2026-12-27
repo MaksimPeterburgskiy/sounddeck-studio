@@ -382,7 +382,7 @@ export class AudioEngine {
 
   private releaseVoice(voice: ActiveVoice) {
     voice.releaseFadeEndsAt = performance.now() + voice.fadeOutMs;
-    voice.cleanupHandle = this.fadeVoice(voice, voice.fadeOutMs / 1000);
+    this.fadeVoice(voice, voice.fadeOutMs / 1000);
     this.addTail(voice.soundId, voice);
   }
 
@@ -1667,10 +1667,28 @@ export class AudioEngine {
       }
       else gain.gain.setValueAtTime(0.0001, now);
     });
-    return window.setTimeout(() => {
+    const delayMs = fadeSeconds * 1000 + 20;
+    // A disconnected device can leave the playback timestamp frozen.
+    const deadline = performance.now() + delayMs + 250;
+    const finish = () => {
+      // currentTime is the render position. Suspending drops queued frames,
+      // so keep the final send alive until the sink plays the return's fade.
+      for (const chain of voice.effects) {
+        const bus = chain.reverb?.bus;
+        if (!bus || bus.users.size !== 1 || bus.fadeEndsAt === undefined) continue;
+        const context = chain.source.context as AudioContext;
+        if (this.disposed || context.state !== "running" || performance.now() >= deadline) continue;
+        const played = context.getOutputTimestamp?.().contextTime;
+        if (played !== undefined && played < bus.fadeEndsAt) {
+          voice.cleanupHandle = window.setTimeout(finish, 20);
+          return;
+        }
+      }
+      voice.cleanupHandle = undefined;
       this.cleanupVoice(voice);
       this.removeTail(voice.soundId, voice.id);
-    }, fadeSeconds * 1000 + 20);
+    };
+    voice.cleanupHandle = window.setTimeout(finish, delayMs);
   }
 
   private finishVoice(soundId: string, voice: ActiveVoice) {
@@ -1701,13 +1719,15 @@ export class AudioEngine {
         const remaining = Math.max(0, (voice.releaseFadeEndsAt - performance.now()) / 1000);
         // Repeated stops must not postpone cleanup by restarting the timer.
         if (stopFadeSeconds === undefined || remaining <= stopFadeSeconds) continue;
-        if (voice.cleanupHandle !== undefined) window.clearTimeout(voice.cleanupHandle);
-        voice.releaseFadeEndsAt = performance.now() + stopFadeSeconds * 1000;
-        voice.cleanupHandle = this.fadeVoice(voice, stopFadeSeconds);
-      } else {
+      } else if (this.disposed || stopFadeSeconds === undefined || !voice.effects.some((chain) => chain.reverb)) {
         this.cleanupVoice(voice);
         this.removeTail(soundId, voice.id);
+        continue;
       }
+      // Fade ringing private tails alongside the shared return.
+      if (voice.cleanupHandle !== undefined) window.clearTimeout(voice.cleanupHandle);
+      voice.releaseFadeEndsAt = performance.now() + stopFadeSeconds * 1000;
+      this.fadeVoice(voice, stopFadeSeconds);
     }
   }
 

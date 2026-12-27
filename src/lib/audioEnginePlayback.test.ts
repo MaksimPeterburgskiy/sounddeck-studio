@@ -974,6 +974,49 @@ describe("AudioEngine reverb overlap", () => {
     }
   });
 
+  it.each(["playing", "ringing", "stalled"] as const)("waits for shared reverb on Stop All with %s audio", async (phase) => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const sound = { ...wetSound("tap"), outputTarget: "monitor" as const };
+      for (let i = 0; i < 6; i++) await engine.play(sound);
+      const context = monitorContext();
+      const shared = context.convolvers[2];
+      let played = 1;
+      Object.assign(context, { getOutputTimestamp: () => ({ contextTime: played }) });
+      if (phase === "ringing") {
+        for (const source of context.bufferSources) source.onended?.();
+      }
+      context.currentTime = 1;
+      engine.stopAll();
+      expect(engine.isPlaying(sound.id)).toBe(false);
+      for (const convolver of context.convolvers) expect(convolver.connections).toHaveLength(1);
+
+      // Rendering has finished the 30 ms ramp, but the sink still has 20 ms queued.
+      context.currentTime = 1.05;
+      played = 1.01;
+      await vi.advanceTimersByTimeAsync(51);
+      expect(shared.connections).toHaveLength(1);
+      expect(context.state).toBe("running");
+
+      if (phase === "stalled") {
+        // Do not keep a lost output alive indefinitely.
+        await vi.advanceTimersByTimeAsync(300);
+      } else {
+        context.currentTime = 1.09;
+        played = 1.05;
+        await vi.advanceTimersByTimeAsync(50);
+      }
+      expect(shared.connections).toHaveLength(0);
+      expect(context.state).toBe("suspended");
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it("leaves a shared sibling audible until Stop All and isolates a retrigger during the fade", async () => {
     vi.useFakeTimers();
     window.setTimeout = setTimeout;
