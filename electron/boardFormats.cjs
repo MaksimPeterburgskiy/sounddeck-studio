@@ -17,9 +17,10 @@ const fs = require("node:fs/promises");
 const { constants: { MAX_STRING_LENGTH } } = require("node:buffer");
 const { crc32 } = require("node:zlib");
 
-// Earlier versions can't open a file above V8's string limit of 512 MiB. This
-// is a property of those releases, so don't derive it from the current runtime.
-const VERSION_1_MAX_BYTES = 480 * 1024 * 1024;
+// Earlier versions can't write or open a file above V8's string limit of
+// 536,870,888 characters. This stays 1 MiB below it. It's a property of those
+// releases, so don't derive it from the current runtime.
+const VERSION_1_MAX_BYTES = 511 * 1024 * 1024;
 const VERSION_1_START = Buffer.from('{"format":"sounddeck-board","version":1,"board":');
 const VERSION_1_MEDIA = Buffer.from(',"media":{');
 const VERSION_1_END = Buffer.from("}}");
