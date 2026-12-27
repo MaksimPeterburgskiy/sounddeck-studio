@@ -61,8 +61,33 @@ export class DecodedAudioCache {
     }
   }
 
+  private imports = new Set<{ mediaPath: string }>();
+
+  async loadImport(mediaPath: string, maxBytes: number, analyze: () => Promise<AudioBuffer | { waveform: number[]; duration: number } | undefined>) {
+    if (this.entries.has(mediaPath)) return this.load(mediaPath);
+    const job = { mediaPath };
+    this.imports.add(job);
+    try {
+      const result = await analyze();
+      if (!this.imports.has(job)) return;
+      if (result && "waveform" in result) return result;
+      if (this.entries.has(mediaPath)) return this.load(mediaPath);
+      const buffer = result ?? await this.decode(mediaPath);
+      const bytes = buffer.length * buffer.numberOfChannels * 4;
+      if (this.imports.has(job) && bytes <= maxBytes && !this.entries.has(mediaPath)) {
+        const entry = { buffer, bytes, prefetched: false };
+        this.entries.set(mediaPath, entry);
+        this.used(entry);
+      }
+      return buffer;
+    } finally {
+      this.imports.delete(job);
+    }
+  }
+
   /** Forget a path whose file was removed. Voices already playing it keep their own reference. */
   delete(mediaPath: string) {
+    for (const job of this.imports) if (job.mediaPath === mediaPath) this.imports.delete(job);
     this.entries.delete(mediaPath);
     for (const load of this.loads) {
       if (load.mediaPath === mediaPath) this.loads.delete(load);
@@ -98,6 +123,7 @@ export class DecodedAudioCache {
   clear() {
     this.entries.clear();
     this.loads.clear();
+    this.imports.clear();
     this.playing.clear();
     clearTimeout(this.longClipTimer);
   }
