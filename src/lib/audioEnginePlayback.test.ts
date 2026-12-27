@@ -1317,12 +1317,49 @@ describe("AudioEngine lifecycle and cache", () => {
       await engine.play(makeSound({ outputTarget: "monitor" }));
       context.currentTime = 0.06;
       context.bufferSources[0].onended!();
-      await vi.advanceTimersByTimeAsync(30);
+      await vi.advanceTimersByTimeAsync(249);
       expect(context.state).toBe("running");
-      await vi.advanceTimersByTimeAsync(300);
+      // The first 20 ms check after the 250 ms deadline must end the wait.
+      await vi.advanceTimersByTimeAsync(11);
       expect(context.state).toBe("suspended");
     } finally {
       await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("drains Stop All independently across a sink switch and cancels pending work on disposal", async () => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(dualRouteSettings, vi.fn());
+    try {
+      await engine.configure(dualRouteSettings, "cable-device");
+      const monitor = monitorContext();
+      const cable = virtualContext();
+      let played = 0.02;
+      Object.assign(monitor, { getOutputTimestamp: () => ({ contextTime: played }) });
+      Object.assign(cable, { getOutputTimestamp: () => ({ contextTime: 0 }) });
+      await engine.play(makeSound({ outputTarget: "both" }));
+      engine.stopAll();
+      monitor.currentTime = cable.currentTime = 0.05;
+      await vi.advanceTimersByTimeAsync(51);
+      expect(monitor.state).toBe("running");
+      expect(cable.state).toBe("running");
+
+      await engine.configure({ ...dualRouteSettings, monitorDeviceId: "replacement" }, "cable-device");
+      engine.stopAll();
+      played = 0.05;
+      await vi.advanceTimersByTimeAsync(20);
+      expect(monitor.sinkId).toBe("replacement");
+      expect(monitor.state).toBe("suspended");
+      expect(cable.state).toBe("running");
+
+      await engine.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(cable.state).toBe("closed");
+    } finally {
       vi.useRealTimers();
     }
   });
