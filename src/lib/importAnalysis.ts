@@ -2,7 +2,8 @@ import type { SoundLibrary, SoundSlot } from "../types";
 import { now } from "./model";
 import { makeWaveform } from "./waveform";
 
-type Analysis = { mediaPath: string; duration: number; waveform: number[] };
+type ImportAnalysis = { duration: number; waveform: number[] };
+type Analysis = ImportAnalysis & { mediaPath: string };
 export type ApplyAnalysis = (current: SoundLibrary) => SoundLibrary;
 
 // Merge into the latest state so concurrent edits and media replacements win.
@@ -24,7 +25,7 @@ function applyBatch(analysis: Map<string, Analysis>): ApplyAnalysis {
 
 export async function analyzeImport(
   sounds: SoundSlot[],
-  preload: (sound: SoundSlot) => Promise<AudioBuffer | undefined>,
+  preload: (sound: SoundSlot) => Promise<AudioBuffer | ImportAnalysis | undefined>,
   onProgress?: (apply: ApplyAnalysis) => void
 ) {
   let analysis = new Map<string, Analysis>();
@@ -33,9 +34,10 @@ export async function analyzeImport(
   // large batches, from one second for 200 pads to five for 1,000.
   const progressInterval = Math.min(5000, Math.max(1000, sounds.length * 5));
   await Promise.allSettled(sounds.map(async (sound) => {
-    const buffer = await preload(sound);
-    if (!buffer) return;
-    analysis.set(sound.id, { mediaPath: sound.mediaPath, duration: buffer.duration, waveform: makeWaveform(buffer) });
+    const result = await preload(sound);
+    if (!result) return;
+    const waveform = "waveform" in result ? result.waveform : makeWaveform(result);
+    analysis.set(sound.id, { mediaPath: sound.mediaPath, duration: result.duration, waveform });
     // Fast batches finish in one update. A long decode must not hold back
     // the waveforms of every clip that already finished.
     if (onProgress && timer === undefined) {

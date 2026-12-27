@@ -66,6 +66,7 @@ contextBridge.exposeInMainWorld("sounddeck", {
   downloadMedia: (urls, jobId) => ipcRenderer.invoke("media:download", urls, jobId),
   cancelDownload: (jobId) => ipcRenderer.invoke("media:cancelDownload", jobId),
   readMedia: (mediaPath) => ipcRenderer.invoke("media:read", mediaPath),
+  readMediaRange: (mediaPath, start, end) => ipcRenderer.invoke("media:readRange", mediaPath, start, end),
   onCableCaptureDemand: (label, callback) => {
     let subscribed = true;
     const listener = (_event, state) => {

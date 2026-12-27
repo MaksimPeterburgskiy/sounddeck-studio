@@ -5,6 +5,7 @@ import { normalizeSoundEffects } from "./model";
 import { MicChain, analyserPeakDb, type MicMeterReading } from "./micChain";
 import { activeMicChainCount } from "./micFilters";
 import { DirectMicBridge, directMicConfig } from "./directMic";
+import { analyzePcmWav } from "./pcmWav";
 import { isDirectMic } from "./windowsAudio";
 
 interface ReverbTap {
@@ -129,6 +130,7 @@ export const disabledMicrophoneProcessingStatus: MicrophoneProcessingStatus = {
 };
 
 const IMPORT_CONCURRENCY = 6;
+const WAV_IMPORT_CACHE_BYTES = 192 * 1024 * 1024;
 const BULK_IMPORT_CACHE_BYTES = 32 * 1024 * 1024;
 const METER_INTERVAL_MS = 33;
 const EFFECT_BYPASS_MS = 200;
@@ -310,9 +312,19 @@ export class AudioEngine {
     else await new Promise<void>((resolve) => this.waitingImports.push(resolve));
     try {
       if (this.disposed) return;
-      // Keep small imports warm. For larger batches, divide a fixed PCM
-      // allowance evenly so cache admission doesn't depend on decode order.
+      // Playback may have finished decoding while we waited for a slot.
+      const cached = this.cache.get(sound.mediaPath);
+      if (cached) return cached;
+      // Divide the cache allowance evenly across large batches. Chunked
+      // WAVs also have a limit in small batches.
       const maxBytes = batchSize <= 8 ? Infinity : BULK_IMPORT_CACHE_BYTES / batchSize;
+      const wavBudget = Math.min(maxBytes, WAV_IMPORT_CACHE_BYTES / batchSize);
+      const wav = await analyzePcmWav(sound, this.decodeContext, wavBudget).catch(() => undefined);
+      if (this.disposed) return;
+      if (wav) {
+        if (!("waveform" in wav)) this.cache.set(sound.mediaPath, wav);
+        return wav;
+      }
       return await this.preload(sound, maxBytes);
     } finally {
       const next = this.waitingImports.shift();

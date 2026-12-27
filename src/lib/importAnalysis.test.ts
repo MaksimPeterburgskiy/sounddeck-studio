@@ -30,12 +30,17 @@ describe("import analysis", () => {
     const slow = deferred<AudioBuffer>();
     const buffer = new FakeAudioBuffer(1, 48, 48) as unknown as AudioBuffer;
     const progress = vi.fn<(apply: ApplyAnalysis) => void>();
-    const analysis = analyzeImport(sounds, async sound => sound.id === "slow" ? slow.promise : buffer, progress);
+    const metadata = { duration: 120, waveform: Array(48).fill(0.25) };
+    const analysis = analyzeImport(sounds, async sound => {
+      if (sound.id === "slow") return slow.promise;
+      return sound.id === "one" ? buffer : metadata;
+    }, progress);
 
     await vi.advanceTimersByTimeAsync(2000);
     expect(progress).toHaveBeenCalledOnce();
     const partial = progress.mock.calls[0][0](library);
-    expect(partial.boards[0].sounds.map(sound => sound.duration)).toEqual([1, 1, undefined]);
+    expect(partial.boards[0].sounds.map(sound => sound.duration)).toEqual([1, 120, undefined]);
+    expect(partial.boards[0].sounds[1].waveform).toEqual(metadata.waveform);
     expect(partial.boards[0].sounds[0].waveform).toHaveLength(48);
     slow.resolve(buffer);
     const complete = (await analysis)(partial);
@@ -73,6 +78,28 @@ describe("import analysis", () => {
     expect(result.map((sound) => sound.duration)).toEqual([1, 2, undefined, 4, undefined, 6, 7, 8]);
     expect(result[2].waveform).toBeUndefined();
     expect(result[7].waveform).toEqual(Array(48).fill(0));
+  });
+
+  it("reuses a large WAV already decoded by playback before import analysis", async () => {
+    const sound = makeSound({ mediaPath: "played.wav", size: 64 * 1024 * 1024 });
+    Object.assign(FakeOfflineAudioContext.latest, { sampleRate: 48000 });
+    window.sounddeck.readMediaRange = vi.fn();
+    const played = await engine.preload(sound);
+
+    expect(await engine.preloadImport(sound, 9)).toBe(played);
+    expect(window.sounddeck.readMediaRange).not.toHaveBeenCalled();
+  });
+
+  it("uses the normal decoder when a large WAV cannot be probed", async () => {
+    const sound = makeSound({ mediaPath: "large.wav", size: 64 * 1024 * 1024 });
+    Object.assign(FakeOfflineAudioContext.latest, { sampleRate: 48000 });
+    const readMediaRange = vi.fn().mockRejectedValue(new Error("failed range read"));
+    window.sounddeck.readMediaRange = readMediaRange;
+
+    const result = await engine.preloadImport(sound, 1);
+    expect(readMediaRange).toHaveBeenCalled();
+    expect(window.sounddeck.readMedia).toHaveBeenCalledWith(sound.mediaPath);
+    expect(result).toBe(await engine.preload(sound));
   });
 
   it("keeps short clips warm past eight files without caching large decodes in the same batch", async () => {
