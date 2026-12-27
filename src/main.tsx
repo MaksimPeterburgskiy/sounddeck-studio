@@ -824,7 +824,9 @@ function App() {
     if (!activeBoard) return;
     const successful = results.filter((result) => result.ok);
     const defaultRetriggerMode = library?.settings.defaultRetriggerMode ?? "stop";
-    const imported = successful.map((result, index) => soundFromImport(result, activeBoard.sounds.length + index, "both", defaultRetriggerMode)).filter(Boolean) as SoundSlot[];
+    // A URL batch adds sounds one job at a time, so count from the live board.
+    const soundCount = libraryRef.current?.boards.find((board) => board.id === activeBoard.id)?.sounds.length ?? 0;
+    const imported = successful.map((result, index) => soundFromImport(result, soundCount + index, "both", defaultRetriggerMode)).filter(Boolean) as SoundSlot[];
     if (!imported.length) return;
     updateLibrary((current) => ({
       ...current,
@@ -849,8 +851,8 @@ function App() {
     }
   }
 
-  async function importUrls(urls: string[]) {
-    const results = await window.sounddeck.downloadMedia(urls);
+  async function importUrl(url: string, jobId: string) {
+    const results = await window.sounddeck.downloadMedia([url], jobId);
     // The dialog lists any failed URLs.
     setMessage("");
     addImportedSounds(results);
@@ -1623,42 +1625,99 @@ function App() {
       {urlImportOpen && (
         <UrlImportModal
           onClose={() => setUrlImportOpen(false)}
-          onImport={importUrls}
+          onImport={importUrl}
         />
       )}
     </main>
   );
 }
 
-function UrlImportModal({ onClose, onImport }: { onClose: () => void; onImport: (urls: string[]) => Promise<MediaImportResult[]> }) {
+type UrlImportState = "waiting" | "importing" | "canceling" | "imported" | "failed" | "canceled";
+type UrlImportJob = { id: string; url: string; state: UrlImportState };
+
+const urlImportLabels: Record<UrlImportState, string> = {
+  waiting: "Waiting",
+  importing: "Importing…",
+  canceling: "Canceling…",
+  imported: "Imported",
+  failed: "Failed",
+  canceled: "Canceled"
+};
+
+function UrlImportModal({ onClose, onImport }: { onClose: () => void; onImport: (url: string, jobId: string) => Promise<MediaImportResult[]> }) {
   const [urls, setUrls] = useState("");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
-  const [results, setResults] = useState<MediaImportResult[]>([]);
+  const [jobs, setJobs] = useState<UrlImportJob[]>([]);
+  const [failures, setFailures] = useState<MediaImportResult[]>([]);
+  const canceledJobs = useRef(new Set<string>());
   const parsedUrls = urls.split(/\r?\n/).map((url) => url.trim()).filter(Boolean);
-  const failures = results.filter((result) => !result.ok);
+
+  function setJobState(id: string, state: UrlImportState) {
+    setJobs((current) => current.map((job) => job.id === id ? { ...job, state } : job));
+  }
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if (!parsedUrls.length || busy) return;
+    const batch = parsedUrls.map((url): UrlImportJob => ({ id: crypto.randomUUID(), url, state: "waiting" }));
+    const failed: MediaImportResult[] = [];
+    const remaining: string[] = [];
+    const counts = { imported: 0, failed: 0, canceled: 0 };
+    canceledJobs.current.clear();
+    setJobs(batch);
     setBusy(true);
     setStatus("");
-    setResults([]);
-    try {
-      const imported = await onImport(parsedUrls);
-      setResults(imported);
-      const importedCount = imported.filter((result) => result.ok).length;
-      const failedCount = imported.filter((result) => !result.ok).length;
-      if (importedCount && failedCount) setStatus(`${importedCount} imported, ${failedCount} failed.`);
-      if (!imported.length) setStatus("No audio found.");
-      if (importedCount && !failedCount) onClose();
-    } catch (error) {
-      console.error("URL import failed", error);
-      setStatus("Couldn't download audio. Try again.");
-    } finally {
-      setBusy(false);
+    setFailures([]);
+    // One request per URL: each can be canceled on its own, and finished
+    // sounds reach the board without waiting for the rest of the batch.
+    for (const { id, url } of batch) {
+      let results: MediaImportResult[] = [];
+      let canceled = canceledJobs.current.has(id);
+      if (!canceled) {
+        setJobState(id, "importing");
+        try {
+          results = await onImport(url, id);
+          if (!results.length) results = [{ ok: false, sourcePath: url, reason: "No audio found." }];
+        } catch (error) {
+          console.error("URL import failed", error);
+          results = [{ ok: false, sourcePath: url, reason: "Couldn't download audio. Try again." }];
+        }
+        canceled = results.some((result) => result.canceled);
+      }
+      const importedCount = results.filter((result) => result.ok).length;
+      const errors = results.filter((result) => !result.ok && !result.canceled);
+      counts.imported += importedCount;
+      counts.failed += errors.length;
+      if (canceled) counts.canceled += 1;
+      failed.push(...errors);
+      if (!importedCount) remaining.push(url);
+      setJobState(id, canceled ? "canceled" : importedCount ? "imported" : "failed");
     }
+    setBusy(false);
+    setFailures(failed);
+    if (!counts.failed && !counts.canceled) {
+      onClose();
+      return;
+    }
+    // Keep only what is left to retry so it can't import a sound twice.
+    setUrls(remaining.join("\n"));
+    setStatus(`${(["imported", "failed", "canceled"] as const).filter((key) => counts[key]).map((key) => `${counts[key]} ${key}`).join(", ")}.`);
   }
+
+  function cancelJobs(targets: UrlImportJob[]) {
+    for (const { id } of targets) {
+      canceledJobs.current.add(id);
+      void window.sounddeck.cancelDownload(id).catch(() => undefined);
+    }
+    const ids = new Set(targets.map((job) => job.id));
+    setJobs((current) => current.map((job) => !ids.has(job.id) ? job
+      : job.state === "importing" ? { ...job, state: "canceling" }
+      : job.state === "waiting" ? { ...job, state: "canceled" } : job));
+  }
+
+  const cancelable = jobs.filter((job) => job.state === "waiting" || job.state === "importing");
+  const currentJob = jobs.findIndex((job) => job.state === "importing" || job.state === "canceling") + 1;
 
   return (
     <div className="modalOverlay" role="presentation">
@@ -1667,19 +1726,42 @@ function UrlImportModal({ onClose, onImport }: { onClose: () => void; onImport: 
           <strong>Import from URL</strong>
           <button type="button" onClick={onClose} disabled={busy} aria-label="Close URL import"><X size={16} /></button>
         </header>
-        <label>
-          One URL per line
-          <textarea
-            value={urls}
-            disabled={busy}
-            placeholder="https://..."
-            onChange={(event) => setUrls(event.target.value)}
-            autoFocus
-          />
-        </label>
+        {busy ? (
+          <ul className="urlImportJobs" aria-label="URL imports">
+            {jobs.map((job) => (
+              <li key={job.id} data-state={job.state}>
+                <span title={job.url}>{job.url}</span>
+                <small>{urlImportLabels[job.state]}</small>
+                {cancelable.includes(job) && (
+                  <button type="button" onClick={() => cancelJobs([job])} aria-label={`Cancel ${job.url}`}><X size={14} /> Cancel</button>
+                )}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <label>
+            One URL per line
+            <textarea
+              value={urls}
+              placeholder="https://..."
+              onChange={(event) => setUrls(event.target.value)}
+              autoFocus
+            />
+          </label>
+        )}
         <div className="urlImportFooter">
-          <span role="status">{status}</span>
-          <button type="submit" disabled={!parsedUrls.length || busy}><Download size={16} /> {busy ? "Importing…" : "Import"}</button>
+          <span role="status">{busy ? (currentJob ? `Importing ${currentJob} of ${jobs.length}` : "") : status}</span>
+          {busy
+            ? <button key="cancel" type="button" className="urlImportCancelAll" disabled={!cancelable.length} onClick={() => cancelJobs(cancelable)}><X size={16} /> Cancel all</button>
+            : <button
+                key="import"
+                type="submit"
+                disabled={!parsedUrls.length}
+                onClick={(event) => {
+                  // A fast cancel can put Import under the second click of a double-click.
+                  if (event.detail > 1) event.preventDefault();
+                }}
+              ><Download size={16} /> Import</button>}
         </div>
         {failures.length > 0 && (
           <div className="urlImportErrors" role="alert">
