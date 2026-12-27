@@ -1990,6 +1990,9 @@ function PadGrid({ gridRef, layoutRef, boardId, sounds, outputLabels, engine, se
   const columns = view?.layout.columns ?? 1;
   const mounted = !windowed ? sounds.map((_, index) => index)
     : view ? mountedPads(view.layout, sounds.length, view.rows, pinned) : [0];
+  // On return from another page, keep the document tall enough for the current
+  // scroll position until the first measured pad supplies the grid's row tracks.
+  const measuringStyle = windowed && !view ? { minHeight: window.scrollY + window.innerHeight } : undefined;
 
   return (
     <>
@@ -2003,7 +2006,7 @@ function PadGrid({ gridRef, layoutRef, boardId, sounds, outputLabels, engine, se
           gridTemplateRows: `repeat(${padRowCount(view.layout, sounds.length)}, minmax(${view.layout.rowHeight}px, auto))`,
           "--pad-w": `${view.layout.columnWidth}px`,
           "--pad-h": `${view.layout.rowHeight}px`
-        } as React.CSSProperties : undefined}
+        } as React.CSSProperties : measuringStyle}
         onFocus={(event) => setFocusedId(event.target.closest<HTMLElement>(".pad")?.dataset.soundId ?? "")}
         onBlur={(event) => {
           // Moving to another pad is handled by its focus event. Unpinning here
