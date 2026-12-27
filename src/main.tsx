@@ -1850,15 +1850,18 @@ function PadGrid({ gridRef, layoutRef, boardId, sounds, outputLabels, engine, se
   const updateRows = useEventCallback(() => {
     const grid = gridRef.current;
     const layout = view?.layout ?? (grid && rulerRef.current && measurePadLayout(rulerRef.current, grid));
-    if (grid && layout) showRows(layout, -grid.getBoundingClientRect().top);
+    if (!grid || !layout) return;
+    const top = -grid.getBoundingClientRect().top;
+    // Remember the current row before resizing can wrap the header and move the grid.
+    if (windowed && top > 0) anchorRef.current ??= padAnchorAt(layout, top);
+    showRows(layout, top);
   });
 
   // A new layout moves every pad. Scroll with the pad that was at the top, and
   // keep it until the user scrolls so that resizing back and forth returns to
   // the same place. The browser's scroll anchoring covers a fully mounted grid.
-  const changeLayout = (previous: PadLayout, layout: PadLayout) => {
+  const changeLayout = (layout: PadLayout) => {
     const top = -gridRef.current!.getBoundingClientRect().top;
-    if (windowed && top > 0) anchorRef.current ??= padAnchorAt(previous, top);
     const nextTop = windowed && anchorRef.current ? padAnchorTop(layout, anchorRef.current) : top;
     if (nextTop !== top) pendingTopRef.current = nextTop;
     showRows(layout, nextTop);
@@ -1871,10 +1874,16 @@ function PadGrid({ gridRef, layoutRef, boardId, sounds, outputLabels, engine, se
     if (!previous) return;
     // An empty board has nothing to measure, so measure again once it has a pad.
     if (!layout) setView(null);
-    else if (!samePadLayout(previous, layout)) flushSync(() => changeLayout(previous, layout));
+    else if (!samePadLayout(previous, layout)) flushSync(() => changeLayout(layout));
   });
 
-  useLayoutEffect(updateRows, [sounds.length, boardId, updateRows]);
+  useLayoutEffect(() => {
+    // Scrolls on a plain or empty board don't reach the windowed scroll listener.
+    // Start from the new board's actual position, including at the 100-pad cutoff.
+    anchorRef.current = null;
+    anchoredScrollRef.current = -1;
+    updateRows();
+  }, [sounds.length, boardId, updateRows]);
 
   const layout = view?.layout;
   useLayoutEffect(() => {
@@ -1897,7 +1906,7 @@ function PadGrid({ gridRef, layoutRef, boardId, sounds, outputLabels, engine, se
     const drift = pads[pads.length - 1].offsetTop - pads[0].offsetTop - padPosition(layout, sounds.length - 1).y;
     if (Math.abs(drift) <= 1) return;
     const measured = rulerRef.current && measurePadLayout(rulerRef.current, grid);
-    if (measured && measured.rowHeight > layout.rowHeight) changeLayout(layout, { ...layout, rowHeight: measured.rowHeight });
+    if (measured && measured.rowHeight > layout.rowHeight) changeLayout({ ...layout, rowHeight: measured.rowHeight });
   }, [windowed, view, sounds]);
 
   useEffect(() => {
@@ -1911,6 +1920,8 @@ function PadGrid({ gridRef, layoutRef, boardId, sounds, outputLabels, engine, se
     // Render in the same frame as the scroll so fast scrolling doesn't outrun the pads.
     const onScroll = () => {
       if (Math.abs(window.scrollY - anchoredScrollRef.current) >= 1) anchorRef.current = null;
+      // Only the scroll from changeLayout should keep the previous anchor.
+      anchoredScrollRef.current = -1;
       flushSync(updateRows);
     };
     window.addEventListener("scroll", onScroll, { passive: true });
