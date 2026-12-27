@@ -8,22 +8,26 @@ const WORK_PREFIX = "sounddeck-ytdlp-";
 const STAGING_PREFIX = ".download-";
 const PROGRESS_TAG = "sounddeck-progress";
 
-// Per-connection limit for a server that sends nothing at all. yt-dlp's own
-// default is 20 s. Any received data restarts it.
-const SOCKET_TIMEOUT_SECONDS = 10;
 // No overall deadline: a transfer may take hours as long as bytes keep coming.
-// 30 s without a new byte leaves room for two reconnects after a dropped or
-// frozen connection, instead of yt-dlp's ten.
-const TRANSFER_STALL_MS = 30000;
+// yt-dlp gives each connection 20 s to answer. 45 s without a new byte lets a
+// frozen connection time out and its replacement use the full 20 s as well,
+// but not the ten reconnects yt-dlp would otherwise go through.
+const TRANSFER_STALL_MS = 45000;
 // Starting yt-dlp and resolving a page have no byte counts and can be quiet
-// for a while on a slow machine, so they get a longer limit.
-const SETUP_STALL_MS = 120000;
+// for a while on a slow machine. This only ends a process that is truly stuck.
+const SETUP_STALL_MS = 5 * 60 * 1000;
 // A terminated process normally closes at once. Never wait on it forever.
 const TERMINATE_GRACE_MS = 5000;
 const DRAIN_TIMEOUT_MS = 3000;
+// Windows refuses to move or delete a file while a virus scanner, the search
+// indexer or an exiting process still has it open. That usually clears soon.
+const FILE_LOCK_CODES = ["EBUSY", "EPERM", "EACCES"];
+const FILE_LOCK_RETRY_MS = 1000;
+const REMOVE_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 200 };
 // Every live job either writes to its folder or is stopped as stalled well
 // within this time, including jobs owned by another running copy of the app.
 const ABANDONED_AFTER_MS = 60 * 60 * 1000;
+const SLEEP_DETECT_MS = 5000;
 
 // Calls onStall when yt-dlp's output shows no progress for too long.
 function createStallWatch(onStall, { setupMs = SETUP_STALL_MS, transferMs = TRANSFER_STALL_MS } = {}) {
@@ -33,7 +37,13 @@ function createStallWatch(onStall, { setupMs = SETUP_STALL_MS, transferMs = TRAN
   let timer;
   const restart = (extraMs = 0) => {
     clearTimeout(timer);
-    timer = setTimeout(onStall, limit + extraMs);
+    const delay = limit + extraMs;
+    const dueAt = Date.now() + delay;
+    timer = setTimeout(() => {
+      // Firing late means the computer slept. Let yt-dlp reconnect first.
+      if (Date.now() - dueAt > SLEEP_DETECT_MS) restart();
+      else onStall();
+    }, delay);
   };
   restart();
   return {
@@ -74,6 +84,8 @@ function createUrlImporter({
   isAudioFile,
   isUrl,
   stallLimits,
+  terminateGraceMs = TERMINATE_GRACE_MS,
+  platform = process.platform,
   uid = process.getuid?.()
 }) {
   const controllers = new Map();
@@ -148,7 +160,15 @@ function createUrlImporter({
           if (stopError || candidateFinished) return;
           stopError = error;
           terminate(child);
-          graceTimer = setTimeout(() => finish(), TERMINATE_GRACE_MS);
+          graceTimer = setTimeout(() => {
+            // The tree kill had no effect, so at least end yt-dlp itself.
+            try {
+              child.kill();
+            } catch {
+              // It may have exited in the meantime.
+            }
+            finish();
+          }, terminateGraceMs);
         };
         const onAbort = () => stop(signal.reason);
         const watch = createStallWatch(
@@ -207,24 +227,39 @@ function createUrlImporter({
   async function removeDir(dir) {
     if (!dir) return;
     try {
-      await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      await fs.rm(dir, REMOVE_OPTIONS);
     } catch (error) {
       console.warn(`Could not remove temporary download folder ${dir}:`, error);
     }
   }
 
+  async function renameWhenUnlocked(source, dest, signal) {
+    const retryUntil = Date.now() + FILE_LOCK_RETRY_MS;
+    for (let backoff = 10; ; backoff = Math.min(backoff * 2, 200)) {
+      try {
+        await fs.rename(source, dest);
+        return;
+      } catch (error) {
+        if (platform !== "win32" || !FILE_LOCK_CODES.includes(error.code) || Date.now() + backoff > retryUntil) throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, backoff));
+      throwIfStopped(signal);
+    }
+  }
+
   // Moves a finished download into the library. When a rename isn't possible
-  // (the folders are on different volumes, or a virus scanner still holds the
-  // file) it copies instead, and the job's cleanup removes the source.
-  async function publishFile(source, dest) {
+  // (the folders are on different volumes, or the file stays locked) it copies
+  // instead, and the job's cleanup removes the source.
+  async function publishFile(source, dest, signal) {
     if (await fs.lstat(dest).then(() => true, () => false)) throw new Error("The library already has this file.");
     try {
-      await fs.rename(source, dest);
+      await renameWhenUnlocked(source, dest, signal);
     } catch {
+      throwIfStopped(signal);
       try {
         await fs.copyFile(source, dest, constants.COPYFILE_EXCL);
       } catch (error) {
-        if (error.code !== "EEXIST") await fs.rm(dest, { force: true });
+        if (error.code !== "EEXIST") await fs.rm(dest, REMOVE_OPTIONS).catch(() => undefined);
         throw error;
       }
     }
@@ -243,7 +278,6 @@ function createUrlImporter({
       downloadDir = await fs.mkdtemp(path.join(mediaRoot(), STAGING_PREFIX));
       await runYtDlp([
         "--no-playlist",
-        "--socket-timeout", String(SOCKET_TIMEOUT_SECONDS),
         // The stall watch needs this output even if a user's yt-dlp config
         // turns it off.
         "--no-quiet", "--progress", "--newline",
@@ -258,14 +292,14 @@ function createUrlImporter({
       if (!downloaded.length) return failed("No supported audio found at this URL.");
       const imported = await importFiles(downloaded, async (source, dest) => {
         throwIfStopped(signal);
-        await publishFile(source, dest);
+        await publishFile(source, dest, signal);
         published.push(dest);
       });
       throwIfStopped(signal);
       return imported.map((result) => ({ ...result, sourceUrl: url }));
     } catch (error) {
       // A stopped job adds nothing to the library, even if it was publishing.
-      await Promise.all(published.map((file) => fs.rm(file, { force: true }).catch(() => undefined)));
+      await Promise.all(published.map((file) => fs.rm(file, REMOVE_OPTIONS).catch(() => undefined)));
       return failed(error?.message || "Download failed.", signal.aborted ? { canceled: true } : undefined);
     } finally {
       await Promise.all([removeDir(downloadDir), removeDir(scratchDir)]);

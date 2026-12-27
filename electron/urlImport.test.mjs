@@ -150,6 +150,33 @@ describe("createUrlImporter", () => {
     expect(await fs.readFile(result.mediaPath, "utf8")).toBe("existing");
   });
 
+  it("waits out a short Windows file lock instead of copying", async () => {
+    let locks = 2;
+    const copyFile = vi.fn();
+    const rename = async (source, dest) => {
+      if (locks-- > 0) throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+      await fs.rename(source, dest);
+    };
+    const { importer } = setup(finishDownload, { platform: "win32", fs: { ...fs, rename, copyFile } });
+    const [result] = await importer.download(["https://example.com/a"], "job");
+    expect(await fs.readFile(result.mediaPath, "utf8")).toBe("audio");
+    expect(copyFile).not.toHaveBeenCalled();
+  });
+
+  it("copies a file that stays locked, unless the job is canceled first", async () => {
+    const rename = vi.fn(async () => { throw Object.assign(new Error("not permitted"), { code: "EPERM" }); });
+    const { importer } = setup((child) => finishDownload(child, `${child.url.at(-1)}.wav`), { platform: "win32", fs: { ...fs, rename } });
+    const [result] = await importer.download(["https://example.com/a"], "job");
+    expect(await fs.readFile(result.mediaPath, "utf8")).toBe("audio");
+
+    rename.mockClear();
+    const canceled = importer.download(["https://example.com/b"], "job");
+    await vi.waitFor(() => expect(rename).toHaveBeenCalled());
+    importer.cancel("job");
+    expect(await canceled).toEqual([expect.objectContaining({ ok: false, canceled: true })]);
+    expect(await fs.readdir(library)).toEqual([path.basename(result.mediaPath)]);
+  });
+
   it("removes a partial copy when publishing fails", async () => {
     const { importer } = setup(finishDownload, { fs: {
       ...fs,
@@ -172,6 +199,18 @@ describe("createUrlImporter", () => {
     expect(result).toMatchObject({ ok: false, reason: "The source stopped sending data." });
     expect(result.canceled).toBeUndefined();
     expect(terminate).toHaveBeenCalledTimes(1);
+    expect(await fs.readdir(temp)).toEqual([]);
+  });
+
+  it("ends yt-dlp directly and moves on when killing its process tree has no effect", async () => {
+    const { importer, children } = setup((child) => { child.kill = vi.fn(); }, {
+      terminate: vi.fn(), terminateGraceMs: 20
+    });
+    const job = importer.download(["https://example.com/a"], "job");
+    await vi.waitFor(() => expect(children[0]?.kill).toBeDefined());
+    importer.cancel("job");
+    expect(await job).toEqual([expect.objectContaining({ ok: false, canceled: true })]);
+    expect(children[0].kill).toHaveBeenCalledTimes(1);
     expect(await fs.readdir(temp)).toEqual([]);
   });
 
@@ -214,16 +253,15 @@ describe("createUrlImporter", () => {
 });
 
 describe("createStallWatch", () => {
-  const limits = { setupMs: 120000, transferMs: 30000 };
   const downloading = (bytes) => `sounddeck-progress downloading ${bytes}`;
 
   it("never stops a slow transfer that keeps receiving data", () => {
     vi.useFakeTimers();
     const onStall = vi.fn();
-    const watch = createStallWatch(onStall, limits);
+    const watch = createStallWatch(onStall);
     for (let bytes = 1; bytes <= 500; bytes++) {
       watch.line(downloading(bytes));
-      vi.advanceTimersByTime(29000);
+      vi.advanceTimersByTime(44000);
     }
     expect(onStall).not.toHaveBeenCalled();
 
@@ -236,28 +274,40 @@ describe("createStallWatch", () => {
   it("does not count reconnects without new data as progress", () => {
     vi.useFakeTimers();
     const onStall = vi.fn();
-    const watch = createStallWatch(onStall, limits);
+    const watch = createStallWatch(onStall);
     watch.line(downloading(1024));
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      vi.advanceTimersByTime(9900);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      vi.advanceTimersByTime(20000);
       watch.line(`[download] Got error: Read timed out. Retrying (${attempt}/10)...`);
       watch.line(downloading(1024));
     }
     expect(onStall).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(300);
+    vi.advanceTimersByTime(5000);
     expect(onStall).toHaveBeenCalledTimes(1);
   });
 
   it("allows more time before a transfer starts and for a requested wait", () => {
     vi.useFakeTimers();
     const onStall = vi.fn();
-    const watch = createStallWatch(onStall, limits);
-    vi.advanceTimersByTime(119000);
+    const watch = createStallWatch(onStall);
+    vi.advanceTimersByTime(4 * 60 * 1000);
     watch.line("[info] clip: Downloading 1 format(s): 0");
     watch.line("[download] Sleeping 45.00 seconds as required by the site...");
-    vi.advanceTimersByTime(74000);
+    vi.advanceTimersByTime(89000);
     expect(onStall).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1000);
+    expect(onStall).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives a transfer time to reconnect after the computer slept", () => {
+    vi.useFakeTimers();
+    const onStall = vi.fn();
+    const watch = createStallWatch(onStall);
+    watch.line(downloading(1024));
+    vi.setSystemTime(Date.now() + 60 * 60 * 1000);
+    vi.advanceTimersByTime(45000);
+    expect(onStall).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(45000);
     expect(onStall).toHaveBeenCalledTimes(1);
   });
 });
