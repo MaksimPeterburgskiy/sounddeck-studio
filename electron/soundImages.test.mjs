@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import soundImagesModule from "./soundImages.cjs";
 
 const { createSoundImages } = soundImagesModule;
-const png = (text) => `data:image/png;base64,${Buffer.from(`synthetic image ${text}`).toString("base64")}`;
+const bytesOf = (text) => Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from(`synthetic image ${text}`)]);
+const inline = (bytes) => `data:image/png;base64,${bytes.toString("base64")}`;
+const png = (text) => inline(bytesOf(text));
 const libraryOf = (...images) => ({ version: 1, boards: [{ id: "board", sounds: images.map((image, index) => ({ id: `sound-${index}`, title: `Sound ${index}`, ...(image ? { image } : {}) })) }] });
 const imagesOf = (library) => library.boards[0].sounds.map((sound) => sound.image);
 
@@ -39,7 +42,7 @@ describe("sound image files", () => {
     expect(duplicate).toBe(first);
     expect(rest).toEqual([svg, `${png("c")}?`, undefined]);
     expect(await fs.readdir(root)).toHaveLength(2);
-    expect(await fs.readFile(fileURLToPath(first), "utf8")).toBe("synthetic image a");
+    expect(await fs.readFile(fileURLToPath(first))).toEqual(bytesOf("a"));
     expect(await images.read(second)).toBe(png("b"));
     expect(JSON.parse(await fs.readFile(path.join(folder, "library.before-image-files.json"), "utf8"))).toEqual(library);
     expect(await images.inlineLibrary(migrated)).toEqual(library);
@@ -76,7 +79,7 @@ describe("sound image files", () => {
     // Without a backup nothing moves.
     await fs.rm(root);
     await fs.rm(path.join(folder, "library.before-image-files.json"));
-    expect(await images.migrate(library, path.join(folder, "missing.json"))).toBe(library);
+    expect(await images.migrate(library, path.join(folder, "missing.json"))).toEqual(library);
     await expect(fs.access(root)).rejects.toThrow();
   });
 
@@ -92,6 +95,56 @@ describe("sound image files", () => {
     expect(await images.read(pathToFileURL(outside).href)).toBeNull();
     // Imports turn the embedded images back into files.
     expect((await images.storeAll([embedded]))[0].image).toBe(stored);
+  });
+
+  it("drops references to anything but its own images", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const stored = await images.store(png("a"));
+    const name = path.basename(stored);
+    const foreign = [
+      "https://example.test/a.png", "http://127.0.0.1/a.png", "file://server/share/a.png", "\\\\server\\share\\a.png",
+      pathToFileURL(libraryFile).href, `${path.dirname(stored)}/../library.json`, `${path.dirname(stored)}/..%2f..%2f${name}`,
+      `${stored}?x`, `${stored}.unused`, stored.toUpperCase(), "data:text/html;base64,PGI+", "a.png", 7, { toString: "x" }
+    ];
+    const library = await save(libraryOf(...foreign));
+    const none = foreign.map(() => undefined);
+    expect(imagesOf(await images.migrate(library, libraryFile))).toEqual(none);
+    expect(imagesOf(await images.inlineLibrary(library))).toEqual(none);
+    expect((await images.storeAll(library.boards[0].sounds)).map((sound) => sound.image)).toEqual(none);
+    expect((await images.inlineAll(library.boards[0].sounds)).map((sound) => sound.image)).toEqual(none);
+    for (const image of foreign) expect(await images.read(image)).toBeNull();
+    // The original stays in the backup, and nothing is shown if there can't be one.
+    expect(JSON.parse(await fs.readFile(path.join(folder, "library.before-image-files.json"), "utf8"))).toEqual(library);
+    await fs.rm(path.join(folder, "library.before-image-files.json"));
+    expect(imagesOf(await images.migrate(library, path.join(folder, "missing.json")))).toEqual(none);
+    // A known name in someone else's folder or server still means our own copy.
+    expect(imagesOf(await images.migrate(libraryOf(`file://server/share/${name}`), libraryFile))).toEqual([stored]);
+  });
+
+  it("never stores or returns content that isn't the image it names", async () => {
+    const text = inline(Buffer.from("not a picture"));
+    expect(await images.store(text)).toBe(text);
+    const stored = await images.store(png("a"));
+    await fs.writeFile(fileURLToPath(stored), bytesOf("b"));
+    expect(await images.read(stored)).toBeNull();
+    // Named after its own content, but still not an image.
+    const planted = `${createHash("sha256").update("not a picture").digest("hex")}.png`;
+    await fs.writeFile(path.join(root, planted), "not a picture");
+    const url = pathToFileURL(path.join(root, planted)).href;
+    expect(await images.read(url)).toBeNull();
+    expect((await images.inlineAll([{ image: url }]))[0].image).toBeUndefined();
+  });
+
+  it("keeps the most recently used images in memory for external controls", async () => {
+    const urls = [];
+    for (let index = 0; index < 129; index++) urls.push(await images.store(png(index)));
+    for (const url of urls.slice(0, 128)) await images.read(url);
+    expect(await images.read(urls[0])).toBe(png(0));
+    await images.read(urls[128]);
+    await fs.rm(root, { recursive: true });
+    expect(await images.read(urls[0])).toBe(png(0));
+    expect(await images.read(urls[1])).toBeNull();
+    expect(await images.read(urls[128])).toBe(png(128));
   });
 
   it("finds images after the library folder moves", async () => {
@@ -114,7 +167,7 @@ describe("sound image files", () => {
     expect((await fs.readdir(root)).sort()).toEqual([path.basename(kept), `${path.basename(unused)}.unused`].sort());
 
     await images.removeUnused(libraryOf(kept, unused));
-    expect(await fs.readFile(file, "utf8")).toBe("synthetic image b");
+    expect(await fs.readFile(file)).toEqual(bytesOf("b"));
 
     await images.removeUnused(libraryOf(kept));
     await images.removeUnused(libraryOf(kept));

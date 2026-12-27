@@ -4,7 +4,10 @@
 // an image twice or repeating an interrupted migration is harmless. The library
 // refers to it by file URL, which SoundDeck 0.1.27 and earlier also display.
 // Images that can't be moved stay in the library as data URLs, which always work.
+// Any other reference, such as a web address or a network path in a shared board,
+// is dropped so that showing a sound never opens it.
 const fs = require("node:fs/promises");
+const { readFileSync } = require("node:fs");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { pathToFileURL } = require("node:url");
@@ -14,15 +17,22 @@ const FILE_NAME = /^[0-9a-f]{64}\.png$/;
 const UNUSED_NAME = /^[0-9a-f]{64}\.png\.unused$/;
 const UNUSED_DAYS = 30;
 const CONCURRENCY = 8;
+const CACHED_IMAGES = 128;
+const PNG_SIGNATURE = Buffer.from("89504e470d0a1a0a", "hex");
+
+const isPng = (bytes) => bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE);
+const isInline = (image) => typeof image === "string" && image.startsWith("data:image/");
+const nameFor = (bytes) => `${createHash("sha256").update(bytes).digest("hex")}.png`;
 
 function decode(image) {
   if (typeof image !== "string" || !image.startsWith(DATA_URL)) return null;
   const text = image.slice(DATA_URL.length);
   const bytes = Buffer.from(text, "base64");
   // Node skips invalid characters. Only move images that read back unchanged.
-  return bytes.length && bytes.toString("base64") === text ? bytes : null;
+  return isPng(bytes) && bytes.toString("base64") === text ? bytes : null;
 }
 
+// The name of a stored image. Only the name is ever used, never the folder in the URL.
 function fileName(image) {
   if (typeof image !== "string" || !image.startsWith("file:")) return null;
   const name = image.slice(image.lastIndexOf("/") + 1);
@@ -47,10 +57,11 @@ async function mapSounds(sounds, convert) {
 function createSoundImages(root, { budgetMs = 2000 } = {}) {
   const baseUrl = `${pathToFileURL(root).href}/`;
   const stored = new Set();
+  const cache = new Map();
   let warned = false;
 
   async function writeImage(bytes) {
-    const name = `${createHash("sha256").update(bytes).digest("hex")}.png`;
+    const name = nameFor(bytes);
     const file = path.join(root, name);
     stored.add(name);
     // An earlier write may have been cut short, so compare instead of trusting the name.
@@ -73,32 +84,54 @@ function createSoundImages(root, { budgetMs = 2000 } = {}) {
     }
   }
 
-  // Resolves to a data URL, or null if the file is missing.
-  async function read(image) {
+  // A damaged or replaced file no longer matches its name.
+  const encode = (name, bytes) => isPng(bytes) && nameFor(bytes) === name ? DATA_URL + bytes.toString("base64") : null;
+
+  // For external controls, which ask for the same few images again and again.
+  // Returns a data URL, or null if there is no such image. A name always means
+  // the same bytes, so a cached image can't go stale. Reading a small file
+  // directly is several times faster than queueing it, and happens once.
+  function read(image) {
     const name = fileName(image);
-    if (!name) return typeof image === "string" && image.startsWith("data:") ? image : null;
-    // Always read from our folder, whatever folder the URL names.
-    const bytes = await fs.readFile(path.join(root, name)).catch(() => null);
-    return bytes && DATA_URL + bytes.toString("base64");
+    if (!name) return isInline(image) ? image : null;
+    let data = cache.get(name);
+    try {
+      data ??= encode(name, readFileSync(path.join(root, name)));
+    } catch {
+      return null;
+    }
+    if (!data) return null;
+    cache.delete(name);
+    cache.set(name, data);
+    if (cache.size > CACHED_IMAGES) cache.delete(cache.keys().next().value);
+    return data;
   }
 
   // Moves inline images to files. Stops at the time budget so a slow disk can't
   // hold up the app. The rest stay inline and move the next time.
-  async function storeAll(sounds) {
-    const deadline = Date.now() + budgetMs;
+  async function storeAll(sounds, budget = budgetMs) {
+    const deadline = Date.now() + budget;
     const pending = new Map();
     return mapSounds(sounds, (image) => {
       const name = fileName(image);
       // The library may have moved, for example to another user folder.
       if (name) return baseUrl + name;
+      if (!isInline(image)) return undefined;
       if (Date.now() > deadline) return image;
       if (!pending.has(image)) pending.set(image, store(image));
       return pending.get(image);
     });
   }
 
+  async function inline(image) {
+    const name = fileName(image);
+    if (!name) return isInline(image) ? image : undefined;
+    const bytes = await fs.readFile(path.join(root, name)).catch(() => null);
+    return bytes ? encode(name, bytes) ?? undefined : undefined;
+  }
+
   // For exports. A missing image is left out, since its URL means nothing elsewhere.
-  const inlineAll = (sounds) => mapSounds(sounds, async (image) => fileName(image) ? await read(image) ?? undefined : image);
+  const inlineAll = (sounds) => mapSounds(sounds, inline);
 
   async function mapLibrary(library, convert) {
     if (!Array.isArray(library?.boards)) return library;
@@ -112,9 +145,10 @@ function createSoundImages(root, { budgetMs = 2000 } = {}) {
   }
 
   // For the dev server, whose pages can't load file URLs.
-  const inlineLibrary = (library) => mapLibrary(library, (sounds) => mapSounds(sounds, async (image) => await read(image) ?? image));
+  const inlineLibrary = (library) => mapLibrary(library, (sounds) => mapSounds(sounds, async (image) => await inline(image) ?? (fileName(image) ? image : undefined)));
 
-  // Keeps one copy of the library from before its images moved.
+  // Keeps one copy of the library from before its images moved. It holds every
+  // image itself and is never deleted, so it can always be put back by hand.
   async function backUp(libraryFile) {
     const backup = path.join(path.dirname(libraryFile), "library.before-image-files.json");
     if (await fs.access(backup).then(() => true, () => false)) return;
@@ -125,14 +159,14 @@ function createSoundImages(root, { budgetMs = 2000 } = {}) {
 
   async function migrate(library, libraryFile) {
     if (!Array.isArray(library?.boards)) return library;
-    const inline = library.boards.some((board) => Array.isArray(board?.sounds) && board.sounds.some((sound) => decode(sound?.image)));
+    const changes = (image) => image && !fileName(image) && (!isInline(image) || decode(image));
     try {
-      if (inline) await backUp(libraryFile);
+      if (library.boards.some((board) => Array.isArray(board?.sounds) && board.sounds.some((sound) => changes(sound?.image)))) await backUp(libraryFile);
     } catch (error) {
       console.warn("Could not back up the library, so its images stay inline:", error);
-      return library;
+      return mapLibrary(library, (sounds) => storeAll(sounds, -1));
     }
-    return mapLibrary(library, storeAll);
+    return mapLibrary(library, (sounds) => storeAll(sounds));
   }
 
   // Sets aside files the library no longer uses and deletes them a month later,
