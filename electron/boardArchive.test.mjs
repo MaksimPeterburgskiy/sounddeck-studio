@@ -183,7 +183,7 @@ describe("board file compatibility", () => {
     const board = { sounds: [await addSound("a.wav", randomBytes(3000))] };
     await createArchive().exportBoard(board, file);
     const { size } = await fs.stat(file);
-    for (const [limit, start] of [[size + 1, "{"], [size - 1, "S"]]) {
+    for (const [limit, start] of [[size, "{"], [size - 1, "S"]]) {
       await createArchive(limit).exportBoard(board, file);
       expect((await fs.readFile(file, "utf8"))[0]).toBe(start);
     }
@@ -245,6 +245,25 @@ describe("board file compatibility", () => {
     for (const invalid of ["*", "\u2038"]) await expectRejected(text.replace(data, `${invalid}${data.slice(1)}`), "damaged-file");
   });
 
+  it("doesn't replace a board with an empty one when the version 1 media map is damaged", async () => {
+    const board = { sounds: [{ storedName: "a.wav" }] };
+    for (const media of [undefined, null, [], "bad", { "a.wav": {} }, { "a.wav": "====" }]) {
+      await expectRejected(version1(board, media), "damaged-file");
+    }
+  });
+
+  it("handles trailing whitespace and truncated audio without loading the whole version 1 file", async () => {
+    const board = { sounds: [{ storedName: "a.wav" }] };
+    const text = version1(board, { "a.wav": "AQIDBA==" });
+    const read = vi.spyOn(fs, "readFile");
+    await expectRejected(text.slice(0, -5), "damaged-file");
+    await fs.writeFile(file, text + "\r\n");
+    const result = await createArchive().importBoard(file);
+    expect(result).toMatchObject({ ok: true, missing: 0 });
+    expect(read).not.toHaveBeenCalled();
+    expect(await restoredBytes(result)).toEqual([Buffer.from([1, 2, 3, 4])]);
+  });
+
   it("writes only app-named audio files inside the media folder", async () => {
     const data = Buffer.from("x").toString("base64");
     const names = ["../escape.wav", "..\\escape.wav", "/tmp/escape.wav", "script.exe", "ok.wav"];
@@ -276,6 +295,21 @@ describe("board file compatibility", () => {
     vi.spyOn(fs, "readFile").mockRejectedValue(new RangeError("Invalid string length"));
     await expectRejected("{ }", "file-too-large");
   });
+});
+
+it("doesn't hand deleted audio to the renderer when quitting as the import closes", async () => {
+  const archive = createArchive();
+  await archive.exportBoard({ sounds: [await addSound("a.wav", randomBytes(10))] }, file);
+  const input = await fs.open(file, "r");
+  const close = input.close.bind(input);
+  vi.spyOn(fs, "open").mockResolvedValueOnce(input);
+  vi.spyOn(input, "close").mockImplementation(async () => {
+    archive.cancel();
+    await close();
+  });
+
+  expect(await archive.importBoard(file)).toEqual({ ok: false, canceled: true });
+  await expectNoLeftovers();
 });
 
 it("never removes audio the library uses, or files it didn't create", async () => {

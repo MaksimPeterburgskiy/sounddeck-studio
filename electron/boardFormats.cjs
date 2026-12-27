@@ -116,9 +116,9 @@ async function eachSource(sources, copy) {
 
 function version1Bytes(board, sources) {
   let total = VERSION_1_START.length + board.length + VERSION_1_MEDIA.length + VERSION_1_END.length;
+  total += Math.max(0, sources.size - 1); // Commas between clips.
   for (const [name, { size }] of sources) {
-    // The name, `:""`, the base64, and a comma (one too many, which is harmless).
-    total += Buffer.byteLength(JSON.stringify(name)) + 4 + 4 * Math.ceil(size / 3);
+    total += Buffer.byteLength(JSON.stringify(name)) + 3 + 4 * Math.ceil(size / 3);
   }
   return total;
 }
@@ -305,13 +305,15 @@ function createTextReader(input, fileSize, { signal, chunkBytes = CHUNK_BYTES })
 // null if the board or the ending differs. A difference further on makes
 // `extract` throw a BoardFileError, and `fallback` reads the file as plain JSON.
 async function readVersion1(input, filePath, fileSize, options) {
-  const ending = Buffer.alloc(VERSION_1_END.length);
-  if (fileSize < VERSION_1_START.length + ending.length) return null;
-  await fill(input, ending, fileSize - ending.length);
-  // Checking the end first catches most truncated files before any audio is written.
-  if (!ending.equals(VERSION_1_END)) return null;
+  // A JSON object must end with a brace. Don't load a whole large backup into
+  // memory just to discover that it was cut off in the middle of a clip.
+  const tail = Buffer.alloc(Math.min(fileSize, 64));
+  await fill(input, tail, fileSize - tail.length);
+  const ending = tail.toString("latin1").replace(/[ \t\r\n]+$/, "");
+  if (ending && !ending.endsWith("}")) throw new BoardFileError("damaged-file");
+  if (!ending.endsWith("}}")) return null;
 
-  const reader = createTextReader(input, fileSize, options);
+  const reader = createTextReader(input, fileSize - (tail.length - ending.length), options);
   let board;
   try {
     // Quotes inside JSON strings are escaped, so this can only match a key.
@@ -356,11 +358,13 @@ async function readVersion1(input, filePath, fileSize, options) {
 // Accepts any valid base64, such as wrapped or unpadded text. Node skips or
 // misreads other characters, so check for them.
 function decodeBase64(text) {
+  if (typeof text !== "string") throw new BoardFileError("damaged-file");
   const decoded = Buffer.from(text, "base64");
   const ascii = Buffer.byteLength(text) === text.length;
   if (ascii && decoded.length === text.length / 4 * 3 - base64Padding(text)) return decoded;
-  const compact = text.replace(/\s+/g, "").replace(/=+$/, "");
-  if (!/^[\w+/-]*$/.test(compact) || compact.length % 4 === 1) throw new BoardFileError("damaged-file");
+  const compact = text.replace(/\s+/g, "");
+  const badLength = compact.endsWith("=") ? compact.length % 4 !== 0 : compact.length % 4 === 1;
+  if (badLength || !/^[\w+/-]*={0,2}$/.test(compact)) throw new BoardFileError("damaged-file");
   return decoded;
 }
 
@@ -377,11 +381,16 @@ async function readJson(filePath, invalidReason) {
   if (payload?.format !== "sounddeck-board" || !Array.isArray(payload.board?.sounds)) {
     throw new BoardFileError("not-a-board-backup");
   }
+  // Even a backup with missing audio has a media object. A broken map must
+  // not turn into a successful restore that deletes the user's current sounds.
+  if (!payload.media || typeof payload.media !== "object" || Array.isArray(payload.media)) {
+    throw new BoardFileError("damaged-file");
+  }
   return {
     board: payload.board,
     async extract(visit) {
-      for (const [name, data] of Object.entries(payload.media || {})) {
-        if (typeof data === "string") await visit(name, (output) => output?.writeFile(decodeBase64(data)));
+      for (const [name, data] of Object.entries(payload.media)) {
+        await visit(name, (output) => output?.writeFile(decodeBase64(data)));
       }
     }
   };

@@ -1246,7 +1246,7 @@ function exportNotice(name, { ok, canceled, reason, missing }) {
       message: `Couldn't export “${name}”`,
       detail: reason === "disk-full"
         ? "There isn't enough disk space. If you were replacing a file, it hasn't changed."
-        : "Check that you can save files in that folder, then try again. If you were replacing a file, it hasn't changed."
+        : "Check that SoundDeck can read the board’s audio files and save to that folder. If you were replacing a file, it hasn't changed."
     };
   }
   if (!missing) return null;

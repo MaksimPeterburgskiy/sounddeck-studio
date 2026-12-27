@@ -1161,10 +1161,27 @@ function App() {
     }
     replaced.sounds.forEach((sound) => stopSound(sound.id));
     const boards = library.boards.map((board) => board.id === boardId ? { ...imported, id: board.id, createdAt: board.createdAt, updatedAt: now() } : board);
-    deleteMediaFiles(replaced.sounds, boards);
-    updateLibrary((current) => ({ ...current, boards }));
-    setSelectedSoundId("");
-    setEditingClipId("");
+    const replacement = { ...library, boards };
+    updateLibrary(() => replacement);
+    if (library.activeBoardId === boardId) {
+      setSelectedSoundId("");
+      setEditingClipId("");
+    }
+    // Extraction can fill the disk. Keep the previous board's audio until the
+    // library on disk no longer depends on it.
+    try {
+      await persistControlLibrary(replacement, controlSavedLibrariesRef.current, window.sounddeck.saveLibrary);
+    } catch {
+      // Undo only our own change. Later edits may already use the new files.
+      if (libraryRef.current === replacement) {
+        updateLibrary(() => ({ ...library }));
+        deleteMediaFiles(imported.sounds, library.boards);
+      }
+      setMessage("Couldn't save the library");
+      return;
+    }
+    const live = libraryRef.current!;
+    deleteMediaFiles(replaced.sounds, live === replacement ? boards : [...boards, ...live.boards]);
     setMessage(boardImportedMessage(replaced.name, imported.name, result.missing));
   }
 

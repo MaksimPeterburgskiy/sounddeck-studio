@@ -118,17 +118,20 @@ function createBoardArchive({ root, mediaRoot, libraryFile, version1MaxBytes }) 
 
     importBoard: (filePath) => transfer(async ({ begin, finish }) => {
       const input = await fs.open(filePath, "r");
+      let restored;
       try {
         const reader = await readBoardFile(input, filePath, { signal });
-        const restored = await restoreBoard(reader, begin).catch(async (error) => {
+        restored = await restoreBoard(reader, begin).catch(async (error) => {
           if (!reader.fallback || !(error instanceof BoardFileError)) throw error;
           return restoreBoard(await reader.fallback(), begin);
         });
         if (!await finish()) throw new Error("Couldn't finish the import");
-        return { ok: true, ...restored };
       } finally {
         await input.close();
       }
+      // Shutdown can remove the audio while the journal or input is closing.
+      signal.throwIfAborted();
+      return { ok: true, ...restored };
     }),
 
     // Removes what a crash left behind. Call once at startup.
