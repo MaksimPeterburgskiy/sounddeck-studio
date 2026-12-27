@@ -2,8 +2,15 @@ import type { SoundSlot } from "../types";
 import { createWaveform } from "./waveform";
 
 const PCM_RATES = [44100, 48000, 96000];
+// KSDATAFORMAT_SUBTYPE_PCM in the on-disk GUID byte order.
+const PCM_SUBFORMAT = [1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
 
-// Only ordinary mono/stereo PCM, optionally with a LIST/INFO tag before data.
+function knownLayout(channels: number, mask: number) {
+  return (channels === 1 && mask === 0x4) || (channels === 2 && mask === 0x3) ||
+    (channels === 6 && (mask === 0x3f || mask === 0x60f)); // 5.1 with rear or side speakers
+}
+
+// Plain or extensible PCM, optionally with a LIST/INFO tag before data.
 // Anything we can't account for exactly stays on the whole-file decoder.
 export function parsePcmWav(header: ArrayBuffer, size: number) {
   const view = new DataView(header);
@@ -11,11 +18,16 @@ export function parsePcmWav(header: ArrayBuffer, size: number) {
   const u32 = (offset: number) => view.getUint32(offset, true);
   const tag = (offset: number) => String.fromCharCode(...new Uint8Array(header, offset, 4));
   if (header.byteLength < 44 || tag(0) !== "RIFF" || u32(4) + 8 !== size || tag(8) !== "WAVE" ||
-      tag(12) !== "fmt " || u32(16) !== 16 || u16(20) !== 1) return;
+      tag(12) !== "fmt ") return;
   const channels = u16(22), rate = u32(24), stride = u16(32), bits = u16(34);
-  if (![1, 2].includes(channels) || ![16, 24].includes(bits) || !PCM_RATES.includes(rate) ||
+  if (![16, 24].includes(bits) || !PCM_RATES.includes(rate) ||
       stride !== channels * bits / 8 || u32(28) !== rate * stride) return;
-  let offset = 36;
+  const format = u16(20), fmtSize = u32(16);
+  if (format === 0xfffe) {
+    if (fmtSize !== 40 || header.byteLength < 68 || u16(36) !== 22 || u16(38) !== bits ||
+        !knownLayout(channels, u32(40)) || !PCM_SUBFORMAT.every((byte, i) => view.getUint8(44 + i) === byte)) return;
+  } else if (format !== 1 || fmtSize !== 16 || ![1, 2].includes(channels)) return;
+  let offset = 20 + fmtSize;
   if (tag(offset) === "LIST") {
     const length = u32(offset + 4);
     if (length < 4 || length % 2 || offset + 8 + length + 8 > header.byteLength || tag(offset + 8) !== "INFO") return;
@@ -56,7 +68,8 @@ export async function analyzePcmWav(sound: SoundSlot, context: OfflineAudioConte
   const waveform = createWaveform(length);
   // Align starts on whole seconds. Include 10 ms of filter history and
   // lookahead on either side, then discard that overlap after resampling.
-  const seconds = rate === 96000 ? 10 : 20; // Up to 5.8 MB per read, even for stereo 24-bit PCM.
+  // Keep reads below 5.8 MB, including 24-bit 5.1 at 96 kHz.
+  const seconds = Math.floor((rate === 96000 ? 10 : 20) / (channels === 6 ? 3 : 1));
   const chunk = rate * seconds;
   async function readChunk(i: number) {
     const from = i ? i - rate / 100 : 0;

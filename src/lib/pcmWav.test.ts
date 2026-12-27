@@ -3,8 +3,9 @@ import { analyzePcmWav, parsePcmWav } from "./pcmWav";
 import { makeWaveform } from "./waveform";
 import { makeSound } from "./testing/webAudioFakes";
 
-function wav({ format = 1, channels = 2, rate = 96000, bits = 24, frames = 3000001, info = false } = {}) {
-  const start = info ? 56 : 44;
+function wav({ format = 1, channels = 2, rate = 96000, bits = 24, frames = 3000001, info = false, mask = 3 } = {}) {
+  const fmtSize = format === 0xfffe ? 40 : 16;
+  const start = 20 + fmtSize + (info ? 12 : 0) + 8;
   const stride = channels * bits / 8;
   const size = start + frames * stride;
   const header = new ArrayBuffer(start);
@@ -14,17 +15,27 @@ function wav({ format = 1, channels = 2, rate = 96000, bits = 24, frames = 30000
   view.setUint32(4, size - 8, true);
   tag(8, "WAVE");
   tag(12, "fmt ");
-  view.setUint32(16, 16, true);
+  view.setUint32(16, fmtSize, true);
   view.setUint16(20, format, true);
   view.setUint16(22, channels, true);
   view.setUint32(24, rate, true);
   view.setUint32(28, rate * stride, true);
   view.setUint16(32, stride, true);
   view.setUint16(34, bits, true);
+  if (format === 0xfffe) {
+    view.setUint16(36, 22, true);
+    view.setUint16(38, bits, true);
+    view.setUint32(40, mask, true);
+    // 00000001-0000-0010-8000-00aa00389b71
+    view.setUint32(44, 1, true);
+    view.setUint16(50, 0x10, true);
+    view.setUint32(52, 0x800000aa);
+    view.setUint32(56, 0x00389b71);
+  }
   if (info) {
-    tag(36, "LIST");
-    view.setUint32(40, 4, true);
-    tag(44, "INFO");
+    tag(20 + fmtSize, "LIST");
+    view.setUint32(24 + fmtSize, 4, true);
+    tag(28 + fmtSize, "INFO");
   }
   tag(start - 8, "data");
   view.setUint32(start - 4, frames * stride, true);
@@ -41,7 +52,29 @@ describe("PCM WAV analysis", () => {
     expect(parsePcmWav(mono.header, mono.size)).toMatchObject({ frames: 3000001, rate: 44100, start: 56 });
   });
 
-  it.each([{ format: 65534 }, { format: 3, bits: 32 }, { format: 6 }, { bits: 8 }, { channels: 6 }, { rate: 22050 }])(
+  it.each([[1, 0x4, 16], [2, 0x3, 24], [6, 0x3f, 24], [6, 0x60f, 24]])(
+    "accepts extensible PCM with %i channels, mask %i and %i bits", (channels, mask, bits) => {
+      const { header, size } = wav({ format: 0xfffe, channels, mask, bits, info: true });
+      expect(parsePcmWav(header, size)).toMatchObject({ channels, frames: 3000001, start: 80 });
+    }
+  );
+
+  it.each([
+    ["float subtype", 44, 3],
+    ["unknown GUID with a PCM prefix", 59, 0],
+    ["20 valid bits in a 24-bit container", 38, 20],
+    ["short extension", 36, 20],
+    ["short format chunk", 16, 16]
+  ] as const)("declines extensible WAV with %s", (_reason, offset, value) => {
+    const { header, size } = wav({ format: 0xfffe });
+    new DataView(header).setUint8(offset, value);
+    expect(parsePcmWav(header, size)).toBeUndefined();
+  });
+
+  it.each([
+    { format: 0xfffe, mask: 0 }, { format: 0xfffe, mask: 0x3f }, { format: 0xfffe, channels: 6, mask: 0x707 },
+    { format: 3, bits: 32 }, { format: 6 }, { bits: 8 }, { channels: 6 }, { rate: 22050 }
+  ])(
     "declines unsupported audio %o", (options) => {
       const { header, size } = wav(options);
       expect(parsePcmWav(header, size)).toBeUndefined();
@@ -49,6 +82,8 @@ describe("PCM WAV analysis", () => {
   );
 
   it("declines truncated headers, extra data, and malformed chunks", () => {
+    const extended = wav({ format: 0xfffe });
+    expect(parsePcmWav(extended.header.slice(0, 59), extended.size)).toBeUndefined();
     const { header, size } = wav({ info: true });
     expect(parsePcmWav(header.slice(0, 43), size)).toBeUndefined();
     expect(parsePcmWav(header, size + 2)).toBeUndefined();
