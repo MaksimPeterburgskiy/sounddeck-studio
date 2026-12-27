@@ -32,7 +32,9 @@ export class FakeGainNode {
     this.connections.push(destination);
     return destination;
   });
-  disconnect = vi.fn();
+  disconnect = vi.fn((destination?: unknown) => {
+    this.connections = destination === undefined ? [] : this.connections.filter((node) => node !== destination);
+  });
 }
 
 export class FakeAudioBuffer {
@@ -71,7 +73,9 @@ export class FakeAudioBufferSourceNode {
     this.connections.push(destination);
     return destination;
   });
-  disconnect = vi.fn();
+  disconnect = vi.fn(() => {
+    this.connections = [];
+  });
 }
 
 export class FakeBiquadFilterNode {
@@ -87,7 +91,9 @@ export class FakeBiquadFilterNode {
     this.connections.push(destination);
     return destination;
   });
-  disconnect = vi.fn();
+  disconnect = vi.fn(() => {
+    this.connections = [];
+  });
 }
 
 export class FakeDynamicsCompressorNode {
@@ -104,7 +110,9 @@ export class FakeDynamicsCompressorNode {
     this.connections.push(destination);
     return destination;
   });
-  disconnect = vi.fn();
+  disconnect = vi.fn(() => {
+    this.connections = [];
+  });
 }
 
 export class FakeConvolverNode {
@@ -117,7 +125,9 @@ export class FakeConvolverNode {
     this.connections.push(destination);
     return destination;
   });
-  disconnect = vi.fn();
+  disconnect = vi.fn(() => {
+    this.connections = [];
+  });
 }
 
 export class FakeMediaStreamAudioSourceNode {
