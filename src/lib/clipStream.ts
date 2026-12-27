@@ -201,7 +201,10 @@ export class ClipStreamNode {
     if (this.filling || this.complete || !this.run) return;
     this.filling = true;
     try {
-      for (let count = 0; count < FILL_CHUNKS && this.timeOf(this.decodedTo, this.run) < this.context.currentTime + AHEAD_SEC; count += 1) {
+      for (let count = 0; count < FILL_CHUNKS; count += 1) {
+        // We refill on ended. Even when one slow chunk or recovered loop exceeds the
+        // lookahead, its successor must already be scheduled when that event fires.
+        if (this.chunks.length >= 2 && this.timeOf(this.decodedTo, this.run) >= this.context.currentTime + AHEAD_SEC) break;
         const { value, done } = await this.nextChunk();
         if (this.stopped) return;
         if (done) {
