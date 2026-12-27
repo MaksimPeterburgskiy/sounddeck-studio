@@ -2127,6 +2127,7 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
 .recPulse {
   position: absolute;
   z-index: -1;
+  pointer-events: none;
   inset: 0;
   container-type: size;
 }
