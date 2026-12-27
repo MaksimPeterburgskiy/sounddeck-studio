@@ -32,8 +32,8 @@ export class FakeGainNode {
     this.connections.push(destination);
     return destination;
   });
-  disconnect = vi.fn(() => {
-    this.connections = [];
+  disconnect = vi.fn((destination?: unknown) => {
+    this.connections = destination === undefined ? [] : this.connections.filter((node) => node !== destination);
   });
 }
 

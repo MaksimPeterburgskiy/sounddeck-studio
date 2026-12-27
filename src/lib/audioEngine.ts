@@ -12,6 +12,7 @@ interface ActiveEffectChain {
   baseRate: number;
   output: AudioNode;
   eq?: [BiquadFilterNode, BiquadFilterNode, BiquadFilterNode];
+  eqFadeEndsAt?: number;
   compressor?: DynamicsCompressorNode;
   limiter?: DynamicsCompressorNode;
   reverb?: {
@@ -19,7 +20,7 @@ interface ActiveEffectChain {
     wet: GainNode;
     dry: GainNode;
     decaySec: number;
-    mix: number;
+    fadeEndsAt?: number;
   };
   nodes?: AudioNode[];
   bypassTimer?: ReturnType<typeof setTimeout>;
@@ -103,6 +104,7 @@ export const disabledMicrophoneProcessingStatus: MicrophoneProcessingStatus = {
 };
 
 const METER_INTERVAL_MS = 33;
+const EFFECT_BYPASS_MS = 200;
 
 export class AudioEngine {
   private monitorContext: AudioContext;
@@ -662,11 +664,11 @@ export class AudioEngine {
 
   // Even a flat EQ and an empty convolver cost render time. Disabled dynamics
   // also add lookahead latency, so omit every inactive stage from the path.
-  private wireEffects(chain: ActiveEffectChain) {
+  private wireEffects(chain: ActiveEffectChain, effects: SoundEffects) {
     const { source, output, eq, compressor, limiter, reverb } = chain;
     const serial: AudioNode[] = [...(eq ?? [])];
-    if (compressor) serial.push(compressor);
-    if (limiter) serial.push(limiter);
+    if (compressor && effects.compressor.enabled) serial.push(compressor);
+    if (limiter && effects.limiter.enabled) serial.push(limiter);
     const nodes = reverb ? [...serial, reverb.dry, reverb.convolver, reverb.wet] : serial;
     if (chain.nodes?.length === nodes.length && chain.nodes.every((node, i) => node === nodes[i])) return;
     if (chain.nodes) {
@@ -692,14 +694,16 @@ export class AudioEngine {
   private applyEffectsToChain(chain: ActiveEffectChain, effects: SoundEffects, smooth: boolean) {
     const context = chain.source.context;
     if (effects.eq.enabled) chain.eq ??= this.createEqualizer(context);
-    chain.compressor = effects.compressor.enabled ? chain.compressor ?? context.createDynamicsCompressor() : undefined;
-    chain.limiter = effects.limiter.enabled ? chain.limiter ?? context.createDynamicsCompressor() : undefined;
+    // Reuse disconnected dynamics nodes so each re-enable doesn't start with
+    // an empty lookahead buffer and a fresh compressor envelope.
+    if (effects.compressor.enabled) chain.compressor ??= context.createDynamicsCompressor();
+    if (effects.limiter.enabled) chain.limiter ??= context.createDynamicsCompressor();
     const mix = effects.reverb.enabled ? effects.reverb.mix : 0;
     if (mix > 0) {
       if (!chain.reverb) {
         const wet = context.createGain();
         wet.gain.value = 0;
-        chain.reverb = { dry: context.createGain(), wet, convolver: context.createConvolver(), decaySec: 0, mix };
+        chain.reverb = { dry: context.createGain(), wet, convolver: context.createConvolver(), decaySec: 0 };
       }
       if (chain.reverb.decaySec !== effects.reverb.decaySec) {
         chain.reverb.decaySec = effects.reverb.decaySec;
@@ -717,13 +721,16 @@ export class AudioEngine {
     if (chain.source.detune) set(chain.source.detune, effects.pitchEnabled ? effects.pitchSemitones * 100 : 0);
     else set(chain.source.playbackRate, chain.baseRate * pitchRatio);
 
+    // Unrelated slider changes must not extend an in-progress fade.
+    const fadeEndsAt = now + EFFECT_BYPASS_MS / 1000;
     if (chain.eq) {
+      chain.eqFadeEndsAt = effects.eq.enabled ? undefined : chain.eqFadeEndsAt ?? fadeEndsAt;
       set(chain.eq[0].gain, effects.eq.enabled ? effects.eq.lowGainDb : 0);
       set(chain.eq[1].gain, effects.eq.enabled ? effects.eq.midGainDb : 0);
       set(chain.eq[2].gain, effects.eq.enabled ? effects.eq.highGainDb : 0);
     }
 
-    if (chain.compressor) {
+    if (chain.compressor && effects.compressor.enabled) {
       set(chain.compressor.threshold, effects.compressor.thresholdDb);
       set(chain.compressor.knee, 18);
       set(chain.compressor.ratio, effects.compressor.ratio);
@@ -731,7 +738,7 @@ export class AudioEngine {
       set(chain.compressor.release, effects.compressor.releaseMs / 1000);
     }
 
-    if (chain.limiter) {
+    if (chain.limiter && effects.limiter.enabled) {
       set(chain.limiter.threshold, effects.limiter.ceilingDb);
       set(chain.limiter.knee, 0);
       set(chain.limiter.ratio, 20);
@@ -740,19 +747,19 @@ export class AudioEngine {
     }
 
     if (chain.reverb) {
-      chain.reverb.mix = mix;
+      chain.reverb.fadeEndsAt = mix ? undefined : chain.reverb.fadeEndsAt ?? fadeEndsAt;
       set(chain.reverb.dry.gain, 1 - mix);
       set(chain.reverb.wet.gain, mix);
     }
-    this.wireEffects(chain);
+    this.wireEffects(chain, effects);
 
     // Let the 20 ms targets settle before removing a live stage. A quick
     // toggle back on reuses the same nodes and cancels the pending bypass.
     if (chain.bypassTimer !== undefined) clearTimeout(chain.bypassTimer);
-    if ((chain.eq && !effects.eq.enabled) || (chain.reverb && !mix)) {
+    const bypassAt = Math.max(chain.eqFadeEndsAt ?? 0, chain.reverb?.fadeEndsAt ?? 0);
+    if (bypassAt > 0) {
       // Device switches can pause audio rendering without pausing JS timers.
       // Only bypass after the fade has actually run on this output.
-      const bypassAt = now + 0.2;
       const bypass = () => {
         const remainingMs = (bypassAt - context.currentTime) * 1000;
         if (remainingMs > 0) {
@@ -760,11 +767,14 @@ export class AudioEngine {
           return;
         }
         chain.bypassTimer = undefined;
-        if (!effects.eq.enabled) chain.eq = undefined;
+        if (!effects.eq.enabled) {
+          chain.eq = undefined;
+          chain.eqFadeEndsAt = undefined;
+        }
         if (!mix) chain.reverb = undefined;
-        this.wireEffects(chain);
+        this.wireEffects(chain, effects);
       };
-      chain.bypassTimer = setTimeout(bypass, 200);
+      chain.bypassTimer = setTimeout(bypass, Math.max(0, (bypassAt - now) * 1000));
     }
   }
 
@@ -776,8 +786,19 @@ export class AudioEngine {
     return voice.positionOffset + ((performance.now() - voice.startedAt) / 1000) * voice.rate;
   }
 
-  private effectTailMs(effects: ActiveEffectChain[]) {
-    return Math.max(0, ...effects.map((chain) => chain.reverb && chain.reverb.mix > 0 ? chain.reverb.decaySec * 1000 : 0));
+  private scheduleTailCleanup(voice: ActiveVoice | PreviewVoice, cleanup: () => void) {
+    // A source can end while its wet gain is still fading to zero. Keep the
+    // remaining fade on the audio clock, even if the output stalls.
+    const finish = () => {
+      let remaining = 0;
+      for (const { source, reverb } of voice.effects) {
+        if (reverb?.fadeEndsAt !== undefined) remaining = Math.max(remaining, reverb.fadeEndsAt - source.context.currentTime);
+      }
+      if (remaining > 0) voice.cleanupHandle = window.setTimeout(finish, Math.max(20, remaining * 1000));
+      else cleanup();
+    };
+    const decay = Math.max(0, ...voice.effects.map(({ reverb }) => reverb && reverb.fadeEndsAt === undefined ? reverb.decaySec : 0));
+    voice.cleanupHandle = window.setTimeout(finish, decay * 1000);
   }
 
   private getReverbImpulse(context: BaseAudioContext, decaySec: number) {
@@ -1557,10 +1578,10 @@ export class AudioEngine {
     if (voice.cleanupHandle !== undefined || voice.cleanedUp) return;
     this.removeVoice(soundId, voice.id);
     this.addTail(soundId, voice);
-    voice.cleanupHandle = window.setTimeout(() => {
+    this.scheduleTailCleanup(voice, () => {
       this.cleanupVoice(voice);
       this.removeTail(soundId, voice.id);
-    }, this.effectTailMs(voice.effects));
+    });
   }
 
   private addTail(soundId: string, voice: ActiveVoice) {
@@ -1620,10 +1641,10 @@ export class AudioEngine {
 
   private finishPreviewVoice(voice: PreviewVoice) {
     if (voice.cleanupHandle !== undefined || voice.cleanedUp) return;
-    voice.cleanupHandle = window.setTimeout(() => {
+    this.scheduleTailCleanup(voice, () => {
       this.cleanupPreviewVoice(voice, false);
       if (this.previewVoice === voice) this.previewVoice = null;
-    }, this.effectTailMs(voice.effects));
+    });
   }
 
   private cleanupPreviewVoice(voice: PreviewVoice, stopSources: boolean) {
