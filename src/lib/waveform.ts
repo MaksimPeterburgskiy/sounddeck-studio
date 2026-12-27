@@ -1,8 +1,21 @@
+// Decoded clips are replaced with new buffers when their audio changes.
+const waveformCache = new WeakMap<AudioBuffer, Map<number, number[]>>();
+
 export function makeWaveform(buffer: AudioBuffer, buckets = 48) {
+  let byBucketCount = waveformCache.get(buffer);
+  if (!byBucketCount) {
+    byBucketCount = new Map();
+    waveformCache.set(buffer, byBucketCount);
+  }
+  const cached = byBucketCount.get(buckets);
+  if (cached) return cached.slice();
+
   const data = buffer.getChannelData(0);
   const waveform = createWaveform(data.length, buckets);
   waveform.add(data);
-  return waveform.peaks;
+  const peaks = waveform.peaks;
+  byBucketCount.set(buckets, peaks);
+  return peaks.slice();
 }
 
 export function createWaveform(length: number, buckets = 48) {

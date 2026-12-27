@@ -295,6 +295,7 @@ export interface MediaImportResult {
   mime?: string;
   size?: number;
   reason?: string;
+  canceled?: boolean;
 }
 
 export interface MediaCropResult {
@@ -394,7 +395,8 @@ declare global {
       importBoard: () => Promise<{ ok: boolean; canceled?: boolean; reason?: string; board?: SoundBoard }>;
       revealLibrary: () => Promise<{ ok: boolean }>;
       importMedia: (paths: string[]) => Promise<MediaImportResult[]>;
-      downloadMedia: (urls: string[]) => Promise<MediaImportResult[]>;
+      downloadMedia: (urls: string[], jobId?: string) => Promise<MediaImportResult[]>;
+      cancelDownload: (jobId: string) => Promise<{ ok: boolean }>;
       readMedia: (mediaPath: string) => Promise<ArrayBuffer>;
       readMediaRange: (mediaPath: string, start: number, end: number) => Promise<ArrayBuffer>;
       onCableCaptureDemand: (outputLabel: string, callback: (demand: boolean | null) => void) => () => void;

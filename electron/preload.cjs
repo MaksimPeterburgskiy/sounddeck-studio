@@ -63,7 +63,8 @@ contextBridge.exposeInMainWorld("sounddeck", {
   importBoard: () => ipcRenderer.invoke("board:import"),
   revealLibrary: () => ipcRenderer.invoke("library:reveal"),
   importMedia: (paths) => ipcRenderer.invoke("media:import", paths),
-  downloadMedia: (urls) => ipcRenderer.invoke("media:download", urls),
+  downloadMedia: (urls, jobId) => ipcRenderer.invoke("media:download", urls, jobId),
+  cancelDownload: (jobId) => ipcRenderer.invoke("media:cancelDownload", jobId),
   readMedia: (mediaPath) => ipcRenderer.invoke("media:read", mediaPath),
   readMediaRange: (mediaPath, start, end) => ipcRenderer.invoke("media:readRange", mediaPath, start, end),
   onCableCaptureDemand: (label, callback) => {

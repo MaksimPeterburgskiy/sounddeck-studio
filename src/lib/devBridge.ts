@@ -71,6 +71,9 @@ export function installDevBridge() {
     async downloadMedia(urls: string[]) {
       return urls.map((url): MediaImportResult => ({ ok: false, sourcePath: url, sourceUrl: url, reason: "Run in Electron to download URL audio" }));
     },
+    async cancelDownload() {
+      return { ok: false };
+    },
     async readMedia() {
       throw new Error("Run in Electron to read app-managed media");
     },
