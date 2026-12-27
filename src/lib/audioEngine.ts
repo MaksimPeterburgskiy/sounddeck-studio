@@ -38,6 +38,7 @@ interface ActiveEffectChain {
   reverb?: {
     convolver: ConvolverNode;
     bus?: ReverbBus;
+    needsPrivateInput?: boolean;
     wet: GainNode;
     dry: GainNode;
     decaySec: number;
@@ -822,8 +823,8 @@ export class AudioEngine {
     for (const node of serial) tail = tail.connect(node);
     if (reverb) {
       tail.connect(reverb.dry).connect(output);
-      if (reverb.bus) reverb.bus.gain.connect(reverb.wet).connect(output);
-      else tail.connect(reverb.convolver).connect(reverb.wet).connect(output);
+      if (!reverb.bus) tail.connect(reverb.convolver).connect(reverb.wet);
+      reverb.wet.connect(output);
     } else {
       tail.connect(output);
     }
@@ -843,9 +844,10 @@ export class AudioEngine {
     if (effects.compressor.enabled) chain.compressor ??= context.createDynamicsCompressor();
     if (effects.limiter.enabled) chain.limiter ??= context.createDynamicsCompressor();
     const mix = effects.reverb.enabled ? effects.reverb.mix : 0;
-    // Editing the input of one copy must not change its siblings. A live
-    // edit always uses that copy's own source from its current position.
-    if ((mix > 0 && chain.reverb?.decaySec !== effects.reverb.decaySec) || (chain.reverb?.bus && !hasPlainInput(effects))) {
+    // Let a disabled return finish fading on its original bus. If the
+    // input diverges meanwhile, even a quick re-enable must split it off.
+    if (chain.reverb?.bus && !hasPlainInput(effects)) chain.reverb.needsPrivateInput = true;
+    if (mix > 0 && (chain.reverb?.decaySec !== effects.reverb.decaySec || chain.reverb.needsPrivateInput)) {
       const { decaySec } = effects.reverb;
       const bus = !smooth && chain.tap ? this.acquireReverbBus(chain, chain.tap, decaySec) : undefined;
       // A lone copy can keep its impulse history when adding input effects.
@@ -859,6 +861,7 @@ export class AudioEngine {
       if (!chain.reverb) wet.gain.value = 0;
       const dry = chain.reverb?.dry ?? context.createGain();
       this.releaseReverbBus(chain);
+      bus?.gain.connect(wet);
       chain.reverb = { dry, wet, convolver, bus, decaySec, mix };
       if (chain.tap && !bus) this.isolatedTaps.add(chain);
     }

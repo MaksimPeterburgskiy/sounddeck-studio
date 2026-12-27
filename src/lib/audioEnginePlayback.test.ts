@@ -1015,6 +1015,30 @@ describe("AudioEngine reverb overlap", () => {
     }
   });
 
+  it("finishes the original wet fade when an input edit arrives during bypass", async () => {
+    vi.useFakeTimers();
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const sound = { ...wetSound("tap"), outputTarget: "monitor" as const };
+      for (const id of ["one", "two", "three", "four"]) await engine.play({ ...sound, id });
+      const context = monitorContext();
+      const [balance] = outputs(context, context.convolvers[2]);
+      const off = getDefaultSoundEffects();
+      engine.setSoundEffects("three", off);
+      context.currentTime = 0.15;
+      await vi.advanceTimersByTimeAsync(150);
+      engine.setSoundEffects("three", { ...off, pitchEnabled: true, pitchSemitones: 2 });
+      expect(balance.connections).toHaveLength(2);
+      expect(context.convolvers).toHaveLength(3);
+      context.currentTime = 0.21;
+      await vi.advanceTimersByTimeAsync(60);
+      expect(balance.connections).toHaveLength(1);
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps explicit release and replacement modes independent of ringing overlap taps", async () => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     try {
