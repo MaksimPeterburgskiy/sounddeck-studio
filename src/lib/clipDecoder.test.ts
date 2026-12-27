@@ -86,6 +86,15 @@ describe("ClipDecoder", () => {
     expect(Math.abs(frames[36000] - 10000)).toBeLessThan(20);
   });
 
+  it("keeps the last input sample when the imported duration was rounded down to an output frame", async () => {
+    serve(countingWav(RATE + 2));
+    const rate = 11025;
+    const exact = (RATE + 2) / RATE;
+    const imported = Math.floor(exact * rate) / rate;
+    const tail = { startSec: 0.99, endSec: imported, loop: false };
+    expect(await framesOf(imported, tail, Infinity, rate)).toEqual(await framesOf(exact, tail, Infinity, rate));
+  });
+
   it("repeats a short loop from memory in pieces worth scheduling", async () => {
     const read = serve(countingWav(RATE * 20));
     const chunks = (await ClipDecoder.open("clip.wav", 20)).chunks({ startSec: 1, endSec: 1.3, loop: true }, RATE);
