@@ -601,10 +601,10 @@ function App() {
     const currentDeviceStatus = deviceStatusRef.current;
     const micNeedsRetry = currentDeviceStatus.microphone.state === "fallback" || currentDeviceStatus.microphone.state === "unavailable";
     const monitorNeedsRetry = currentDeviceStatus.monitor.state === "fallback" || currentDeviceStatus.monitor.state === "unavailable";
-    const monitorMissing =
-      currentDeviceStatus.monitor.state === "selected" &&
-      currentDeviceStatus.monitor.requestedDeviceId !== "" &&
-      !list.some((device) => device.kind === "audiooutput" && device.deviceId === currentDeviceStatus.monitor.requestedDeviceId);
+    // Without permission to list devices their IDs are blank, so none is known to be missing.
+    const isAvailable = (deviceId: string) => list.some((device) => device.kind === "audiooutput" && (device.deviceId === deviceId || !device.deviceId));
+    await engineRef.current?.syncVirtualOutput(isAvailable);
+    const monitorMissing = currentDeviceStatus.monitor.requestedDeviceId !== "" && !isAvailable(currentDeviceStatus.monitor.requestedDeviceId);
     if (micNeedsRetry || monitorNeedsRetry || monitorMissing) {
       await engineRef.current?.retryPreferredDevices({ recheckMonitor: monitorMissing });
     }

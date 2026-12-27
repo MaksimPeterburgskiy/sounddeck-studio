@@ -878,7 +878,7 @@ describe("AudioEngine mic routing", () => {
     await engine.dispose();
   });
 
-  it("reapplies a selected monitor when asked to recheck it", async () => {
+  it("falls back from a selected monitor that has gone without trying it again", async () => {
     const captured = fakeStream({ deviceId: "device-1" });
     vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn().mockResolvedValue(captured.stream) } });
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -891,12 +891,9 @@ describe("AudioEngine mic routing", () => {
     await engine.retryPreferredDevices();
     expect(monitorContext.setSinkId).not.toHaveBeenCalled();
 
-    monitorContext.setSinkId.mockRejectedValueOnce(new DOMException("output unavailable", "NotFoundError"));
     await engine.retryPreferredDevices({ recheckMonitor: true });
 
-    expect(monitorContext.setSinkId).toHaveBeenCalledTimes(2);
-    expect(monitorContext.setSinkId).toHaveBeenNthCalledWith(1, "preferred-output");
-    expect(monitorContext.setSinkId).toHaveBeenNthCalledWith(2, "");
+    expect(monitorContext.setSinkId).toHaveBeenCalledExactlyOnceWith("");
     expect(engine.getDeviceStatus().monitor).toEqual({
       state: "fallback",
       requestedDeviceId: "preferred-output",
