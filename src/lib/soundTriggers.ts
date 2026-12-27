@@ -1,10 +1,33 @@
 import type { AudioEngine } from "./audioEngine";
 import { waitForAudioConfiguration } from "./controlReadiness";
+import { normalizeAccelerator } from "./hotkeys";
 import { PressTracker } from "./pressTracker";
 import { createSoundPlayQueue } from "./soundPlayQueue";
-import type { SoundSlot } from "../types";
+import type { HotkeyTrigger, SoundLibrary, SoundSlot } from "../types";
 
 type PlaybackEngine = Pick<AudioEngine, "play" | "stop" | "stopAll" | "stopVoice" | "isPlaying">;
+
+// A pad event can arrive before React commits an edit, or a shortcut before
+// native registration catches up. Only the current board can start a local voice.
+export function createBoardTriggers(getLibrary: () => SoundLibrary | null, play: (sound: SoundSlot, pressId?: string) => void) {
+  function activeBoard() {
+    const library = getLibrary();
+    return library?.boards.find((board) => board.id === library.activeBoardId);
+  }
+
+  return {
+    triggerSound({ id }: Pick<SoundSlot, "id">, pressId?: string) {
+      const sound = activeBoard()?.sounds.find((candidate) => candidate.id === id);
+      if (sound) play(sound, pressId);
+    },
+    triggerHotkey(binding: HotkeyTrigger) {
+      const board = activeBoard();
+      if (!board || binding.boardId !== board.id) return;
+      const sound = board.sounds.find((candidate) => candidate.id === binding.soundId);
+      if (sound?.hotkey && normalizeAccelerator(sound.hotkey) === binding.accelerator) play(sound, binding.pressId);
+    }
+  };
+}
 
 /** Holds register before queuing; every trigger uses the shared play queue. */
 export class SoundTriggers {

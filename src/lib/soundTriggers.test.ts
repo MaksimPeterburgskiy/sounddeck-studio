@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AudioEngine } from "./audioEngine";
-import { SoundTriggers } from "./soundTriggers";
+import { createBoardTriggers, SoundTriggers } from "./soundTriggers";
 import { trackAudioConfiguration } from "./controlReadiness";
-import { deferred, makeSound, waitForMockCalls } from "./testing/webAudioFakes";
+import { makeBoard } from "./model";
+import { deferred, makeAudioSettings, makeSound, waitForMockCalls } from "./testing/webAudioFakes";
 
 function engine() {
   let playing = false;
@@ -15,6 +16,50 @@ function engine() {
     isPlaying: vi.fn(() => playing),
   };
 }
+
+describe("board playback", () => {
+  it("uses current pad settings and rejects a shortcut or pad that has been removed", () => {
+    const pad = makeSound({ hotkey: "A" });
+    const board = { ...makeBoard(1), sounds: [pad] };
+    let library = { version: 1 as const, settings: makeAudioSettings(), boards: [board], activeBoardId: board.id };
+    const play = vi.fn();
+    const { triggerSound, triggerHotkey } = createBoardTriggers(() => library, play);
+    const binding = { type: "sound" as const, boardId: board.id, soundId: pad.id, accelerator: "A" };
+
+    const edited = makeSound({ volume: 0.34, outputTarget: "virtual", hotkey: "B", triggerMode: "hold" });
+    library = { ...library, boards: [{ ...board, sounds: [edited] }] };
+    triggerSound(pad, "pointer");
+    triggerHotkey(binding);
+    triggerHotkey({ ...binding, accelerator: "B", pressId: "key" });
+    expect(play.mock.calls).toEqual([[edited, "pointer"], [edited, "key"]]);
+
+    library = { ...library, boards: [{ ...board, sounds: [] }] };
+    triggerSound(pad);
+    triggerHotkey({ ...binding, accelerator: "B" });
+    expect(play).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores late events from the previous board and releases the original hold", async () => {
+    const held = makeSound({ hotkey: "A", triggerMode: "hold" });
+    const first = { ...makeBoard(1), sounds: [held] };
+    const next = { ...makeBoard(2), sounds: [makeSound({ id: "other", hotkey: "A" })] };
+    let library = { version: 1 as const, settings: makeAudioSettings(), boards: [first, next], activeBoardId: first.id };
+    const audio = engine();
+    const triggers = new SoundTriggers(() => audio, () => null);
+    const { triggerSound, triggerHotkey } = createBoardTriggers(() => library, triggers.trigger.bind(triggers));
+    triggerSound(held, "pressed");
+    await waitForMockCalls(audio.play, 1);
+    library = { ...library, activeBoardId: next.id };
+    triggerSound(held);
+    triggerHotkey({ type: "sound", soundId: held.id, boardId: first.id, accelerator: "A" });
+    triggers.release("pressed");
+    triggerHotkey({ type: "sound", soundId: "other", boardId: next.id, accelerator: "A" });
+    await waitForMockCalls(audio.play, 2);
+    await waitForMockCalls(audio.stopVoice, 1);
+    expect(audio.play.mock.calls.map(([sound]) => sound.id)).toEqual([held.id, "other"]);
+    expect(audio.stopVoice).toHaveBeenCalledExactlyOnceWith(held.id, "voice-1");
+  });
+});
 
 describe("sound trigger ordering", () => {
   it.each(["play", "tap press", "hold press"])("external %s waits for tracked device refresh, retries and overlapping configuration", async (operation) => {

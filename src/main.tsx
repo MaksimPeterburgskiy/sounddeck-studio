@@ -51,13 +51,13 @@ import { AudioEngine, disabledMicrophoneProcessingStatus } from "./lib/audioEngi
 import { CONTROL_DEFAULT_PORT } from "./lib/controlProtocol";
 import { beginAudioConfiguration, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
 import { createControlCancellation } from "./lib/controlCancellation";
-import { SoundTriggers } from "./lib/soundTriggers";
+import { createBoardTriggers, SoundTriggers } from "./lib/soundTriggers";
 import type { ControlPlaybackResult, ControlPlaybackVoice, ControlSettingsPatch, ControlStatus } from "./lib/controlProtocol";
 import type { AudioDeviceStatus, MicrophoneProcessingStatus, ProcessedMicLease } from "./lib/audioEngine";
 import { findVirtualAudioCandidates, getDefaultDeviceLabel, isSelectableMediaDevice, normalizeMonitorDeviceId, normalizeSelectableDeviceId, vbCableCaptureName } from "./lib/devices";
 import type { VirtualAudioCandidate } from "./lib/devices";
 import { acceleratorLooksReserved, formatBytes, formatDuration, getDefaultSoundEffects, makeBoard, nextBoard, normalizeLibrary, normalizeSoundEffects, now, RETRIGGER_MODES, retriggerModeLabel, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./lib/model";
-import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, normalizeAccelerator, orderTokens } from "./lib/hotkeys";
+import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, getHotkeyBindings, orderTokens, sameHotkeyBindings, shouldRetryHotkeys } from "./lib/hotkeys";
 import { fitPeaks, makeWaveform } from "./lib/waveform";
 import { compressorCurveDb, eqResponseDb, expanderCurveDb, highPassResponseDb, limiterCurveDb } from "./lib/micCurves";
 import { activeMicChainCount, addMicFilter, EQ_BAND_FIELDS, EQ_BAND_KINDS, EQ_BAND_LABELS, formatDb, formatParamValue, MIC_FILTER_TYPES, micChainEntryEnabled, micFilterDefinition, micFilterSummary, moveMicChainEntry, removeMicFilter, updateMicFilter } from "./lib/micFilters";
@@ -113,6 +113,13 @@ async function enumerateAudioDevices(direct: boolean) {
   }
   try { return await navigator.mediaDevices.enumerateDevices(); }
   catch { return undefined; }
+}
+
+// Keep the handler stable for memoized pads, but dispatch to the latest committed state.
+function useEventCallback<Args extends unknown[]>(handler: (...args: Args) => void) {
+  const ref = useRef(handler);
+  useLayoutEffect(() => { ref.current = handler; }, [handler]);
+  return useCallback((...args: Args) => ref.current(...args), []);
 }
 
 function App() {
@@ -649,40 +656,40 @@ function App() {
     });
   }, [refreshDevicesAndRetryPreferredDevices]);
 
-  const registerHotkeys = useCallback(async (current: SoundLibrary) => {
-    const bindings: HotkeyBinding[] = [];
-    if (current.settings.toggleHotkeysHotkey) bindings.push({ type: "toggle-hotkeys", accelerator: normalizeAccelerator(current.settings.toggleHotkeysHotkey) });
-    // With hotkeys switched off, only the toggle stays registered so it can turn them back on.
-    if (!current.settings.hotkeysEnabled) {
-      const results = await window.sounddeck.registerHotkeys(bindings);
-      setHotkeyResults(results);
-      void window.sounddeck.getCapabilities().then(setCapabilities).catch(() => undefined);
-      return;
-    }
-    if (current.settings.stopAllHotkey) bindings.push({ type: "stop-all", accelerator: normalizeAccelerator(current.settings.stopAllHotkey) });
-    if (current.settings.cycleBoardsHotkey) bindings.push({ type: "cycle-board", accelerator: normalizeAccelerator(current.settings.cycleBoardsHotkey) });
-    for (const board of current.boards) {
-      if (board.switchHotkey) bindings.push({ type: "board", boardId: board.id, accelerator: normalizeAccelerator(board.switchHotkey) });
-    }
-    // Only the active board's sound hotkeys are live, so boards can reuse the same keys.
-    const active = current.boards.find((board) => board.id === current.activeBoardId) || current.boards[0];
-    for (const sound of active?.sounds || []) {
-      if (sound.hotkey) bindings.push({ type: "sound", boardId: active.id, soundId: sound.id, accelerator: normalizeAccelerator(sound.hotkey) });
-    }
-    const results = await window.sounddeck.registerHotkeys(bindings);
-    setHotkeyResults(results);
-    void window.sounddeck.getCapabilities().then(setCapabilities).catch(() => undefined);
-  }, []);
-
   const corsairConnected = corsairState === "connected";
+  // Explicit shortcut edits clear this so re-entering a key can retry a failed registration.
+  const registrationRef = useRef<{ bindings: HotkeyBinding[]; corsairConnected: boolean; retry: boolean } | null>(null);
   useEffect(() => {
-    // Reordering doesn't change bindings; skip re-registration during a drag
-    // and let it run once on the settled order when the drag ends.
     if (!library || draggingSoundId) return;
-    void registerHotkeys(library);
-  }, [library, draggingSoundId, registerHotkeys, corsairConnected]);
+    const bindings = getHotkeyBindings(library);
+    const previous = registrationRef.current;
+    if (previous?.corsairConnected === corsairConnected && !previous.retry && sameHotkeyBindings(previous.bindings, bindings)) return;
 
-  const triggerSound = useCallback(async (sound: SoundSlot, pressId?: string, external = false, cancellation?: AbortSignal, deadlineSignal?: AbortSignal): Promise<ControlPlaybackResult> => {
+    const registration = { bindings, corsairConnected, retry: false };
+    registrationRef.current = registration;
+    void window.sounddeck.registerHotkeys(bindings).then(async (results) => {
+      if (registrationRef.current !== registration) return;
+      // A visible failure can be retried while the separate hook status is in flight.
+      registration.retry = shouldRetryHotkeys(results);
+      setHotkeyResults(results);
+      const next = await window.sounddeck.getCapabilities();
+      if (registrationRef.current !== registration) return;
+      setCapabilities(next);
+      if (next.hotkeys.lastFailureReason) registration.retry = shouldRetryHotkeys(results, next.hotkeys);
+    }).catch(() => {
+      if (registrationRef.current === registration) registrationRef.current = null;
+    });
+  }, [library, draggingSoundId, corsairConnected]);
+
+  const failedHotkeys = useMemo(() => {
+    const ids = new Set<string>();
+    for (const result of hotkeyResults) {
+      if (!result.ok && result.soundId) ids.add(result.soundId);
+    }
+    return ids;
+  }, [hotkeyResults]);
+
+  const playSound = useCallback(async (sound: SoundSlot, pressId?: string, external = false, cancellation?: AbortSignal, deadlineSignal?: AbortSignal): Promise<ControlPlaybackResult> => {
     try {
       const started = await soundTriggers.trigger(sound, pressId, external, cancellation, deadlineSignal);
       if (cancellation?.aborted) return { ok: false, code: "unavailable" };
@@ -706,6 +713,8 @@ function App() {
       return { ok: false, code: "internal-error" };
     }
   }, [soundTriggers]);
+
+  const { triggerSound, triggerHotkey } = useMemo(() => createBoardTriggers(() => libraryRef.current, playSound), [playSound]);
 
   useEffect(() => window.sounddeck.onHotkeyRelease(({ pressId }) => soundTriggers.release(pressId)), [soundTriggers]);
 
@@ -736,10 +745,9 @@ function App() {
         cycleBoard();
         return;
       }
-      const sound = library?.boards.flatMap((board) => board.sounds).find((candidate) => candidate.id === binding.soundId);
-      if (sound) void triggerSound(sound, binding.pressId);
+      triggerHotkey(binding);
     });
-  }, [library, triggerSound, stopAllSounds]);
+  }, [triggerHotkey, stopAllSounds]);
 
   useEffect(() => window.sounddeck.onControlCommand((request) => {
     if (request.command === "control.cancel") {
@@ -756,7 +764,7 @@ function App() {
       const sound = libraryRef.current?.boards.flatMap((board) => board.sounds).find((candidate) => candidate.id === args.soundId);
       const cancellation = createControlCancellation();
       controlRequests.current.set(request.requestId, cancellation);
-      const result = sound ? triggerSound(sound, command === "sound.press" ? args.pressId : undefined, true, cancellation.signal, cancellation.deadlineSignal) : Promise.resolve<ControlPlaybackResult>({ ok: false, code: "not-found" });
+      const result = sound ? playSound(sound, command === "sound.press" ? args.pressId : undefined, true, cancellation.signal, cancellation.deadlineSignal) : Promise.resolve<ControlPlaybackResult>({ ok: false, code: "not-found" });
       return result.finally(() => controlRequests.current.delete(request.requestId));
     }
     if (command === "sound.release") {
@@ -772,7 +780,7 @@ function App() {
     if (command === "board.cycle") {
       cycleBoard(args.direction);
     }
-  }), [library, triggerSound, stopSound, soundTriggers]);
+  }), [library, playSound, stopSound, soundTriggers]);
 
   // Command subscriptions are installed, but initial audio routing may still
   // be pending when the library first becomes available.
@@ -804,6 +812,7 @@ function App() {
   }
 
   function updateBoard(boardId: string, patch: Partial<SoundBoard>) {
+    if ("switchHotkey" in patch) registrationRef.current = null;
     updateLibrary((current) => ({
       ...current,
       boards: current.boards.map((board) => board.id === boardId ? { ...board, ...patch, updatedAt: now() } : board)
@@ -811,6 +820,7 @@ function App() {
   }
 
   function updateSound(soundId: string, patch: Partial<SoundSlot>) {
+    if ("hotkey" in patch) registrationRef.current = null;
     if (patch.volume !== undefined) engineRef.current?.setSoundVolume(soundId, patch.volume);
     if (patch.effects !== undefined) engineRef.current?.setSoundEffects(soundId, patch.effects);
     updateLibrary((current) => ({
@@ -895,16 +905,25 @@ function App() {
       .catch(() => setMessage("Couldn't save the library"));
   }
 
+  function closeSoundEditors(soundId: string) {
+    setSelectedSoundId((id) => id === soundId ? "" : id);
+    setEditingClipId((id) => id === soundId ? "" : id);
+  }
+
   function deleteSound(soundId: string) {
+    const current = libraryRef.current;
+    const board = current?.boards.find((candidate) => candidate.id === current.activeBoardId);
+    const removed = board?.sounds.find((sound) => sound.id === soundId);
+    if (!board || !removed) return;
     stopSound(soundId);
-    const removed = activeBoard?.sounds.filter((sound) => sound.id === soundId) || [];
-    updateLibrary((current) => ({
-      ...current,
-      boards: current.boards.map((board) => board.id === current.activeBoardId ? { ...board, sounds: board.sounds.filter((sound) => sound.id !== soundId), updatedAt: now() } : board)
+    updateLibrary((library) => ({
+      ...library,
+      boards: library.boards.map((candidate) => candidate === board
+        ? { ...board, sounds: board.sounds.filter((sound) => sound.id !== soundId), updatedAt: now() }
+        : candidate)
     }));
-    deleteMediaFiles(removed);
-    if (selectedSoundId === soundId) setSelectedSoundId("");
-    if (editingClipId === soundId) setEditingClipId("");
+    deleteMediaFiles([removed]);
+    closeSoundEditors(soundId);
   }
 
   function moveSound(soundId: string, targetBoardId: string) {
@@ -914,6 +933,8 @@ function App() {
       const targetBoard = current.boards.find((board) => board.id === targetBoardId);
       if (!sourceBoard || !targetBoard || sourceBoard.id === targetBoard.id) return current;
       const sound = sourceBoard.sounds.find((candidate) => candidate.id === soundId)!;
+      setMessage(`Moved ${sound.title} to ${targetBoard.name}`);
+      closeSoundEditors(soundId);
       return {
         ...current,
         boards: current.boards.map((board) => {
@@ -923,11 +944,6 @@ function App() {
         })
       };
     });
-    const movedSound = library?.boards.flatMap((board) => board.sounds).find((sound) => sound.id === soundId);
-    const targetBoard = library?.boards.find((board) => board.id === targetBoardId);
-    if (movedSound && targetBoard) setMessage(`Moved ${movedSound.title} to ${targetBoard.name}`);
-    if (selectedSoundId === soundId) setSelectedSoundId("");
-    if (editingClipId === soundId) setEditingClipId("");
   }
 
   // Live reorder while dragging: move the grabbed sound to a target slot
@@ -1202,6 +1218,7 @@ function App() {
 
   function changeSettings(patch: Partial<SoundLibrary["settings"]>) {
     if (!libraryRef.current) return;
+    if ("stopAllHotkey" in patch || "cycleBoardsHotkey" in patch || "toggleHotkeysHotkey" in patch) registrationRef.current = null;
     pendingAudioSettingsRef.current.push(beginAudioConfiguration(audioConfigurationRef));
     const normalizedPatch = { ...patch };
     if ("microphoneDeviceId" in normalizedPatch) {
@@ -1356,6 +1373,11 @@ function App() {
       setStartupUpdateStatus("error");
     }
   }
+
+  const onPadChange = useEventCallback(updateSound);
+  const onPadDelete = useEventCallback(deleteSound);
+  const onPadGrab = useEventCallback(startPadDrag);
+  const onPadRelease = useCallback((pressId: string) => soundTriggers.release(pressId), [soundTriggers]);
 
   if (!library || !activeBoard) {
     return (
@@ -1528,17 +1550,16 @@ function App() {
                   engine={engineRef.current}
                   selected={selectedSoundId === sound.id}
                   playing={playingIds.includes(sound.id)}
-                  hotkeyProblem={hotkeyResults.some((result) => result.soundId === sound.id && !result.ok)}
-                  onPlay={() => void triggerSound(sound)}
-                  onStop={() => stopSound(sound.id)}
-                  onPress={(pressId) => void triggerSound(sound, pressId)}
-                  onRelease={(pressId) => soundTriggers.release(pressId)}
-                  onEditClip={() => setEditingClipId(sound.id)}
-                  onSelect={() => setSelectedSoundId(sound.id)}
-                  onDelete={() => deleteSound(sound.id)}
-                  onChange={(patch) => updateSound(sound.id, patch)}
+                  hotkeyProblem={failedHotkeys.has(sound.id)}
+                  onPlay={triggerSound}
+                  onStop={stopSound}
+                  onRelease={onPadRelease}
+                  onEditClip={setEditingClipId}
+                  onSelect={setSelectedSoundId}
+                  onDelete={onPadDelete}
+                  onChange={onPadChange}
                   dragging={draggingSoundId === sound.id}
-                  onGrabStart={(event) => startPadDrag(sound.id, event)}
+                  onGrabStart={onPadGrab}
                 />
               ))}
             </div>
@@ -1878,23 +1899,22 @@ function BoardTitle({ name, onRename }: { name: string; onRename: (name: string)
   );
 }
 
-function SoundPad(props: {
+const SoundPad = React.memo(function SoundPad(props: {
   sound: SoundSlot;
   outputLabel: string;
   engine: AudioEngine | null;
   selected: boolean;
   playing: boolean;
   hotkeyProblem: boolean;
-  onPlay: () => void;
-  onStop: () => void;
-  onPress: (pressId: string) => void;
+  onPlay: (sound: SoundSlot, pressId?: string) => void;
+  onStop: (soundId: string) => void;
   onRelease: (pressId: string) => void;
-  onEditClip: () => void;
-  onSelect: () => void;
-  onDelete: () => void;
-  onChange: (patch: Partial<SoundSlot>) => void;
+  onEditClip: (soundId: string) => void;
+  onSelect: (soundId: string) => void;
+  onDelete: (soundId: string) => void;
+  onChange: (soundId: string, patch: Partial<SoundSlot>) => void;
   dragging: boolean;
-  onGrabStart: (event: React.PointerEvent) => void;
+  onGrabStart: (soundId: string, event: React.PointerEvent) => void;
 }) {
   const { sound } = props;
   const heldPointers = useRef(new Map<number, string>());
@@ -1941,11 +1961,11 @@ function SoundPad(props: {
         className="padDrag"
         title="Drag to reorder or move to another board"
         aria-label="Drag to reorder or move to another board"
-        onPointerDown={props.onGrabStart}
+        onPointerDown={(event) => props.onGrabStart(sound.id, event)}
       >
         <GripVertical size={15} />
       </div>
-      <button className="padMain" onClick={props.onSelect}>
+      <button className="padMain" onClick={() => props.onSelect(sound.id)}>
         <PadIcon sound={sound} />
         <strong>{sound.title}</strong>
         <span>{formatDuration(clipDuration)} · {formatBytes(sound.size)}</span>
@@ -1968,7 +1988,7 @@ function SoundPad(props: {
               event.currentTarget.setPointerCapture(event.pointerId);
               const pressId = crypto.randomUUID();
               heldPointers.current.set(event.pointerId, pressId);
-              props.onPress(pressId);
+              props.onPlay(sound, pressId);
             }}
             onPointerUp={releasePointer}
             onPointerCancel={releasePointer}
@@ -1979,7 +1999,7 @@ function SoundPad(props: {
               if (event.repeat || heldKeys.current.has(event.key)) return;
               const pressId = crypto.randomUUID();
               heldKeys.current.set(event.key, pressId);
-              props.onPress(pressId);
+              props.onPlay(sound, pressId);
             }}
             onKeyUp={(event) => {
               const pressId = heldKeys.current.get(event.key);
@@ -1993,23 +2013,23 @@ function SoundPad(props: {
             <Play size={15} />
           </button>
         ) : (
-          <button title={props.playing ? "Stop" : "Play"} onClick={props.playing ? props.onStop : props.onPlay}>
+          <button title={props.playing ? "Stop" : "Play"} onClick={() => props.playing ? props.onStop(sound.id) : props.onPlay(sound)}>
             {props.playing ? <Square size={15} /> : <Play size={15} />}
           </button>
         )}
-        <button title="Edit clip" onClick={props.onEditClip}><Scissors size={15} /></button>
-        <button title="Loop" aria-label="Loop" aria-pressed={sound.loop} className={sound.loop ? "toggled" : ""} onClick={() => props.onChange({ loop: !sound.loop })}>∞</button>
-        <button title="Edit sound" onClick={props.onSelect}><Settings size={15} /></button>
-        <button title="Delete sound" onClick={props.onDelete}><Trash2 size={15} /></button>
+        <button title="Edit clip" onClick={() => props.onEditClip(sound.id)}><Scissors size={15} /></button>
+        <button title="Loop" aria-label="Loop" aria-pressed={sound.loop} className={sound.loop ? "toggled" : ""} onClick={() => props.onChange(sound.id, { loop: !sound.loop })}>∞</button>
+        <button title="Edit sound" onClick={() => props.onSelect(sound.id)}><Settings size={15} /></button>
+        <button title="Delete sound" onClick={() => props.onDelete(sound.id)}><Trash2 size={15} /></button>
       </div>
       <div className="padMeta">
-        <PadHotkey value={sound.hotkey} problem={props.hotkeyProblem} onChange={(hotkey) => props.onChange({ hotkey })} />
+        <PadHotkey value={sound.hotkey} problem={props.hotkeyProblem} onChange={(hotkey) => props.onChange(sound.id, { hotkey })} />
         <span className="padVolume"><Volume2 size={11} /> {Math.round(sound.volume * 100)}%</span>
         <span className="padOutput" title={props.outputLabel}>{sound.outputTarget === "both" ? "Both" : props.outputLabel}</span>
       </div>
     </article>
   );
-}
+});
 
 // Captures a key combo: keys accumulate while held and the combo commits once
 // everything is released, so any combination of keys can be bound. Only one
@@ -2119,9 +2139,9 @@ async function fileToIconDataUrl(file: File): Promise<string> {
   return canvas.toDataURL("image/png");
 }
 
-function Wave({ peaks, color }: { peaks?: number[]; color: string }) {
+const Wave = React.memo(function Wave({ peaks, color }: { peaks?: number[]; color: string }) {
   return <div className="wave">{(peaks?.length ? fitPeaks(peaks) : Array.from({ length: 36 }, (_, index) => (index % 5) / 5 + 0.15)).map((peak, index) => <i key={index} style={{ height: `${Math.max(10, peak * 100)}%`, background: color }} />)}</div>;
-}
+});
 
 function Playhead({ engine, soundId, duration, active }: { engine: AudioEngine | null; soundId: string; duration?: number; active: boolean }) {
   const lineRef = useRef<HTMLDivElement>(null);
