@@ -363,8 +363,13 @@ export class AudioEngine {
       gain.connect(route.bus);
       const startTime = chain.reverb?.bus?.startTime;
       const now = startTime ?? context.currentTime;
-      gain.gain.setValueAtTime(sound.fadeInMs > 0 ? 0.0001 : totalGain, now);
-      if (sound.fadeInMs > 0) gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, totalGain), now + sound.fadeInMs / 1000);
+      // A stop can cancel automation before the scheduled start. Give the
+      // gain its initial value immediately so it never fades from unity.
+      gain.gain.value = sound.fadeInMs > 0 ? 0.0001 : totalGain;
+      if (sound.fadeInMs > 0) {
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, totalGain), now + sound.fadeInMs / 1000);
+      }
       source.onended = () => this.finishVoice(sound.id, voice);
       if (sound.loop) source.start(0, trimStart);
       else if (startTime !== undefined) source.start(startTime, trimStart, clipDuration);
@@ -841,8 +846,10 @@ export class AudioEngine {
         ? chain.reverb.convolver : undefined;
       const convolver = bus?.convolver ?? existing ?? context.createConvolver();
       if (!bus && !existing) convolver.buffer = this.getReverbImpulse(context, decaySec);
-      const wet = context.createGain();
-      wet.gain.value = 0;
+      // Rewiring a live return must preserve its current mix, especially
+      // when a lone copy keeps its convolver and existing tail.
+      const wet = chain.reverb?.wet ?? context.createGain();
+      if (!chain.reverb) wet.gain.value = 0;
       const dry = chain.reverb?.dry ?? context.createGain();
       this.releaseReverbBus(chain);
       chain.reverb = { dry, wet, convolver, bus, decaySec, mix };

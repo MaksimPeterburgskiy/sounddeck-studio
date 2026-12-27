@@ -913,6 +913,30 @@ describe("AudioEngine reverb overlap", () => {
     return context.gains.filter((gain) => node.connections.includes(gain));
   }
 
+  it("keeps a muted copy quiet if Stop All cancels its scheduled start gain", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const sound = { ...wetSound("tap"), outputTarget: "monitor" as const, volume: 0 };
+      const context = monitorContext();
+      // Future automation doesn't change the current AudioParam value yet.
+      const createGain = context.createGain.bind(context);
+      vi.spyOn(context, "createGain").mockImplementation(() => {
+        const node = createGain();
+        context.gains.at(-1)!.gain.setValueAtTime.mockImplementation((value, time = 0) => {
+          if (time <= context.currentTime) node.gain.value = value;
+        });
+        return node;
+      });
+      for (let i = 0; i < 4; i++) await engine.play(sound);
+      engine.stopAll();
+      for (const { gain } of voiceGains(context)) {
+        expect(gain.setValueAtTime).toHaveBeenLastCalledWith(0.0001, context.currentTime);
+      }
+    } finally {
+      await engine.dispose();
+    }
+  });
+
   it("balances the wet return by each copy's volume and mix on each output", async () => {
     const engine = new AudioEngine(dualRouteSettings, vi.fn());
     try {
@@ -940,6 +964,14 @@ describe("AudioEngine reverb overlap", () => {
         expect(outputs(context, balance).map((wet) => wet.gain.value)).toEqual([0.5]);
         expect(context.bufferSources.some((source) => source.detune.value === 200 && source.connections.includes(context.convolvers[4]))).toBe(true);
       }
+
+      // Flat EQ on the last copy must keep the existing wet envelope and tail.
+      const context = monitorContext();
+      const shared = context.convolvers[2];
+      const [wet] = outputs(context, outputs(context, shared)[0]);
+      engine.setSoundEffects("three", normalizeSoundEffects({ ...wetSound("three", 0.5, 0.5).effects, eq: { enabled: true } }));
+      expect(shared.connections[0]).toBe(wet);
+      expect(wet.gain.value).toBe(0.5);
     } finally {
       await engine.dispose();
     }
