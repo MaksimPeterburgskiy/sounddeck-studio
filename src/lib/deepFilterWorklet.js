@@ -9,6 +9,7 @@ class DeepFilterProcessor extends AudioWorkletProcessor {
     const { frameLength, latencySamples } = options.processorOptions;
     if (!Number.isInteger(frameLength) || frameLength <= 0 || !Number.isInteger(latencySamples) || latencySamples < 0) throw new Error("Invalid noise suppression timing");
     this.workerPort = undefined;
+    this.disposed = false;
     this.ready = false;
     this.failed = false;
     this.frameLength = frameLength;
@@ -37,6 +38,20 @@ class DeepFilterProcessor extends AudioWorkletProcessor {
     this.crossfadeRemaining = 0;
     this.consecutiveFallbacks = 0;
     this.port.onmessage = (event) => {
+      if (event.data?.type === "dispose") {
+        this.disposed = true;
+        if (this.workerPort) {
+          this.workerPort.onmessage = null;
+          this.workerPort.close();
+          this.workerPort = undefined;
+        }
+        this.releaseOutputFrame();
+        this.rawFrames.clear();
+        this.processedFrames.clear();
+        this.rawPool.length = 0;
+        this.processPool.length = 0;
+        return;
+      }
       if (event.data?.type === "reset") {
         this.resetStream();
         return;
@@ -187,6 +202,7 @@ class DeepFilterProcessor extends AudioWorkletProcessor {
   }
 
   process(inputs, outputs) {
+    if (this.disposed) return false;
     const input = inputs[0]?.[0];
     const output = outputs[0]?.[0];
     if (!output) return true;

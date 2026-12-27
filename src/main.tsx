@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import {
   AlertCircle,
@@ -45,18 +45,22 @@ import {
   Zap
 } from "lucide-react";
 import { NOISE_SUPPRESSION_LIMIT_STOPS, NOISE_SUPPRESSION_MODELS, NOISE_SUPPRESSION_UNLIMITED_DB, formatNoiseSuppressionLimit, noiseSuppressionSummary } from "./lib/noiseSuppressionModels";
-import { createAudioControlQueue, persistControlLibrary } from "./lib/audioControlQueue";
+import { analyzeImport, type ApplyAnalysis } from "./lib/importAnalysis";
+import { createLibraryPersistence, soundEditMode, type LibraryEdit } from "./lib/libraryPersistence";
+import { createAudioControlQueue } from "./lib/audioControlQueue";
 import { AudioEngine, disabledMicrophoneProcessingStatus } from "./lib/audioEngine";
 import { CONTROL_DEFAULT_PORT } from "./lib/controlProtocol";
-import { beginAudioConfiguration, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
+import { beginAudioConfiguration, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
 import { createControlCancellation } from "./lib/controlCancellation";
-import { SoundTriggers } from "./lib/soundTriggers";
+import { createBoardTriggers, SoundTriggers } from "./lib/soundTriggers";
 import type { ControlPlaybackResult, ControlPlaybackVoice, ControlSettingsPatch, ControlStatus } from "./lib/controlProtocol";
 import type { AudioDeviceStatus, MicrophoneProcessingStatus, ProcessedMicLease } from "./lib/audioEngine";
 import { findVirtualAudioCandidates, getDefaultDeviceLabel, isSelectableMediaDevice, normalizeMonitorDeviceId, normalizeSelectableDeviceId, vbCableCaptureName } from "./lib/devices";
 import type { VirtualAudioCandidate } from "./lib/devices";
 import { acceleratorLooksReserved, formatBytes, formatDuration, getDefaultSoundEffects, makeBoard, nextBoard, normalizeLibrary, normalizeSoundEffects, now, RETRIGGER_MODES, retriggerModeLabel, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./lib/model";
-import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, normalizeAccelerator, orderTokens } from "./lib/hotkeys";
+import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, getHotkeyBindings, orderTokens, sameHotkeyBindings, shouldRetryHotkeys } from "./lib/hotkeys";
+import { addSparePadRow, FULL_GRID_PADS, keepPadRows, mountedPads, padAnchorAt, padAnchorTop, padIndexAt, padPosition, padRowCount, samePadLayout, sparePadRows, visiblePadRows } from "./lib/padGrid";
+import type { PadLayout, PadRows } from "./lib/padGrid";
 import { fitPeaks, makeWaveform } from "./lib/waveform";
 import { playheadKeyframes } from "./lib/playhead";
 import { compressorCurveDb, eqResponseDb, expanderCurveDb, highPassResponseDb, limiterCurveDb } from "./lib/micCurves";
@@ -65,12 +69,14 @@ import type { MicParamField } from "./lib/micFilters";
 import { installDevBridge } from "./lib/devBridge";
 import { dismissPluginUpdate, isPluginUpdateDismissed, pluginInstallError } from "./lib/streamdeckPrompts";
 import { TitleBar } from "./titleBar";
+import { deleteUnusedMedia, replaceMedia } from "./lib/replaceMedia";
 import { cancelTopLevelDrag } from "./lib/drop";
 import type { AppCapabilities, AudioSettings, CorsairState, HotkeyBinding, HotkeyResult, MediaImportResult, MicChainEntry, MicEqBand, MicFilter, RetriggerMode, SoundBoard, SoundDeckPlatform, SoundEffects, SoundLibrary, SoundSlot, StartupSettings, StreamDeckStatus, UpdateChannel, UpdateChannelState, UpdateStatus, VirtualBackend } from "./types";
-import { SettingsCard, SettingsNotice, SettingsRow, Switch } from "./settingsControls";
+import { SettingsCard, SettingsNotice, SettingsRow, SettingsRowList, Switch } from "./settingsControls";
 import { DirectMicPicker, WindowsAudioSettings, EchoReference, openMicSettings, type WindowsRoute } from "./windowsAudioSettings";
 import { applyWindowsAudioState, isDirectMic, managedBackendForPlatform, windowsCableCandidate } from "./lib/windowsAudio";
 import type { WindowsAudioState, WindowsAudioAction, DirectMicStatus } from "./types";
+import "./fonts";
 import "./styles.css";
 
 installDevBridge();
@@ -100,6 +106,17 @@ function getActiveMonitorLabel(devices: MediaDeviceInfo[], activeDeviceId: strin
   return devices.find((device) => device.kind === "audiooutput" && device.deviceId === activeDeviceId)?.label || defaultOutputLabel || "the system default output";
 }
 
+// The grid previews the drop, but saves and external clients keep the committed order.
+function reorderPad(board: SoundBoard, soundId: string, index: number) {
+  const from = board.sounds.findIndex((sound) => sound.id === soundId);
+  const dest = Math.max(0, Math.min(index, board.sounds.length - 1));
+  if (from < 0 || from === dest) return board;
+  const sounds = [...board.sounds];
+  const [moved] = sounds.splice(from, 1);
+  sounds.splice(dest, 0, moved);
+  return { ...board, sounds };
+}
+
 async function enumerateAudioDevices(direct: boolean) {
   // Browser routes need permission to reveal device labels. A Direct scan
   // must never briefly open the default browser mic to discover speakers.
@@ -113,11 +130,16 @@ async function enumerateAudioDevices(direct: boolean) {
   catch { return undefined; }
 }
 
+// Keep the handler stable for memoized pads, but dispatch to the latest committed state.
+function useEventCallback<Args extends unknown[]>(handler: (...args: Args) => void) {
+  const ref = useRef(handler);
+  useLayoutEffect(() => { ref.current = handler; }, [handler]);
+  return useCallback((...args: Args) => ref.current(...args), []);
+}
+
 function App() {
   const [library, setLibrary] = useState<SoundLibrary | null>(null);
   const libraryRef = useRef<SoundLibrary | null>(null);
-  const controlSavedLibrariesRef = useRef(new WeakSet<SoundLibrary>());
-  const [persistenceRevision, setPersistenceRevision] = useState(0);
   const [view, setView] = useState<View>("board");
   const [selectedSoundId, setSelectedSoundId] = useState<string>("");
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -132,11 +154,14 @@ function App() {
   const [urlImportOpen, setUrlImportOpen] = useState(false);
   const [dropActive, setDropActive] = useState(false);
   const [draggingSoundId, setDraggingSoundId] = useState<string>("");
+  const [dragIndex, setDragIndex] = useState<number>();
   const [dragOverBoardId, setDragOverBoardId] = useState<string>("");
   const [lastMessage, setMessage] = useState<string | { audio: string }>("");
+  const persistence = useMemo(() => createLibraryPersistence(
+    () => libraryRef.current, window.sounddeck.saveLibrary, () => setMessage("Couldn't save the library. Check available disk space.")
+  ), []);
   const gridRef = useRef<HTMLDivElement>(null);
-  const padRectsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
-  const flipAnimsRef = useRef<Map<string, Animation>>(new Map());
+  const padLayoutRef = useRef<PadLayout | null>(null);
   // Tears down an in-flight pad drag (listeners, ghost, capture) if the
   // component unmounts mid-drag so global listeners never leak.
   const dragCleanupRef = useRef<(() => void) | null>(null);
@@ -156,6 +181,7 @@ function App() {
   const [audioNotice, setAudioNotice] = useState<WindowsRoute["notice"]>(null);
   const [directStatus, setDirectStatus] = useState<DirectMicStatus | null>(null);
   const audioScan = useRef(0);
+  const scannedDevicesRef = useRef<MediaDeviceInfo[]>([]);
   const audioSetupPending = useRef(false);
   const scanDelay = useRef(1000);
   const [capabilities, setCapabilities] = useState<AppCapabilities | null>(null);
@@ -170,8 +196,7 @@ function App() {
   const configuredSettingsRef = useRef<SoundLibrary["settings"] | null>(null);
   const audioControlQueue = useMemo(() => createAudioControlQueue({
     getSettings: () => libraryRef.current?.settings ?? null,
-    writeSettings: (settings) => updateLibrary((current) => ({ ...current, settings })),
-    persist: (deadlineSignal) => persistControlLibrary(libraryRef.current!, controlSavedLibrariesRef.current, window.sounddeck.saveLibrary, deadlineSignal, () => setPersistenceRevision((revision) => revision + 1)),
+    writeSettings: (settings) => updateLibrary((current) => ({ ...current, settings }), "burst"),
     waitForConfiguration: () => waitForAudioConfiguration(() => audioConfigurationRef.current)
   }), []);
   const soundTriggers = useMemo(() => new SoundTriggers(() => engineRef.current, () => audioConfigurationRef.current), []);
@@ -321,6 +346,7 @@ function App() {
         library.settings.directMicEndpointId = "";
       }
       libraryRef.current = library;
+      persistence.initialize(loaded);
       setLibrary(library);
       if (!backup) {
         const scan = audioScan.current;
@@ -338,10 +364,23 @@ function App() {
   }, [platform]);
 
   useEffect(() => {
-    // External mutations own their save; UI edits and rollback snapshots use this path.
-    if (!library || library !== libraryRef.current || draggingSoundId || controlSavedLibrariesRef.current.has(library)) return;
-    void window.sounddeck.saveLibrary(library).catch(() => undefined);
-  }, [library, draggingSoundId, persistenceRevision]);
+    const finishInput = () => {
+      if (!dragCleanupRef.current) void persistence.flush();
+    };
+    window.addEventListener("pointerup", persistence.release, true);
+    window.addEventListener("pointercancel", persistence.release, true);
+    window.addEventListener("blur", finishInput, true);
+    window.addEventListener("beforeunload", persistence.flush);
+    const unsubscribe = window.sounddeck.onLibraryFlush(() => { void persistence.flush(); });
+    return () => {
+      window.removeEventListener("pointerup", persistence.release, true);
+      window.removeEventListener("pointercancel", persistence.release, true);
+      window.removeEventListener("blur", finishInput, true);
+      unsubscribe();
+      window.removeEventListener("beforeunload", persistence.flush);
+      void persistence.flush();
+    };
+  }, [persistence]);
 
   const { virtualOutputMode, virtualOutputDeviceId, virtualBackend } = library?.settings || {};
   const managedBackup = platform === "win32" && virtualOutputMode === "managed" && virtualBackend === "windows-vbcable";
@@ -526,8 +565,13 @@ function App() {
 
   const activeBoard = useMemo(() => {
     if (!library) return null;
-    return library.boards.find((board) => board.id === library.activeBoardId) || library.boards[0];
-  }, [library]);
+    const board = library.boards.find((board) => board.id === library.activeBoardId) || library.boards[0];
+    return dragIndex === undefined ? board : reorderPad(board, draggingSoundId, dragIndex);
+  }, [library, draggingSoundId, dragIndex]);
+
+  useEffect(() => {
+    engineRef.current?.preloadHotkeys(library?.settings.hotkeysEnabled && activeBoard ? activeBoard.sounds : []);
+  }, [activeBoard, library?.settings.hotkeysEnabled]);
 
   const previousBoardRef = useRef<{ id: string; soundIds: string[] } | null>(null);
 
@@ -547,41 +591,6 @@ function App() {
   const selectedSound = useMemo(() => activeBoard?.sounds.find((sound) => sound.id === selectedSoundId) || null, [activeBoard, selectedSoundId]);
   const editingClipSound = useMemo(() => activeBoard?.sounds.find((sound) => sound.id === editingClipId) || null, [activeBoard, editingClipId]);
 
-  // FLIP: smoothly slide pads to their new slots whenever the order changes.
-  // Positions are read from offsetLeft/offsetTop (layout coords, immune to any
-  // in-flight transform) so rapid reorders don't compound into jumpy deltas,
-  // and each slide is a fresh Web-Animations tween that replaces the last.
-  const padOrderKey = activeBoard ? `${activeBoard.id}:${activeBoard.sounds.map((sound) => sound.id).join(",")}` : "";
-  useLayoutEffect(() => {
-    const grid = gridRef.current;
-    if (!grid) return;
-    const previous = padRectsRef.current;
-    const anims = flipAnimsRef.current;
-    const next = new Map<string, { x: number; y: number }>();
-    const pads = grid.querySelectorAll<HTMLElement>(".pad");
-    pads.forEach((el) => {
-      const id = el.dataset.soundId;
-      if (!id) return;
-      const pos = { x: el.offsetLeft, y: el.offsetTop };
-      next.set(id, pos);
-      const old = previous.get(id);
-      if (!old) return;
-      const dx = old.x - pos.x;
-      const dy = old.y - pos.y;
-      if (!dx && !dy) return;
-      anims.get(id)?.cancel();
-      const anim = el.animate(
-        [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "translate(0px, 0px)" }],
-        { duration: 260, easing: "cubic-bezier(0.25, 0.8, 0.25, 1)" }
-      );
-      anims.set(id, anim);
-      anim.onfinish = () => {
-        if (anims.get(id) === anim) anims.delete(id);
-      };
-    });
-    padRectsRef.current = next;
-  }, [padOrderKey]);
-
   const refreshDevicesAndRetryPreferredDevices = useCallback(async (manual = false) => {
     if (audioSetupPending.current || !libraryRef.current) return;
     const scan = ++audioScan.current;
@@ -599,15 +608,19 @@ function App() {
         message: "Unable to read Windows audio settings. SoundDeck will retry automatically." });
     }
     if (!list) return;
+    // Without permission to list devices their IDs are blank, so none is known to be missing.
+    const isAvailable = (deviceId: string) => list.some((device) => device.kind === "audiooutput" && (device.deviceId === deviceId || !device.deviceId));
+    await engineRef.current?.syncOutputDevices(isAvailable);
+    if (scan !== audioScan.current) return;
     const currentDeviceStatus = deviceStatusRef.current;
     const micNeedsRetry = currentDeviceStatus.microphone.state === "fallback" || currentDeviceStatus.microphone.state === "unavailable";
     const monitorNeedsRetry = currentDeviceStatus.monitor.state === "fallback" || currentDeviceStatus.monitor.state === "unavailable";
-    const monitorMissing =
-      currentDeviceStatus.monitor.state === "selected" &&
-      currentDeviceStatus.monitor.requestedDeviceId !== "" &&
-      !list.some((device) => device.kind === "audiooutput" && device.deviceId === currentDeviceStatus.monitor.requestedDeviceId);
+    const monitorMissing = currentDeviceStatus.monitor.requestedDeviceId !== "" && !isAvailable(currentDeviceStatus.monitor.requestedDeviceId);
     if (micNeedsRetry || monitorNeedsRetry || monitorMissing) {
-      await engineRef.current?.retryPreferredDevices({ recheckMonitor: monitorMissing });
+      // An unrelated device change doesn't hold up control plays, but switching sinks must.
+      const work = engineRef.current?.retryPreferredDevices({ recheckMonitor: monitorMissing });
+      if (work) void trackAudioConfiguration(audioConfigurationRef, work).catch(() => undefined);
+      await work;
     }
   }, [platform]);
 
@@ -625,45 +638,57 @@ function App() {
   }, [audioSetup, windowsAudio, refreshDevicesAndRetryPreferredDevices]);
 
   useEffect(() => {
+    // After a failed Windows scan the next one can still move the route.
+    scannedDevicesRef.current = windowsAudio?.scanFailed ? [] : devices;
+  }, [devices, windowsAudio]);
+
+  useEffect(() => {
     const mediaDevices = navigator.mediaDevices;
     if (!mediaDevices?.addEventListener) return;
-    return watchAudioDeviceChanges(mediaDevices, audioConfigurationRef, refreshDevicesAndRetryPreferredDevices);
+    return watchAudioDeviceChanges(mediaDevices, audioConfigurationRef, refreshDevicesAndRetryPreferredDevices, {
+      outputsReady: () => engineRef.current?.hasPreferredOutputs() ?? false,
+      outputsUnchanged: async () => {
+        const settings = libraryRef.current?.settings;
+        if (!settings) return false;
+        return soundOutputsUnchanged(scannedDevicesRef.current, await mediaDevices.enumerateDevices(), settings);
+      }
+    });
   }, [refreshDevicesAndRetryPreferredDevices]);
 
-  const registerHotkeys = useCallback(async (current: SoundLibrary) => {
-    const bindings: HotkeyBinding[] = [];
-    if (current.settings.toggleHotkeysHotkey) bindings.push({ type: "toggle-hotkeys", accelerator: normalizeAccelerator(current.settings.toggleHotkeysHotkey) });
-    // With hotkeys switched off, only the toggle stays registered so it can turn them back on.
-    if (!current.settings.hotkeysEnabled) {
-      const results = await window.sounddeck.registerHotkeys(bindings);
-      setHotkeyResults(results);
-      void window.sounddeck.getCapabilities().then(setCapabilities).catch(() => undefined);
-      return;
-    }
-    if (current.settings.stopAllHotkey) bindings.push({ type: "stop-all", accelerator: normalizeAccelerator(current.settings.stopAllHotkey) });
-    if (current.settings.cycleBoardsHotkey) bindings.push({ type: "cycle-board", accelerator: normalizeAccelerator(current.settings.cycleBoardsHotkey) });
-    for (const board of current.boards) {
-      if (board.switchHotkey) bindings.push({ type: "board", boardId: board.id, accelerator: normalizeAccelerator(board.switchHotkey) });
-    }
-    // Only the active board's sound hotkeys are live, so boards can reuse the same keys.
-    const active = current.boards.find((board) => board.id === current.activeBoardId) || current.boards[0];
-    for (const sound of active?.sounds || []) {
-      if (sound.hotkey) bindings.push({ type: "sound", boardId: active.id, soundId: sound.id, accelerator: normalizeAccelerator(sound.hotkey) });
-    }
-    const results = await window.sounddeck.registerHotkeys(bindings);
-    setHotkeyResults(results);
-    void window.sounddeck.getCapabilities().then(setCapabilities).catch(() => undefined);
-  }, []);
-
   const corsairConnected = corsairState === "connected";
+  // Explicit shortcut edits clear this so re-entering a key can retry a failed registration.
+  const registrationRef = useRef<{ bindings: HotkeyBinding[]; corsairConnected: boolean; retry: boolean } | null>(null);
   useEffect(() => {
-    // Reordering doesn't change bindings; skip re-registration during a drag
-    // and let it run once on the settled order when the drag ends.
     if (!library || draggingSoundId) return;
-    void registerHotkeys(library);
-  }, [library, draggingSoundId, registerHotkeys, corsairConnected]);
+    const bindings = getHotkeyBindings(library);
+    const previous = registrationRef.current;
+    if (previous?.corsairConnected === corsairConnected && !previous.retry && sameHotkeyBindings(previous.bindings, bindings)) return;
 
-  const triggerSound = useCallback(async (sound: SoundSlot, pressId?: string, external = false, cancellation?: AbortSignal, deadlineSignal?: AbortSignal): Promise<ControlPlaybackResult> => {
+    const registration = { bindings, corsairConnected, retry: false };
+    registrationRef.current = registration;
+    void window.sounddeck.registerHotkeys(bindings).then(async (results) => {
+      if (registrationRef.current !== registration) return;
+      // A visible failure can be retried while the separate hook status is in flight.
+      registration.retry = shouldRetryHotkeys(results);
+      setHotkeyResults(results);
+      const next = await window.sounddeck.getCapabilities();
+      if (registrationRef.current !== registration) return;
+      setCapabilities(next);
+      if (next.hotkeys.lastFailureReason) registration.retry = shouldRetryHotkeys(results, next.hotkeys);
+    }).catch(() => {
+      if (registrationRef.current === registration) registrationRef.current = null;
+    });
+  }, [library, draggingSoundId, corsairConnected]);
+
+  const failedHotkeys = useMemo(() => {
+    const ids = new Set<string>();
+    for (const result of hotkeyResults) {
+      if (!result.ok && result.soundId) ids.add(result.soundId);
+    }
+    return ids;
+  }, [hotkeyResults]);
+
+  const playSound = useCallback(async (sound: SoundSlot, pressId?: string, external = false, cancellation?: AbortSignal, deadlineSignal?: AbortSignal): Promise<ControlPlaybackResult> => {
     try {
       const started = await soundTriggers.trigger(sound, pressId, external, cancellation, deadlineSignal);
       if (cancellation?.aborted) return { ok: false, code: "unavailable" };
@@ -687,6 +712,8 @@ function App() {
       return { ok: false, code: "internal-error" };
     }
   }, [soundTriggers]);
+
+  const { triggerSound, triggerHotkey } = useMemo(() => createBoardTriggers(() => libraryRef.current, playSound), [playSound]);
 
   useEffect(() => window.sounddeck.onHotkeyRelease(({ pressId }) => soundTriggers.release(pressId)), [soundTriggers]);
 
@@ -717,10 +744,9 @@ function App() {
         cycleBoard();
         return;
       }
-      const sound = library?.boards.flatMap((board) => board.sounds).find((candidate) => candidate.id === binding.soundId);
-      if (sound) void triggerSound(sound, binding.pressId);
+      triggerHotkey(binding);
     });
-  }, [library, triggerSound, stopAllSounds]);
+  }, [triggerHotkey, stopAllSounds]);
 
   useEffect(() => window.sounddeck.onControlCommand((request) => {
     if (request.command === "control.cancel") {
@@ -737,7 +763,7 @@ function App() {
       const sound = libraryRef.current?.boards.flatMap((board) => board.sounds).find((candidate) => candidate.id === args.soundId);
       const cancellation = createControlCancellation();
       controlRequests.current.set(request.requestId, cancellation);
-      const result = sound ? triggerSound(sound, command === "sound.press" ? args.pressId : undefined, true, cancellation.signal, cancellation.deadlineSignal) : Promise.resolve<ControlPlaybackResult>({ ok: false, code: "not-found" });
+      const result = sound ? playSound(sound, command === "sound.press" ? args.pressId : undefined, true, cancellation.signal, cancellation.deadlineSignal) : Promise.resolve<ControlPlaybackResult>({ ok: false, code: "not-found" });
       return result.finally(() => controlRequests.current.delete(request.requestId));
     }
     if (command === "sound.release") {
@@ -753,7 +779,7 @@ function App() {
     if (command === "board.cycle") {
       cycleBoard(args.direction);
     }
-  }), [library, triggerSound, stopSound, soundTriggers]);
+  }), [library, playSound, stopSound, soundTriggers]);
 
   // Command subscriptions are installed, but initial audio routing may still
   // be pending when the library first becomes available.
@@ -775,16 +801,26 @@ function App() {
     });
   }
 
-  function updateLibrary(updater: (current: SoundLibrary) => SoundLibrary) {
+  function updateLibrary(
+    updater: (current: SoundLibrary) => SoundLibrary,
+    save: LibraryEdit = "prompt"
+  ) {
     const current = libraryRef.current;
     if (!current) return;
     const next = updater(current);
     libraryRef.current = next;
-    if (next.settings !== current.settings) configureAudio(next.settings);
+    if (next.settings !== current.settings) {
+      configureAudio(next.settings);
+      void window.sounddeck.pushControlAudio(next.settings).catch(() => undefined);
+    }
     setLibrary(next);
+    if (next !== current) {
+      persistence.changed(next.activeBoardId !== current.activeBoardId ? "board" : save);
+    }
   }
 
   function updateBoard(boardId: string, patch: Partial<SoundBoard>) {
+    if ("switchHotkey" in patch) registrationRef.current = null;
     updateLibrary((current) => ({
       ...current,
       boards: current.boards.map((board) => board.id === boardId ? { ...board, ...patch, updatedAt: now() } : board)
@@ -792,6 +828,7 @@ function App() {
   }
 
   function updateSound(soundId: string, patch: Partial<SoundSlot>) {
+    if ("hotkey" in patch) registrationRef.current = null;
     if (patch.volume !== undefined) engineRef.current?.setSoundVolume(soundId, patch.volume);
     if (patch.effects !== undefined) engineRef.current?.setSoundEffects(soundId, patch.effects);
     updateLibrary((current) => ({
@@ -800,22 +837,42 @@ function App() {
         ...board,
         sounds: board.sounds.map((sound) => sound.id === soundId ? { ...sound, ...patch, updatedAt: now() } : sound)
       }))
-    }));
+    }), soundEditMode(patch, editingClipSound?.effects));
+  }
+
+  const mediaStore = {
+    save: async () => { if (!(await persistence.flush()).ok) throw new Error("Library save failed"); },
+    getLibrary: () => libraryRef.current,
+    deleteMedia: (mediaPath: string) => {
+      engineRef.current?.invalidate(mediaPath);
+      return window.sounddeck.deleteMedia(mediaPath);
+    }
+  };
+
+  function replaceSoundMedia(sound: SoundSlot, patch: Partial<SoundSlot>) {
+    replaceMedia(sound.mediaPath, { ...mediaStore, update: () => updateSound(sound.id, patch) })
+      .catch(() => setMessage("Couldn't save the library"));
   }
 
   function addImportedSounds(results: MediaImportResult[]) {
     if (!activeBoard) return;
     const successful = results.filter((result) => result.ok);
     const defaultRetriggerMode = library?.settings.defaultRetriggerMode ?? "stop";
-    const imported = successful.map((result, index) => soundFromImport(result, activeBoard.sounds.length + index, "both", defaultRetriggerMode)).filter(Boolean) as SoundSlot[];
+    // A URL batch adds sounds one job at a time, so count from the live board.
+    const soundCount = libraryRef.current?.boards.find((board) => board.id === activeBoard.id)?.sounds.length ?? 0;
+    const imported = successful.map((result, index) => soundFromImport(result, soundCount + index, "both", defaultRetriggerMode)).filter(Boolean) as SoundSlot[];
     if (!imported.length) return;
     updateLibrary((current) => ({
       ...current,
       boards: current.boards.map((board) => board.id === activeBoard.id ? { ...board, sounds: [...board.sounds, ...imported], updatedAt: now() } : board)
-    }));
-    for (const sound of imported) {
-      engineRef.current?.preload(sound).then((buffer) => updateSound(sound.id, { duration: buffer.duration, waveform: makeWaveform(buffer) })).catch(() => undefined);
-    }
+    }), "import");
+    const engine = engineRef.current;
+    if (!engine) return;
+    const commit = (apply: ApplyAnalysis) => {
+      updateLibrary(apply, "import");
+      void persistence.flush();
+    };
+    void analyzeImport(imported, (sound) => engine.preloadImport(sound, imported.length), commit).then(commit);
   }
 
   async function importFiles(files: File[]) {
@@ -832,8 +889,8 @@ function App() {
     }
   }
 
-  async function importUrls(urls: string[]) {
-    const results = await window.sounddeck.downloadMedia(urls);
+  async function importUrl(url: string, jobId: string) {
+    const results = await window.sounddeck.downloadMedia([url], jobId);
     // The dialog lists any failed URLs.
     setMessage("");
     addImportedSounds(results);
@@ -855,28 +912,31 @@ function App() {
     setView("board");
   }
 
-  function deleteMediaFiles(removedSounds: SoundSlot[], remainingBoards: SoundBoard[]) {
-    const stillReferenced = new Set(remainingBoards.flatMap((board) => board.sounds.map((sound) => sound.mediaPath)));
-    const mediaPaths = new Set(removedSounds.map((sound) => sound.mediaPath).filter((mediaPath) => mediaPath && !stillReferenced.has(mediaPath)));
-    for (const mediaPath of mediaPaths) {
-      void window.sounddeck.deleteMedia(mediaPath).catch(() => undefined);
-    }
+  // Call this after removing the sounds from the library.
+  function deleteMediaFiles(removedSounds: SoundSlot[]) {
+    deleteUnusedMedia(removedSounds.map((sound) => sound.mediaPath).filter(Boolean), mediaStore)
+      .catch(() => setMessage("Couldn't save the library"));
+  }
+
+  function closeSoundEditors(soundId: string) {
+    setSelectedSoundId((id) => id === soundId ? "" : id);
+    setEditingClipId((id) => id === soundId ? "" : id);
   }
 
   function deleteSound(soundId: string) {
+    const current = libraryRef.current;
+    const board = current?.boards.find((candidate) => candidate.id === current.activeBoardId);
+    const removed = board?.sounds.find((sound) => sound.id === soundId);
+    if (!board || !removed) return;
     stopSound(soundId);
-    if (library) {
-      const board = library.boards.find((candidate) => candidate.id === library.activeBoardId);
-      const removed = board?.sounds.filter((sound) => sound.id === soundId) || [];
-      const remaining = library.boards.map((candidate) => ({ ...candidate, sounds: candidate.sounds.filter((sound) => sound.id !== soundId) }));
-      deleteMediaFiles(removed, remaining);
-    }
-    updateLibrary((current) => ({
-      ...current,
-      boards: current.boards.map((board) => board.id === current.activeBoardId ? { ...board, sounds: board.sounds.filter((sound) => sound.id !== soundId), updatedAt: now() } : board)
+    updateLibrary((library) => ({
+      ...library,
+      boards: library.boards.map((candidate) => candidate === board
+        ? { ...board, sounds: board.sounds.filter((sound) => sound.id !== soundId), updatedAt: now() }
+        : candidate)
     }));
-    if (selectedSoundId === soundId) setSelectedSoundId("");
-    if (editingClipId === soundId) setEditingClipId("");
+    deleteMediaFiles([removed]);
+    closeSoundEditors(soundId);
   }
 
   function moveSound(soundId: string, targetBoardId: string) {
@@ -886,6 +946,8 @@ function App() {
       const targetBoard = current.boards.find((board) => board.id === targetBoardId);
       if (!sourceBoard || !targetBoard || sourceBoard.id === targetBoard.id) return current;
       const sound = sourceBoard.sounds.find((candidate) => candidate.id === soundId)!;
+      setMessage(`Moved ${sound.title} to ${targetBoard.name}`);
+      closeSoundEditors(soundId);
       return {
         ...current,
         boards: current.boards.map((board) => {
@@ -893,49 +955,6 @@ function App() {
           if (board.id === targetBoard.id) return { ...board, sounds: [...board.sounds, { ...sound, updatedAt: now() }], updatedAt: now() };
           return board;
         })
-      };
-    });
-    const movedSound = library?.boards.flatMap((board) => board.sounds).find((sound) => sound.id === soundId);
-    const targetBoard = library?.boards.find((board) => board.id === targetBoardId);
-    if (movedSound && targetBoard) setMessage(`Moved ${movedSound.title} to ${targetBoard.name}`);
-    if (selectedSoundId === soundId) setSelectedSoundId("");
-    if (editingClipId === soundId) setEditingClipId("");
-  }
-
-  // Live reorder while dragging: move the grabbed sound to a target slot
-  // (index among the other pads) so the grid reflows under the cursor. Acts on
-  // the board the drag started from (boardId), not whatever is active now, and
-  // returns the unchanged library when the slot is the same so a stationary
-  // drag doesn't spam saves / hotkey re-registration.
-  function movePadToIndex(boardId: string, sourceId: string, index: number) {
-    updateLibrary((current) => {
-      const board = current.boards.find((candidate) => candidate.id === boardId);
-      if (!board) return current;
-      const from = board.sounds.findIndex((sound) => sound.id === sourceId);
-      if (from < 0) return current;
-      const sounds = [...board.sounds];
-      const [moved] = sounds.splice(from, 1);
-      const dest = Math.max(0, Math.min(index, sounds.length));
-      if (dest === from) return current;
-      sounds.splice(dest, 0, moved);
-      return {
-        ...current,
-        boards: current.boards.map((candidate) => (candidate.id === boardId ? { ...candidate, sounds, updatedAt: now() } : candidate))
-      };
-    });
-  }
-
-  // Restore a specific order on a board (used when a drag is cancelled).
-  function restorePadOrder(boardId: string, orderedIds: string[]) {
-    updateLibrary((current) => {
-      const board = current.boards.find((candidate) => candidate.id === boardId);
-      if (!board) return current;
-      const byId = new Map(board.sounds.map((sound) => [sound.id, sound]));
-      const sounds = orderedIds.map((id) => byId.get(id)).filter(Boolean) as SoundSlot[];
-      if (sounds.length !== board.sounds.length) return current;
-      return {
-        ...current,
-        boards: current.boards.map((candidate) => (candidate.id === boardId ? { ...candidate, sounds } : candidate))
       };
     });
   }
@@ -948,12 +967,10 @@ function App() {
     const grid = gridRef.current;
     const pad = grid?.querySelector(`.pad[data-sound-id="${CSS.escape(soundId)}"]`) as HTMLElement | null;
     if (!pad || !library) return;
+    void persistence.flush();
     event.preventDefault();
-    const handle = event.currentTarget as HTMLElement;
     const pointerId = event.pointerId;
-    handle.setPointerCapture?.(pointerId);
     const startBoardId = library.activeBoardId;
-    const originalOrder = activeBoard ? activeBoard.sounds.map((sound) => sound.id) : [];
     const rect = pad.getBoundingClientRect();
     const offsetX = event.clientX - rect.left;
     const offsetY = event.clientY - rect.top;
@@ -981,7 +998,12 @@ function App() {
     ghost.style.height = `${rect.height}px`;
     ghost.style.transform = `translate(${rect.left}px, ${rect.top}px)`;
     document.body.appendChild(ghost);
-    document.body.classList.add("draggingPad");
+    // The ghost holds pointer capture, and the browser takes the cursor from
+    // the capture target, so its own `cursor: grabbing` shows everywhere. A
+    // page-wide cursor rule would restyle every element on grab and drop, and
+    // the grip can't hold capture: reordering moves its pad in the DOM, which
+    // drops capture.
+    ghost.setPointerCapture?.(pointerId);
     setDraggingSoundId(soundId);
 
     let lastX = event.clientX;
@@ -996,10 +1018,22 @@ function App() {
       return hit && hit.id !== startBoardId ? hit.id : "";
     };
 
-    // Move the dragged pad to the grid cell its centre currently overlaps.
-    const placeAtPointer = () => {
+    // The same hit test drives the preview and the final drop.
+    const placeAtPointer = (movePadToIndex: (boardId: string, sourceId: string, index: number) => void) => {
       const grid = gridRef.current;
       if (!grid) return;
+      // Resolve placement from the dragged card's centre (not the grab point,
+      // which sits in a corner) — it tracks where the card visually sits.
+      const pointX = lastX - offsetX + rect.width / 2;
+      const pointY = lastY - offsetY + rect.height / 2;
+      // A windowed grid has no boxes to read for its off-screen pads.
+      const layout = padLayoutRef.current;
+      if (layout) {
+        const count = libraryRef.current?.boards.find((board) => board.id === startBoardId)?.sounds.length || 1;
+        const { left, top } = grid.getBoundingClientRect();
+        movePadToIndex(startBoardId, soundId, padIndexAt(layout, count, pointX - left, pointY - top));
+        return;
+      }
       // Treat the whole grid (including the dragged pad's own cell) as a
       // uniform row x column matrix and resolve the card to a target cell,
       // then move the pad there. Including the dragged cell keeps the grid
@@ -1015,10 +1049,6 @@ function App() {
         right: origin.left + padEl.offsetLeft + padEl.offsetWidth
       }));
       const total = boxes.length;
-      // Resolve placement from the dragged card's centre (not the grab point,
-      // which sits in a corner) — it tracks where the card visually sits.
-      const pointX = lastX - offsetX + rect.width / 2;
-      const pointY = lastY - offsetY + rect.height / 2;
       // Column count = pads sharing the first row's top.
       let cols = 0;
       while (cols < total && boxes[cols].top <= boxes[0].top + 4) cols += 1;
@@ -1059,7 +1089,7 @@ function App() {
       const stamp = performance.now();
       if (stamp - lastReorder < 70) return;
       lastReorder = stamp;
-      placeAtPointer();
+      placeAtPointer((_boardId, _sourceId, index) => setDragIndex(index));
     };
 
     const onMove = (moveEvent: PointerEvent) => {
@@ -1074,55 +1104,56 @@ function App() {
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
       window.removeEventListener("keydown", onKey);
+      document.removeEventListener("selectstart", preventSelection);
       boardsEl?.removeEventListener("scroll", refreshBoardRects);
-      try {
-        handle.releasePointerCapture?.(pointerId);
-      } catch {
-        // pointer already released
-      }
+      // Removing the ghost also releases its pointer capture.
       ghost.remove();
-      document.body.classList.remove("draggingPad");
       dragCleanupRef.current = null;
     };
 
-    const finish = (commit: boolean, dropBoardId?: string) => {
+    const commitPadMove = (boardId: string, sourceId: string, index: number) => {
+      updateLibrary((current) => {
+        const board = current.boards.find((candidate) => candidate.id === boardId);
+        if (!board) return current;
+        const next = reorderPad(board, sourceId, index);
+        if (next === board) return current;
+        return { ...current, boards: current.boards.map((item) => item === board ? { ...next, updatedAt: now() } : item) };
+      });
+    };
+
+    const finish = () => {
       teardown();
       setDraggingSoundId("");
+      setDragIndex(undefined);
       setDragOverBoardId("");
-      if (!commit) restorePadOrder(startBoardId, originalOrder);
-      else if (dropBoardId) moveSound(soundId, dropBoardId);
+      void persistence.flush();
     };
 
     const onUp = (upEvent: PointerEvent) => {
       lastX = upEvent.clientX;
       lastY = upEvent.clientY;
       const boardId = boardUnderPointer();
-      if (boardId) {
-        finish(true, boardId);
-        return;
-      }
-      // Flush a final placement: a quick release can land before the next
-      // throttled/animation-frame reorder, leaving the pad a slot behind.
-      placeAtPointer();
-      finish(true);
+      // A quick release can land before the next throttled preview.
+      if (boardId) moveSound(soundId, boardId);
+      else placeAtPointer(commitPadMove);
+      finish();
     };
-    const onCancel = () => finish(false);
+    const onCancel = () => finish();
     const onKey = (keyEvent: KeyboardEvent) => {
-      if (keyEvent.key === "Escape") finish(false);
+      if (keyEvent.key === "Escape") finish();
     };
+    const preventSelection = (selectEvent: Event) => selectEvent.preventDefault();
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);
     window.addEventListener("keydown", onKey);
+    document.addEventListener("selectstart", preventSelection);
     dragCleanupRef.current = teardown;
   }
 
   function deleteBoard(boardId: string) {
-    if (library && library.boards.length > 1) {
-      const boardToDelete = library.boards.find((board) => board.id === boardId);
-      if (boardToDelete) deleteMediaFiles(boardToDelete.sounds, library.boards.filter((board) => board.id !== boardId));
-    }
+    let removed: SoundSlot[] = [];
     updateLibrary((current) => {
       if (current.boards.length <= 1) {
         setMessage("Keep at least one board");
@@ -1131,6 +1162,7 @@ function App() {
 
       const boardToDelete = current.boards.find((board) => board.id === boardId);
       boardToDelete?.sounds.forEach((sound) => stopSound(sound.id));
+      removed = boardToDelete?.sounds ?? [];
       const remaining = current.boards.filter((board) => board.id !== boardId);
       const deletedIndex = current.boards.findIndex((board) => board.id === boardId);
       const fallback = remaining[Math.max(0, Math.min(deletedIndex, remaining.length - 1))];
@@ -1141,32 +1173,46 @@ function App() {
         boards: remaining
       };
     });
+    deleteMediaFiles(removed);
+  }
+
+  async function exportBoard(board: SoundBoard) {
+    await persistence.flush();
+    await window.sounddeck.exportBoard(board);
   }
 
   async function restoreBoard() {
+    // Switching boards while the import runs must not redirect the replacement.
+    const boardId = activeBoard?.id;
     const result = await window.sounddeck.importBoard();
     if (!result.ok || !result.board) {
       if (!result.canceled) setMessage("Couldn't read the board file");
       return;
     }
-    const imported = normalizeLibrary({ ...library!, boards: [result.board], activeBoardId: result.board.id }).boards[0];
-    if (library) {
-      const boardId = library.activeBoardId;
-      const current = library.boards.find((board) => board.id === boardId);
-      current?.sounds.forEach((sound) => stopSound(sound.id));
-      if (current) deleteMediaFiles(current.sounds, library.boards.map((board) => board.id === boardId ? { ...imported, id: boardId } : board));
+    const latest = libraryRef.current!;
+    const imported = normalizeLibrary({ ...latest, boards: [result.board], activeBoardId: result.board.id }).boards[0];
+    const replaced = latest.boards.find((board) => board.id === boardId);
+    if (!replaced) {
+      deleteMediaFiles(imported.sounds);
+      setMessage("The board was deleted before the import finished");
+      return;
     }
+    replaced.sounds.forEach((sound) => stopSound(sound.id));
     updateLibrary((current) => ({
       ...current,
-      boards: current.boards.map((board) => board.id === current.activeBoardId ? { ...imported, id: board.id, createdAt: board.createdAt, updatedAt: now() } : board)
+      boards: current.boards.map((board) => board.id === boardId ? { ...imported, id: board.id, createdAt: board.createdAt, updatedAt: now() } : board)
     }));
-    setSelectedSoundId("");
-    setEditingClipId("");
-    setMessage(activeBoard?.name === imported.name ? `Restored ${imported.name}` : `Replaced board with ${imported.name}`);
+    if (latest.activeBoardId === boardId) {
+      setSelectedSoundId("");
+      setEditingClipId("");
+    }
+    deleteMediaFiles(replaced.sounds);
+    setMessage(replaced.name === imported.name ? `Restored ${imported.name}` : `Replaced board with ${imported.name}`);
   }
 
-  function changeSettings(patch: Partial<SoundLibrary["settings"]>) {
+  function changeSettings(patch: Partial<SoundLibrary["settings"]>, save?: "continuous") {
     if (!libraryRef.current) return;
+    if ("stopAllHotkey" in patch || "cycleBoardsHotkey" in patch || "toggleHotkeysHotkey" in patch) registrationRef.current = null;
     pendingAudioSettingsRef.current.push(beginAudioConfiguration(audioConfigurationRef));
     const normalizedPatch = { ...patch };
     if ("microphoneDeviceId" in normalizedPatch) {
@@ -1178,13 +1224,12 @@ function App() {
       if (!normalizedPatch.monitorDeviceId) normalizedPatch.monitorDeviceLabel = "";
     }
     if ("virtualOutputDeviceId" in normalizedPatch) normalizedPatch.virtualOutputDeviceId = normalizeSelectableDeviceId(normalizedPatch.virtualOutputDeviceId);
-    audioControlQueue.recordWrites(Object.keys(normalizedPatch) as Array<keyof SoundLibrary["settings"]>);
     updateLibrary((current) => {
       const settings = { ...current.settings, ...normalizedPatch };
       settings.monitorDeviceId = normalizeMonitorDeviceId(settings.monitorDeviceId, settings.virtualOutputDeviceId);
       if (!settings.monitorDeviceId) settings.monitorDeviceLabel = "";
       return { ...current, settings };
-    });
+    }, save);
   }
 
   async function syncAudioDevices(state: WindowsAudioState | null, source: "refresh" | WindowsAudioAction, scan: number) {
@@ -1321,6 +1366,11 @@ function App() {
       setStartupUpdateStatus("error");
     }
   }
+
+  const onPadChange = useEventCallback(updateSound);
+  const onPadDelete = useEventCallback(deleteSound);
+  const onPadGrab = useEventCallback(startPadDrag);
+  const onPadRelease = useCallback((pressId: string) => soundTriggers.release(pressId), [soundTriggers]);
 
   if (!library || !activeBoard) {
     return (
@@ -1466,9 +1516,9 @@ function App() {
           )}
           {view === "board" && (
             <div className="topActions">
-              <button title="Open the library folder" onClick={() => void window.sounddeck.revealLibrary()}><FolderOpen size={16} /> Library</button>
+              <button title="Open the library folder" onClick={async () => { await persistence.flush(); await window.sounddeck.revealLibrary(); }}><FolderOpen size={16} /> Library</button>
               <button onClick={() => setUrlImportOpen(true)}><Link size={16} /> Import from URL</button>
-              <button title={`Save ${activeBoard.name} and its sounds to a .sdboard file`} onClick={() => void window.sounddeck.exportBoard(activeBoard)}><Upload size={16} /> Export board</button>
+              <button title={`Save ${activeBoard.name} and its sounds to a .sdboard file`} onClick={() => void exportBoard(activeBoard)}><Upload size={16} /> Export board</button>
               <button title={`Import a .sdboard file to replace ${activeBoard.name} and its sounds`} onClick={() => void restoreBoard()}><Download size={16} /> Import board</button>
             </div>
           )}
@@ -1484,37 +1534,35 @@ function App() {
                 <input type="file" multiple accept=".wav,.mp3,.ogg,.flac,.m4a,.aac,.webm,audio/*" onChange={(event) => void importFiles(Array.from(event.currentTarget.files || []))} />
               </label>
             </div>
-            <div className="soundGrid" ref={gridRef}>
-              {activeBoard.sounds.map((sound) => (
-                <SoundPad
-                  key={sound.id}
-                  sound={sound}
-                  outputLabel={soundOutputs[sound.outputTarget]}
-                  engine={engineRef.current}
-                  selected={selectedSoundId === sound.id}
-                  playing={playingIds.includes(sound.id)}
-                  hotkeyProblem={hotkeyResults.some((result) => result.soundId === sound.id && !result.ok)}
-                  onPlay={() => void triggerSound(sound)}
-                  onStop={() => stopSound(sound.id)}
-                  onPress={(pressId) => void triggerSound(sound, pressId)}
-                  onRelease={(pressId) => soundTriggers.release(pressId)}
-                  onEditClip={() => setEditingClipId(sound.id)}
-                  onSelect={() => setSelectedSoundId(sound.id)}
-                  onDelete={() => deleteSound(sound.id)}
-                  onChange={(patch) => updateSound(sound.id, patch)}
-                  dragging={draggingSoundId === sound.id}
-                  onGrabStart={(event) => startPadDrag(sound.id, event)}
-                />
-              ))}
-            </div>
+            <PadGrid
+              gridRef={gridRef}
+              layoutRef={padLayoutRef}
+              boardId={activeBoard.id}
+              sounds={activeBoard.sounds}
+              outputLabels={soundOutputs}
+              engine={engineRef.current}
+              selectedId={selectedSoundId}
+              playingIds={playingIds}
+              failedHotkeys={failedHotkeys}
+              draggingId={draggingSoundId}
+              onPlay={triggerSound}
+              onStop={stopSound}
+              onRelease={onPadRelease}
+              onEditClip={setEditingClipId}
+              onSelect={setSelectedSoundId}
+              onDelete={onPadDelete}
+              onChange={onPadChange}
+              onGrabStart={onPadGrab}
+            />
             {selectedSound && <SoundEditor sound={selectedSound} outputLabels={soundOutputs} hotkeyTapFallback={hotkeyFallsBackToTap(selectedSound.hotkey, hotkeyResults, capabilities?.hotkeys)} onChange={(patch) => updateSound(selectedSound.id, patch)} onClose={() => setSelectedSoundId("")} />}
             {editingClipSound && (
               <ClipEditor
+                key={editingClipSound.id}
                 sound={editingClipSound}
                 engine={engineRef.current}
                 onChange={(patch) => updateSound(editingClipSound.id, patch)}
+                onReplaceMedia={(patch) => replaceSoundMedia(editingClipSound, patch)}
                 onClose={() => setEditingClipId("")}
-                mediaUsedElsewhere={(mediaPath) => library.boards.some((board) => board.sounds.some((candidate) => candidate.id !== editingClipSound.id && candidate.mediaPath === mediaPath))}
               />
             )}
           </div>
@@ -1585,7 +1633,7 @@ function App() {
               updateLibrary((current) => ({
                 ...current,
                 boards: current.boards.map((board) => board.id === activeBoard.id ? { ...board, sounds: [...board.sounds, sound], updatedAt: now() } : board)
-              }));
+              }), "burst");
               engineRef.current?.preload(sound).then((buffer) => updateSound(sound.id, { duration: buffer.duration, waveform: makeWaveform(buffer) })).catch(() => undefined);
               setView("board");
             }}
@@ -1604,42 +1652,99 @@ function App() {
       {urlImportOpen && (
         <UrlImportModal
           onClose={() => setUrlImportOpen(false)}
-          onImport={importUrls}
+          onImport={importUrl}
         />
       )}
     </main>
   );
 }
 
-function UrlImportModal({ onClose, onImport }: { onClose: () => void; onImport: (urls: string[]) => Promise<MediaImportResult[]> }) {
+type UrlImportState = "waiting" | "importing" | "canceling" | "imported" | "failed" | "canceled";
+type UrlImportJob = { id: string; url: string; state: UrlImportState };
+
+const urlImportLabels: Record<UrlImportState, string> = {
+  waiting: "Waiting",
+  importing: "Importing…",
+  canceling: "Canceling…",
+  imported: "Imported",
+  failed: "Failed",
+  canceled: "Canceled"
+};
+
+function UrlImportModal({ onClose, onImport }: { onClose: () => void; onImport: (url: string, jobId: string) => Promise<MediaImportResult[]> }) {
   const [urls, setUrls] = useState("");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
-  const [results, setResults] = useState<MediaImportResult[]>([]);
+  const [jobs, setJobs] = useState<UrlImportJob[]>([]);
+  const [failures, setFailures] = useState<MediaImportResult[]>([]);
+  const canceledJobs = useRef(new Set<string>());
   const parsedUrls = urls.split(/\r?\n/).map((url) => url.trim()).filter(Boolean);
-  const failures = results.filter((result) => !result.ok);
+
+  function setJobState(id: string, state: UrlImportState) {
+    setJobs((current) => current.map((job) => job.id === id ? { ...job, state } : job));
+  }
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if (!parsedUrls.length || busy) return;
+    const batch = parsedUrls.map((url): UrlImportJob => ({ id: crypto.randomUUID(), url, state: "waiting" }));
+    const failed: MediaImportResult[] = [];
+    const remaining: string[] = [];
+    const counts = { imported: 0, failed: 0, canceled: 0 };
+    canceledJobs.current.clear();
+    setJobs(batch);
     setBusy(true);
     setStatus("");
-    setResults([]);
-    try {
-      const imported = await onImport(parsedUrls);
-      setResults(imported);
-      const importedCount = imported.filter((result) => result.ok).length;
-      const failedCount = imported.filter((result) => !result.ok).length;
-      if (importedCount && failedCount) setStatus(`${importedCount} imported, ${failedCount} failed.`);
-      if (!imported.length) setStatus("No audio found.");
-      if (importedCount && !failedCount) onClose();
-    } catch (error) {
-      console.error("URL import failed", error);
-      setStatus("Couldn't download audio. Try again.");
-    } finally {
-      setBusy(false);
+    setFailures([]);
+    // One request per URL: each can be canceled on its own, and finished
+    // sounds reach the board without waiting for the rest of the batch.
+    for (const { id, url } of batch) {
+      let results: MediaImportResult[] = [];
+      let canceled = canceledJobs.current.has(id);
+      if (!canceled) {
+        setJobState(id, "importing");
+        try {
+          results = await onImport(url, id);
+          if (!results.length) results = [{ ok: false, sourcePath: url, reason: "No audio found." }];
+        } catch (error) {
+          console.error("URL import failed", error);
+          results = [{ ok: false, sourcePath: url, reason: "Couldn't download audio. Try again." }];
+        }
+        canceled = results.some((result) => result.canceled);
+      }
+      const importedCount = results.filter((result) => result.ok).length;
+      const errors = results.filter((result) => !result.ok && !result.canceled);
+      counts.imported += importedCount;
+      counts.failed += errors.length;
+      if (canceled) counts.canceled += 1;
+      failed.push(...errors);
+      if (!importedCount) remaining.push(url);
+      setJobState(id, canceled ? "canceled" : importedCount ? "imported" : "failed");
     }
+    setBusy(false);
+    setFailures(failed);
+    if (!counts.failed && !counts.canceled) {
+      onClose();
+      return;
+    }
+    // Keep only what is left to retry so it can't import a sound twice.
+    setUrls(remaining.join("\n"));
+    setStatus(`${(["imported", "failed", "canceled"] as const).filter((key) => counts[key]).map((key) => `${counts[key]} ${key}`).join(", ")}.`);
   }
+
+  function cancelJobs(targets: UrlImportJob[]) {
+    for (const { id } of targets) {
+      canceledJobs.current.add(id);
+      void window.sounddeck.cancelDownload(id).catch(() => undefined);
+    }
+    const ids = new Set(targets.map((job) => job.id));
+    setJobs((current) => current.map((job) => !ids.has(job.id) ? job
+      : job.state === "importing" ? { ...job, state: "canceling" }
+      : job.state === "waiting" ? { ...job, state: "canceled" } : job));
+  }
+
+  const cancelable = jobs.filter((job) => job.state === "waiting" || job.state === "importing");
+  const currentJob = jobs.findIndex((job) => job.state === "importing" || job.state === "canceling") + 1;
 
   return (
     <div className="modalOverlay" role="presentation">
@@ -1648,19 +1753,42 @@ function UrlImportModal({ onClose, onImport }: { onClose: () => void; onImport: 
           <strong>Import from URL</strong>
           <button type="button" onClick={onClose} disabled={busy} aria-label="Close URL import"><X size={16} /></button>
         </header>
-        <label>
-          One URL per line
-          <textarea
-            value={urls}
-            disabled={busy}
-            placeholder="https://..."
-            onChange={(event) => setUrls(event.target.value)}
-            autoFocus
-          />
-        </label>
+        {busy ? (
+          <ul className="urlImportJobs" aria-label="URL imports">
+            {jobs.map((job) => (
+              <li key={job.id} data-state={job.state}>
+                <span title={job.url}>{job.url}</span>
+                <small>{urlImportLabels[job.state]}</small>
+                {cancelable.includes(job) && (
+                  <button type="button" onClick={() => cancelJobs([job])} aria-label={`Cancel ${job.url}`}><X size={14} /> Cancel</button>
+                )}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <label>
+            One URL per line
+            <textarea
+              value={urls}
+              placeholder="https://..."
+              onChange={(event) => setUrls(event.target.value)}
+              autoFocus
+            />
+          </label>
+        )}
         <div className="urlImportFooter">
-          <span role="status">{status}</span>
-          <button type="submit" disabled={!parsedUrls.length || busy}><Download size={16} /> {busy ? "Importing…" : "Import"}</button>
+          <span role="status">{busy ? (currentJob ? `Importing ${currentJob} of ${jobs.length}` : "") : status}</span>
+          {busy
+            ? <button key="cancel" type="button" className="urlImportCancelAll" disabled={!cancelable.length} onClick={() => cancelJobs(cancelable)}><X size={16} /> Cancel all</button>
+            : <button
+                key="import"
+                type="submit"
+                disabled={!parsedUrls.length}
+                onClick={(event) => {
+                  // A fast cancel can put Import under the second click of a double-click.
+                  if (event.detail > 1) event.preventDefault();
+                }}
+              ><Download size={16} /> Import</button>}
         </div>
         {failures.length > 0 && (
           <div className="urlImportErrors" role="alert">
@@ -1762,25 +1890,318 @@ function BoardTitle({ name, onRename }: { name: string; onRename: (name: string)
   );
 }
 
-function SoundPad(props: {
+type PadActions = {
+  onPlay: (sound: SoundSlot, pressId?: string) => void;
+  onStop: (soundId: string) => void;
+  onRelease: (pressId: string) => void;
+  onEditClip: (soundId: string) => void;
+  onSelect: (soundId: string) => void;
+  onDelete: (soundId: string) => void;
+  onChange: (soundId: string, patch: Partial<SoundSlot>) => void;
+  onGrabStart: (soundId: string, event: React.PointerEvent) => void;
+};
+
+function measurePadLayout(ruler: HTMLElement, grid: HTMLElement): PadLayout | null {
+  const pads = Array.from(grid.querySelectorAll(".pad"));
+  if (!pads.length) return null;
+  const { gridTemplateColumns, columnGap, rowGap } = getComputedStyle(ruler);
+  const columns = gridTemplateColumns.split(" ");
+  // Rows stretch their pads, so read the heights unstretched. The tallest wins.
+  grid.style.alignItems = "start";
+  const rowHeight = Math.max(...pads.map((pad) => parseFloat(getComputedStyle(pad).height)));
+  grid.style.alignItems = "";
+  return { columns: columns.length, columnWidth: parseFloat(columns[0]), columnGap: parseFloat(columnGap), rowHeight, rowGap: parseFloat(rowGap) };
+}
+
+// Boards of up to FULL_GRID_PADS mount every pad in a plain CSS grid. Larger ones
+// are windowed: only the rows near the viewport are mounted. A windowed grid keeps
+// a track for every row, so mounted pads sit in their real cells and the page
+// keeps its full height.
+function PadGrid({ gridRef, layoutRef, boardId, sounds, outputLabels, engine, selectedId, playingIds, failedHotkeys, draggingId, onPlay, onRelease, ...actions }: PadActions & {
+  gridRef: React.RefObject<HTMLDivElement | null>;
+  layoutRef: React.RefObject<PadLayout | null>;
+  boardId: string;
+  sounds: SoundSlot[];
+  outputLabels: Record<SoundSlot["outputTarget"], string>;
+  engine: AudioEngine | null;
+  selectedId: string;
+  playingIds: string[];
+  failedHotkeys: Set<string>;
+  draggingId: string;
+}) {
+  // Empty until the first pad has been measured.
+  const [view, setView] = useState<{ layout: PadLayout; rows: PadRows } | null>(null);
+  const [focusedId, setFocusedId] = useState("");
+  const [heldPresses, setHeldPresses] = useState<ReadonlyMap<string, string>>(new Map());
+  const rulerRef = useRef<HTMLDivElement>(null);
+  const anchorRef = useRef<{ index: number; offset: number } | null>(null);
+  const anchoredScrollRef = useRef(-1);
+  const pendingTopRef = useRef<number | null>(null);
+  const lastTopRef = useRef(0);
+  const neededRowsRef = useRef<PadRows>({ first: 0, last: 0 });
+  const scrollingDownRef = useRef(true);
+  const spareTimerRef = useRef(0);
+  const spareIdleRef = useRef(0);
+  const orderRef = useRef<SoundSlot[]>([]);
+  const slidesRef = useRef(new WeakMap<Element, Animation>());
+
+  const windowed = sounds.length > FULL_GRID_PADS;
+
+  // Another board's pads are all new, so mount only the rows it needs.
+  const [shownBoardId, setShownBoardId] = useState(boardId);
+  if (boardId !== shownBoardId) {
+    setShownBoardId(boardId);
+    if (view) setView({ layout: view.layout, rows: neededRowsRef.current });
+  }
+
+  const showRows = (layout: PadLayout, top: number) => {
+    const travel = top - lastTopRef.current;
+    const needed = visiblePadRows(layout, sounds.length, top, window.innerHeight, travel);
+    lastTopRef.current = top;
+    neededRowsRef.current = needed;
+    if (travel) scrollingDownRef.current = travel > 0;
+    setView((current) => {
+      if (current?.layout !== layout) return { layout, rows: needed };
+      const rows = keepPadRows(current.rows, needed, sparePadRows(layout, needed, window.innerHeight));
+      return current.rows.first === rows.first && current.rows.last === rows.last ? current : { layout, rows };
+    });
+    queueSpareRows();
+  };
+
+  // Once scrolling pauses, mount spare rows one at a time while the app is idle.
+  // The next short scroll then has nothing to mount.
+  const queueSpareRows = () => {
+    window.clearTimeout(spareTimerRef.current);
+    window.cancelIdleCallback(spareIdleRef.current);
+    if (windowed) spareTimerRef.current = window.setTimeout(() => { spareIdleRef.current = window.requestIdleCallback(addSpareRow); }, 120);
+  };
+  const addSpareRow = useEventCallback(() => {
+    if (!windowed || !view) return;
+    const needed = neededRowsRef.current;
+    const rows = addSparePadRow(view.rows, needed, sparePadRows(view.layout, needed, window.innerHeight), padRowCount(view.layout, sounds.length), scrollingDownRef.current);
+    if (!rows) return;
+    flushSync(() => setView({ layout: view.layout, rows }));
+    spareIdleRef.current = window.requestIdleCallback(addSpareRow);
+  });
+  useEffect(() => () => {
+    window.clearTimeout(spareTimerRef.current);
+    window.cancelIdleCallback(spareIdleRef.current);
+  }, []);
+
+  const updateRows = useEventCallback(() => {
+    const grid = gridRef.current;
+    const layout = view?.layout ?? (grid && rulerRef.current && measurePadLayout(rulerRef.current, grid));
+    if (!grid || !layout) return;
+    const top = -grid.getBoundingClientRect().top;
+    // Remember the current row before resizing can wrap the header and move the grid.
+    if (windowed && top > 0) anchorRef.current ??= padAnchorAt(layout, top);
+    showRows(layout, top);
+  });
+
+  // A new layout moves every pad. Scroll with the pad that was at the top, and
+  // keep it until the user scrolls so that resizing back and forth returns to
+  // the same place. The browser's scroll anchoring covers a fully mounted grid.
+  const changeLayout = (layout: PadLayout) => {
+    const top = -gridRef.current!.getBoundingClientRect().top;
+    const nextTop = windowed && anchorRef.current ? padAnchorTop(layout, anchorRef.current) : top;
+    if (nextTop !== top) pendingTopRef.current = nextTop;
+    showRows(layout, nextTop);
+  };
+
+  const updateLayout = useEventCallback(() => {
+    const grid = gridRef.current;
+    const previous = view?.layout;
+    const layout = grid && rulerRef.current && measurePadLayout(rulerRef.current, grid);
+    if (!previous) return;
+    // An empty board has nothing to measure, so measure again once it has a pad.
+    if (!layout) setView(null);
+    else if (!samePadLayout(previous, layout)) flushSync(() => changeLayout(layout));
+  });
+
+  useLayoutEffect(() => {
+    // Scrolls on a plain or empty board don't reach the windowed scroll listener.
+    // Start from the new board's actual position, including at the 100-pad cutoff.
+    anchorRef.current = null;
+    anchoredScrollRef.current = -1;
+    updateRows();
+  }, [sounds.length, boardId, updateRows]);
+
+  const layout = view?.layout;
+  useLayoutEffect(() => {
+    layoutRef.current = windowed && layout ? layout : null;
+  }, [windowed, layout, layoutRef]);
+
+  useLayoutEffect(() => {
+    if (pendingTopRef.current === null) return;
+    window.scrollBy(0, gridRef.current!.getBoundingClientRect().top + pendingTopRef.current);
+    anchoredScrollRef.current = window.scrollY;
+    pendingTopRef.current = null;
+  }, [layout, gridRef]);
+
+  // Windowed rows must all be one height. A pad that needs more grows its row
+  // and pushes the last pad down, so give every row that height instead.
+  useLayoutEffect(() => {
+    const grid = gridRef.current;
+    if (!windowed || !layout || !grid) return;
+    const pads = grid.querySelectorAll<HTMLElement>(".pad");
+    const drift = pads[pads.length - 1].offsetTop - pads[0].offsetTop - padPosition(layout, sounds.length - 1).y;
+    if (Math.abs(drift) <= 1) return;
+    const measured = rulerRef.current && measurePadLayout(rulerRef.current, grid);
+    if (measured && measured.rowHeight > layout.rowHeight) changeLayout({ ...layout, rowHeight: measured.rowHeight });
+  }, [windowed, view, sounds]);
+
+  useEffect(() => {
+    const observer = new ResizeObserver(updateLayout);
+    observer.observe(rulerRef.current!);
+    return () => observer.disconnect();
+  }, [updateLayout]);
+
+  useEffect(() => {
+    if (!windowed) return;
+    // Render in the same frame as the scroll so fast scrolling doesn't outrun the pads.
+    const onScroll = () => {
+      if (Math.abs(window.scrollY - anchoredScrollRef.current) >= 1) anchorRef.current = null;
+      // Only the scroll from changeLayout should keep the previous anchor.
+      anchoredScrollRef.current = -1;
+      flushSync(updateRows);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", updateRows);
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", updateRows);
+    };
+  }, [windowed, updateRows]);
+
+  // Fade in pads that are new to a windowed board (CSS does it on others), and
+  // slide the rest to their new slots whenever the order changes. Pads that only
+  // scroll into view do neither.
+  // Slides start from the previous slot rather than the on-screen position, so
+  // rapid reorders don't compound into jumpy deltas.
+  useLayoutEffect(() => {
+    const previous = orderRef.current;
+    if (!layout || (previous.length === sounds.length && previous.every((sound, index) => sound.id === sounds[index].id))) return;
+    orderRef.current = sounds;
+    const previousIndexes = new Map(previous.map((sound, index) => [sound.id, index]));
+    const indexes = new Map(sounds.map((sound, index) => [sound.id, index]));
+    gridRef.current?.querySelectorAll<HTMLElement>(".pad").forEach((pad, order) => {
+      const from = previousIndexes.get(pad.dataset.soundId!);
+      const to = indexes.get(pad.dataset.soundId!)!;
+      if (from === to) return;
+      if (from === undefined) {
+        if (windowed) pad.animate(
+          { opacity: [0, 1], transform: ["translateY(14px) scale(0.97)", "none"] },
+          { duration: 400, delay: Math.min(order, 6) * 40, easing: "cubic-bezier(0.2, 0.9, 0.3, 1)", fill: "backwards" }
+        );
+        return;
+      }
+      const start = padPosition(layout, from);
+      const end = padPosition(layout, to);
+      slidesRef.current.get(pad)?.cancel();
+      slidesRef.current.set(pad, pad.animate(
+        [{ transform: `translate(${start.x - end.x}px, ${start.y - end.y}px)` }, { transform: "translate(0px, 0px)" }],
+        { duration: 260, easing: "cubic-bezier(0.25, 0.8, 0.25, 1)" }
+      ));
+    });
+  }, [sounds, layout, gridRef]);
+
+  const playPad = useEventCallback((sound: SoundSlot, pressId?: string) => {
+    if (pressId) setHeldPresses((current) => new Map(current).set(pressId, sound.id));
+    onPlay(sound, pressId);
+  });
+  const releasePad = useEventCallback((pressId: string) => {
+    setHeldPresses((current) => {
+      const next = new Map(current);
+      return next.delete(pressId) ? next : current;
+    });
+    onRelease(pressId);
+  });
+
+  // Unmounting a held, dragged or focused pad would end the hold, the pointer
+  // capture or the focus. The focused pad's neighbours and both ends of the
+  // board stay too, so Tab reaches the same pads as if all were mounted.
+  const pinned = [0, sounds.length - 1];
+  if (draggingId || focusedId || heldPresses.size) {
+    const kept = new Set([draggingId, ...heldPresses.values()]);
+    sounds.forEach((sound, index) => {
+      if (kept.has(sound.id)) pinned.push(index);
+      if (sound.id === focusedId) pinned.push(index - 1, index, index + 1);
+    });
+  }
+  const columns = view?.layout.columns ?? 1;
+  const mounted = !windowed ? sounds.map((_, index) => index)
+    : view ? mountedPads(view.layout, sounds.length, view.rows, pinned) : [0];
+  // On return from another page, keep the document tall enough for the current
+  // scroll position until the first measured pad supplies the grid's row tracks.
+  const measuringStyle = windowed && !view ? { minHeight: window.scrollY + window.innerHeight } : undefined;
+
+  return (
+    <>
+      <div className="soundGrid padRuler" ref={rulerRef} aria-hidden="true" />
+      <div
+        className={windowed ? "soundGrid windowed" : "soundGrid"}
+        ref={gridRef}
+        role={windowed ? "feed" : undefined}
+        aria-label={windowed ? "Sounds" : undefined}
+        style={windowed && view ? {
+          gridTemplateRows: `repeat(${padRowCount(view.layout, sounds.length)}, minmax(${view.layout.rowHeight}px, auto))`,
+          "--pad-w": `${view.layout.columnWidth}px`,
+          "--pad-h": `${view.layout.rowHeight}px`
+        } as React.CSSProperties : measuringStyle}
+        onFocus={(event) => setFocusedId(event.target.closest<HTMLElement>(".pad")?.dataset.soundId ?? "")}
+        onBlur={(event) => {
+          // Moving to another pad is handled by its focus event. Unpinning here
+          // would unmount that pad first. The element also stays active when the
+          // whole window loses focus.
+          if (event.currentTarget.contains(event.relatedTarget) || document.activeElement === event.target) return;
+          setFocusedId("");
+        }}
+      >
+        {windowed && view && <div className="padPlaceholders" style={{ gridRow: `1 / ${Math.floor(sounds.length / columns) + 1}` }} aria-hidden="true" />}
+        {mounted.map((index) => {
+          const sound = sounds[index];
+          return (
+            <SoundPad
+              key={sound.id}
+              {...actions}
+              sound={sound}
+              row={windowed ? Math.floor(index / columns) + 1 : undefined}
+              column={windowed ? index % columns + 1 : undefined}
+              position={windowed ? index + 1 : undefined}
+              boardSize={windowed ? sounds.length : undefined}
+              outputLabel={outputLabels[sound.outputTarget]}
+              engine={engine}
+              selected={selectedId === sound.id}
+              playing={playingIds.includes(sound.id)}
+              hotkeyProblem={failedHotkeys.has(sound.id)}
+              dragging={draggingId === sound.id}
+              onPlay={playPad}
+              onRelease={releasePad}
+            />
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
+const SoundPad = React.memo(function SoundPad(props: PadActions & {
   sound: SoundSlot;
+  // Set when only part of the board is mounted.
+  row?: number;
+  column?: number;
+  position?: number;
+  boardSize?: number;
   outputLabel: string;
   engine: AudioEngine | null;
   selected: boolean;
   playing: boolean;
   hotkeyProblem: boolean;
-  onPlay: () => void;
-  onStop: () => void;
-  onPress: (pressId: string) => void;
-  onRelease: (pressId: string) => void;
-  onEditClip: () => void;
-  onSelect: () => void;
-  onDelete: () => void;
-  onChange: (patch: Partial<SoundSlot>) => void;
   dragging: boolean;
-  onGrabStart: (event: React.PointerEvent) => void;
 }) {
   const { sound } = props;
+  // Decided on mount, so crossing FULL_GRID_PADS doesn't fade the whole board again.
+  const [fadeIn] = useState(!props.position);
   const heldPointers = useRef(new Map<number, string>());
   const heldKeys = useRef(new Map<string, string>());
   const onReleaseRef = useRef(props.onRelease);
@@ -1817,24 +2238,28 @@ function SoundPad(props: {
     : sound.duration;
   return (
     <article
-      className={`pad${props.selected ? " selected" : ""}${props.playing ? " playing" : ""}${props.dragging ? " dragging" : ""}`}
+      className={`pad${fadeIn ? " fadeIn" : ""}${props.selected ? " selected" : ""}${props.playing ? " playing" : ""}${props.dragging ? " dragging" : ""}`}
       data-sound-id={sound.id}
-      style={{ "--pad": sound.color } as React.CSSProperties}
+      aria-label={props.position ? sound.title : undefined}
+      aria-posinset={props.position}
+      aria-setsize={props.boardSize}
+      style={{ "--pad": sound.color, gridRow: props.row, gridColumn: props.column } as React.CSSProperties}
     >
       <div
         className="padDrag"
         title="Drag to reorder or move to another board"
         aria-label="Drag to reorder or move to another board"
-        onPointerDown={props.onGrabStart}
+        onPointerDown={(event) => props.onGrabStart(sound.id, event)}
       >
         <GripVertical size={15} />
       </div>
-      <button className="padMain" onClick={props.onSelect}>
+      <button className="padMain" onClick={() => props.onSelect(sound.id)}>
         <PadIcon sound={sound} />
         <strong>{sound.title}</strong>
         <span>{formatDuration(clipDuration)} · {formatBytes(sound.size)}</span>
         <div className="waveWrap">
-          <Wave peaks={sound.waveform} color={sound.color} />
+          {/* Mount the measured bars once instead of animating thousands of placeholder heights at import. */}
+          <Wave key={sound.waveform?.length ? "measured" : "placeholder"} peaks={sound.waveform} color={sound.color} />
           <Playhead engine={props.engine} soundId={sound.id} duration={sound.duration} active={props.playing} />
         </div>
       </button>
@@ -1851,7 +2276,7 @@ function SoundPad(props: {
               event.currentTarget.setPointerCapture(event.pointerId);
               const pressId = crypto.randomUUID();
               heldPointers.current.set(event.pointerId, pressId);
-              props.onPress(pressId);
+              props.onPlay(sound, pressId);
             }}
             onPointerUp={releasePointer}
             onPointerCancel={releasePointer}
@@ -1862,7 +2287,7 @@ function SoundPad(props: {
               if (event.repeat || heldKeys.current.has(event.key)) return;
               const pressId = crypto.randomUUID();
               heldKeys.current.set(event.key, pressId);
-              props.onPress(pressId);
+              props.onPlay(sound, pressId);
             }}
             onKeyUp={(event) => {
               const pressId = heldKeys.current.get(event.key);
@@ -1876,24 +2301,24 @@ function SoundPad(props: {
             <Play size={15} />
           </button>
         ) : (
-          <button title={props.playing ? "Stop" : "Play"} onClick={props.playing ? props.onStop : props.onPlay}>
+          <button title={props.playing ? "Stop" : "Play"} onClick={() => props.playing ? props.onStop(sound.id) : props.onPlay(sound)}>
             {props.playing ? <Square size={15} /> : <Play size={15} />}
           </button>
         )}
-        <button title="Edit clip" onClick={props.onEditClip}><Scissors size={15} /></button>
-        <button title="Loop" aria-label="Loop" aria-pressed={sound.loop} className={sound.loop ? "toggled" : ""} onClick={() => props.onChange({ loop: !sound.loop })}>∞</button>
-        <button title="Edit sound" onClick={props.onSelect}><Settings size={15} /></button>
-        <button title="Delete sound" onClick={props.onDelete}><Trash2 size={15} /></button>
+        <button title="Edit clip" onClick={() => props.onEditClip(sound.id)}><Scissors size={15} /></button>
+        <button title="Loop" aria-label="Loop" aria-pressed={sound.loop} className={sound.loop ? "toggled" : ""} onClick={() => props.onChange(sound.id, { loop: !sound.loop })}>∞</button>
+        <button title="Edit sound" onClick={() => props.onSelect(sound.id)}><Settings size={15} /></button>
+        <button title="Delete sound" onClick={() => props.onDelete(sound.id)}><Trash2 size={15} /></button>
       </div>
       <div className="padMeta">
-        <PadHotkey value={sound.hotkey} problem={props.hotkeyProblem} onChange={(hotkey) => props.onChange({ hotkey })} />
+        <PadHotkey value={sound.hotkey} problem={props.hotkeyProblem} onChange={(hotkey) => props.onChange(sound.id, { hotkey })} />
         <span className="padVolume"><Volume2 size={11} /> {Math.round(sound.volume * 100)}%</span>
         <span className="padOutput" title={props.outputLabel}>{sound.outputTarget === "both" ? "Both" : props.outputLabel}</span>
       </div>
       {props.playing && <div className="padGlow" />}
     </article>
   );
-}
+});
 
 // Captures a key combo: keys accumulate while held and the combo commits once
 // everything is released, so any combination of keys can be bound. Only one
@@ -2404,18 +2829,21 @@ function clipCutError(reason?: string) {
   }
 }
 
-function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
+function ClipEditor({ sound, engine, onChange, onReplaceMedia, onClose }: {
   sound: SoundSlot;
   engine: AudioEngine | null;
   onChange: (patch: Partial<SoundSlot>) => void;
+  onReplaceMedia: (patch: Partial<SoundSlot>) => void;
   onClose: () => void;
-  mediaUsedElsewhere: (mediaPath: string) => boolean;
 }) {
   const [buffer, setBuffer] = useState<AudioBuffer | null>(null);
   const [resetting, spinReset] = useIconSpin();
   const [loadError, setLoadError] = useState(false);
   const [previewState, setPreviewState] = useState<"stopped" | "playing" | "paused">("stopped");
-  const [playheadSec, setPlayheadSec] = useState(0);
+  const [previewError, setPreviewError] = useState(false);
+  const playheadSec = useRef(0);
+  const playheadRef = useRef<HTMLDivElement>(null);
+  const timeRef = useRef<HTMLElement>(null);
   const [showDone, setShowDone] = useState(false);
   const [cropping, setCropping] = useState(false);
   const [cropError, setCropError] = useState("");
@@ -2436,7 +2864,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
   }, [engine, sound.id, sound.mediaPath]);
 
   // Stop preview playback when leaving the editor.
-  useEffect(() => () => { engine?.previewStop(); }, [engine]);
+  useLayoutEffect(() => () => { engine?.previewStop(); }, [engine]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -2459,20 +2887,57 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
   trimRef.current = { start, end };
   const trimmed = start > 0.005 || end < duration - 0.005;
   const edited = trimmed || Math.abs(rate - 1) > 0.001;
+  const endThreshold = end - 0.01;
 
-  // Keep the playhead inside the trimmed region as it (or the trim) changes.
-  useEffect(() => {
-    setPlayheadSec((current) => Math.min(Math.max(current, start), end));
-  }, [start, end]);
+  // Keep frame updates local to the marker and clock, outside React's render loop.
+  const setPlayhead = useCallback((seconds: number, updateTime = true) => {
+    const position = Math.min(Math.max(seconds, start), end);
+    playheadSec.current = position;
+    const marker = playheadRef.current;
+    if (marker && duration) {
+      marker.style.transform = `translateX(${position / duration * 100}cqw)`;
+      marker.setAttribute("aria-valuenow", String(position));
+    }
+    if (updateTime && timeRef.current) timeRef.current.textContent = `${(position - start).toFixed(2)}s`;
+  }, [start, end, duration]);
 
-  // Drive the playhead from the engine while previewing.
-  useEffect(() => {
+  function onPreviewStarted(decoded?: AudioBuffer) {
+    // A retry can recover a failed waveform load.
+    if (decoded && !buffer) setBuffer(decoded);
+  }
+
+  function onPreviewFailed() {
+    setPreviewState("stopped");
+    setPreviewError(true);
+  }
+
+  // Re-cue on trim or speed changes. Volume and effects already update the live voice.
+  useLayoutEffect(() => {
+    const current = previewState === "playing" && engine?.isPreviewing() ? engine.getPreviewPosition() : null;
+    setPlayhead(current ?? playheadSec.current);
     if (previewState !== "playing" || !engine) return;
+    // Edits and scrubs can reach the end. Only Play and Restart should rewind.
+    if (playheadSec.current >= endThreshold && playheadSec.current > start) {
+      engine.previewPause();
+      setPreviewState("stopped");
+      return;
+    }
+    setPreviewError(false);
+    engine.previewPlay(sound, playheadSec.current, rate).then(onPreviewStarted, onPreviewFailed);
     let frame = 0;
-    const tick = () => {
+    // Long clips can take many frames to advance a pixel. Refresh the clock at
+    // 10 Hz and only draw extra frames when the marker has visibly moved.
+    const secondsPerPixel = duration / ((trackRef.current?.clientWidth || 1) * window.devicePixelRatio);
+    let lastTimeUpdate = 0;
+    const tick = (now: number) => {
+      const playing = engine.isPreviewing();
       const pos = engine.getPreviewPosition();
-      if (pos !== null) setPlayheadSec(Math.min(pos, end));
-      if (!engine.isPreviewing()) {
+      const updateTime = !playing || now - lastTimeUpdate >= 100;
+      if (updateTime) lastTimeUpdate = now;
+      if (pos !== null && (updateTime || Math.abs(pos - playheadSec.current) >= secondsPerPixel)) {
+        setPlayhead(pos, updateTime);
+      }
+      if (!playing) {
         setPreviewState("stopped");
         return;
       }
@@ -2480,42 +2945,26 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [previewState, engine, end]);
-
-  // Preview startup can reject (missing/corrupt media); fall back to the stopped state
-  // instead of leaving the UI stuck on "playing" with an unhandled rejection.
-  function onPreviewFailed() {
-    setPreviewState("stopped");
-  }
+  }, [previewState, engine, start, endThreshold, duration, rate, setPlayhead]);
 
   function playPreview() {
-    if (!engine || !duration) return;
-    const from = playheadSec >= end - 0.01 || playheadSec < start ? start : playheadSec;
-    setPlayheadSec(from);
+    if (playheadSec.current >= endThreshold) setPlayhead(start);
     setPreviewState("playing");
-    engine.previewPlay(sound, from, rate).catch(onPreviewFailed);
   }
 
   function pausePreview() {
     if (!engine) return;
     engine.previewPause();
     const pos = engine.getPreviewPosition();
-    if (pos !== null) setPlayheadSec(Math.min(Math.max(pos, start), end));
+    if (pos !== null) setPlayhead(pos);
     setPreviewState("paused");
   }
 
   function restartPreview() {
     if (!engine || !duration) return;
-    setPlayheadSec(start);
-    setPreviewState("playing");
-    engine.previewRestart(sound, rate).catch(onPreviewFailed);
-  }
-
-  function changeRate(v: number) {
-    onChange({ playbackRate: v });
-    if (previewState === "playing" && engine) {
-      engine.previewPlay(sound, playheadSec, v).catch(onPreviewFailed);
-    }
+    setPlayhead(start);
+    if (previewState === "playing") engine.previewRestart(sound, rate).then(onPreviewStarted, onPreviewFailed);
+    else setPreviewState("playing");
   }
 
   function dragHandle(which: "start" | "end") {
@@ -2523,6 +2972,8 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
       if (!duration) return;
       event.preventDefault();
       event.stopPropagation();
+      const resume = previewState === "playing";
+      if (resume) pausePreview();
       const move = (moveEvent: PointerEvent) => {
         const rect = trackRef.current?.getBoundingClientRect();
         if (!rect || !rect.width) return;
@@ -2533,9 +2984,12 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
       const up = () => {
         window.removeEventListener("pointermove", move);
         window.removeEventListener("pointerup", up);
+        window.removeEventListener("pointercancel", up);
+        if (resume) setPreviewState("playing");
       };
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", up);
+      window.addEventListener("pointercancel", up);
       move(event.nativeEvent);
     };
   }
@@ -2551,29 +3005,23 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
     event.preventDefault();
     event.stopPropagation();
     const resume = previewState === "playing";
-    if (resume) {
-      engine.previewPause();
-      setPreviewState("paused");
-    }
+    if (resume) pausePreview();
     const move = (moveEvent: PointerEvent) => {
+      if (!trackRef.current) return;
       const time = seekFromClientX(moveEvent.clientX);
-      setPlayheadSec(time);
-      engine.previewSeek(sound, time, false, rate);
+      setPlayhead(time);
+      void engine.previewSeek(sound, time, false, rate);
     };
     const up = (upEvent: PointerEvent) => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
-      const time = seekFromClientX(upEvent.clientX);
-      setPlayheadSec(time);
-      if (resume) {
-        setPreviewState("playing");
-        engine.previewPlay(sound, time, rate).catch(onPreviewFailed);
-      } else {
-        engine.previewSeek(sound, time, false, rate);
-      }
+      window.removeEventListener("pointercancel", up);
+      if (upEvent.type === "pointerup") move(upEvent);
+      if (resume) setPreviewState("playing");
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
     move(event.nativeEvent);
   }
 
@@ -2581,7 +3029,6 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
     if (!engine || cropping) return;
     setCropping(true);
     setCropError("");
-    const oldPath = sound.mediaPath;
     try {
       const result = await window.sounddeck.cropMedia({ mediaPath: sound.mediaPath, ext: sound.ext, startSec: start, endSec: end, rate, sampleRate: buffer?.sampleRate });
       if (!result.ok || !result.mediaPath) {
@@ -2600,7 +3047,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
         setCropping(false);
         return;
       }
-      onChange({
+      onReplaceMedia({
         mediaPath: result.mediaPath,
         storedName: result.storedName,
         size: result.size,
@@ -2612,11 +3059,6 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
         duration: decoded.duration,
         waveform: makeWaveform(decoded)
       });
-      // Only remove the old file if no other slot still points at it (e.g. imported duplicates).
-      if (oldPath && oldPath !== result.mediaPath && !mediaUsedElsewhere(oldPath)) {
-        engine.invalidate(oldPath);
-        await window.sounddeck.deleteMedia(oldPath).catch(() => undefined);
-      }
       onClose();
     } catch (error) {
       console.error("Clip cut failed", error);
@@ -2634,8 +3076,6 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
 
   const startPct = duration ? (start / duration) * 100 : 0;
   const endPct = duration ? (end / duration) * 100 : 100;
-  const playheadPct = duration ? (Math.min(Math.max(playheadSec, 0), duration) / duration) * 100 : 0;
-  const relPlayhead = Math.max(0, playheadSec - start);
   const clipLength = Math.max(0, end - start);
 
   return (
@@ -2654,7 +3094,8 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
           <span className="clipTitle">{sound.title}</span>
           <button onClick={onClose} aria-label="Close clip editor"><X size={16} /></button>
         </header>
-        {loadError && <p className="clipError">Couldn't load this clip.</p>}
+        {loadError && !buffer && !previewError && <p className="clipError">Couldn't load this clip.</p>}
+        {previewError && <p className="clipError" role="alert">Couldn't start the preview.</p>}
         <div className={`clipTrack${buffer ? "" : " loading"}`} ref={trackRef} onPointerDown={scrub}>
           <div className="clipWave">
             {(peaks.length ? peaks : Array.from({ length: 120 }, () => 0.2)).map((peak, index, all) => {
@@ -2664,7 +3105,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
             })}
           </div>
           <div className="clipRegion" style={{ left: `${startPct}%`, width: `${Math.max(0, endPct - startPct)}%` }} />
-          {duration > 0 && <div className="clipPlayhead" style={{ left: `${playheadPct}%` }} onPointerDown={scrub} role="slider" aria-label="Playhead" aria-valuenow={playheadSec} aria-valuemin={start} aria-valuemax={end} tabIndex={0} />}
+          {duration > 0 && <div className="clipPlayhead" ref={playheadRef} role="slider" aria-label="Playhead" aria-valuemin={start} aria-valuemax={end} tabIndex={0} />}
           <div className="clipHandle start" style={{ left: `${startPct}%` }} onPointerDown={dragHandle("start")} role="slider" aria-label="Clip start" aria-valuenow={start} aria-valuemin={0} aria-valuemax={duration} tabIndex={0} />
           <div className="clipHandle end" style={{ left: `${endPct}%` }} onPointerDown={dragHandle("end")} role="slider" aria-label="Clip end" aria-valuenow={end} aria-valuemin={0} aria-valuemax={duration} tabIndex={0} />
         </div>
@@ -2672,12 +3113,12 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
           <TrimInput label="Start" value={start} min={0} max={Math.max(0, end - 0.05)} onChange={(v) => onChange({ trimStartSec: v })} />
           <TrimInput label="End" value={end} min={Math.min(start + 0.05, duration)} max={duration} onChange={(v) => onChange({ trimEndSec: v })} />
           <TrimInput label="Length" value={clipLength} min={Math.min(0.05, duration - start)} max={Math.max(0, duration - start)} onChange={(v) => onChange({ trimEndSec: Math.min(start + v, duration) })} />
-          <SpeedInput value={rate} min={0.25} max={4} onChange={changeRate} />
-          <span className="clipPlayheadTime">Playhead <em>{relPlayhead.toFixed(2)}s</em> / {clipLength.toFixed(2)}s</span>
+          <SpeedInput value={rate} min={0.25} max={4} onChange={(playbackRate) => onChange({ playbackRate })} />
+          <span className="clipPlayheadTime">Playhead <em ref={timeRef} /> / {clipLength.toFixed(2)}s</span>
         </div>
         <LiveEffectsEditor effects={sound.effects} onChange={(effects) => onChange({ effects })} />
         <div className="clipActions">
-          <button className="clipPreview" onClick={previewState === "playing" ? pausePreview : playPreview} disabled={!duration}>
+          <button className="clipPreview" onClick={previewState === "playing" ? pausePreview : playPreview} disabled={!engine || !duration}>
             {previewState === "playing" ? <Pause size={15} /> : <Play size={15} />}{previewState === "playing" ? "Pause" : previewState === "paused" ? "Resume" : "Play"}
           </button>
           <button onClick={restartPreview} disabled={!duration}><RotateCcw size={15} /> Restart</button>
@@ -3042,7 +3483,7 @@ function MicFilterChain({ settings, processingStatus, engine, onChange }: {
   settings: AudioSettings;
   processingStatus: MicrophoneProcessingStatus;
   engine: AudioEngine | null;
-  onChange: (patch: Partial<AudioSettings>) => void;
+  onChange: (patch: Partial<AudioSettings>, save?: "continuous") => void;
 }) {
   const chain = settings.micChain;
   const [editingId, setEditingId] = useState("");
@@ -3451,7 +3892,7 @@ function MicFilterEditor({ entry, settings, noiseSuppressionStatus, onChange, on
   entry: MicChainEntry;
   settings: AudioSettings;
   noiseSuppressionStatus: MicrophoneProcessingStatus["noiseSuppression"];
-  onChange: (patch: Partial<AudioSettings>) => void;
+  onChange: (patch: Partial<AudioSettings>, save?: "continuous") => void;
   onClose: () => void;
 }) {
   const [band, setBand] = useState(3);
@@ -3497,7 +3938,7 @@ function MicFilterEditor({ entry, settings, noiseSuppressionStatus, onChange, on
                 <input type="range" min={0} max={NOISE_SUPPRESSION_LIMIT_STOPS.length - 1} step={1}
                   value={NOISE_SUPPRESSION_LIMIT_STOPS.indexOf(settings.noiseSuppressionAttenuationDb)}
                   aria-valuetext={formatNoiseSuppressionLimit(settings.noiseSuppressionAttenuationDb)}
-                  onChange={(event) => onChange({ noiseSuppressionAttenuationDb: NOISE_SUPPRESSION_LIMIT_STOPS[Number(event.target.value)] })} />
+                  onChange={(event) => onChange({ noiseSuppressionAttenuationDb: NOISE_SUPPRESSION_LIMIT_STOPS[Number(event.target.value)] }, "continuous")} />
                 <output>{formatNoiseSuppressionLimit(settings.noiseSuppressionAttenuationDb)}</output>
               </label>
               <p className="micEditorNote">Higher settings cut more noise but can make your voice sound thin.</p>
@@ -3509,10 +3950,10 @@ function MicFilterEditor({ entry, settings, noiseSuppressionStatus, onChange, on
     );
   }
   const definition = micFilterDefinition(entry.type);
-  const update = (params: MicFilter["params"]) => onChange({
+  const update = (params: MicFilter["params"], save?: "continuous") => onChange({
     micChain: updateMicFilter(settings.micChain, entry.id, (filter) => ({ ...filter, params } as MicFilter))
-  });
-  const setParam = (key: string, value: number) => update({ ...entry.params, [key]: value } as MicFilter["params"]);
+  }, save);
+  const setParam = (key: string, value: number) => update({ ...entry.params, [key]: value } as MicFilter["params"], "continuous");
   const sliders = (definition.fields as MicParamField[]).map((field) => (
     <MicParamSlider key={field.key} field={field} value={(entry.params as unknown as Record<string, number>)[field.key]} onChange={(value) => setParam(field.key, value)} />
   ));
@@ -3537,7 +3978,7 @@ function MicFilterEditor({ entry, settings, noiseSuppressionStatus, onChange, on
   } else if (entry.type === "eq") {
     const params = entry.params;
     const selected = params.bands[band];
-    const setBandValue = (patch: Partial<MicEqBand>) => update({ bands: params.bands.map((candidate, index) => index === band ? { ...candidate, ...patch } : candidate) });
+    const setBandValue = (patch: Partial<MicEqBand>) => update({ bands: params.bands.map((candidate, index) => index === band ? { ...candidate, ...patch } : candidate) }, patch.enabled === undefined ? "continuous" : undefined);
     body = (
       <>
         <MicFrequencyGraph
@@ -3750,7 +4191,7 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
   preferredMonitorLabel: string;
   activeMonitorLabel: string;
   onRefresh: () => void | Promise<void>;
-  onChange: (patch: Partial<SoundLibrary["settings"]>) => void;
+  onChange: (patch: Partial<SoundLibrary["settings"]>, save?: "continuous") => void;
 }) {
   const settings = library.settings;
   const direct = isDirectMic(settings) && windowsRoute;
@@ -3845,12 +4286,12 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
         )}
         <DeviceVolume source="Mic" destination={volumeDestination} value={settings.micVirtualVolume} muted={settings.micVirtualMuted}
           onToggleMute={() => onChange({ micVirtualMuted: !settings.micVirtualMuted })} disabled={!settings.micPassthrough}
-          onChange={(micVirtualVolume) => onChange({ micVirtualVolume, micVirtualMuted: false })} />
+          onChange={(micVirtualVolume) => onChange({ micVirtualVolume, micVirtualMuted: false }, "continuous")} />
         <DeviceSwitch icon={<AudioLines size={16} />} label={`Send soundboard to ${sendTo}`}
           checked={settings.soundboardToVirtualMic} onChange={(soundboardToVirtualMic) => onChange({ soundboardToVirtualMic })} />
         <DeviceVolume source="Soundboard" destination={volumeDestination} value={settings.soundboardVirtualVolume} muted={settings.soundboardVirtualMuted}
           onToggleMute={() => onChange({ soundboardVirtualMuted: !settings.soundboardVirtualMuted })} disabled={!settings.soundboardToVirtualMic}
-          onChange={(soundboardVirtualVolume) => onChange({ soundboardVirtualVolume, soundboardVirtualMuted: false })} />
+          onChange={(soundboardVirtualVolume) => onChange({ soundboardVirtualVolume, soundboardVirtualMuted: false }, "continuous")} />
       </SettingsCard>
 
       <SettingsCard title={direct ? "Voice processing" : "Microphone"}>
@@ -3921,12 +4362,12 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
           checked={settings.monitorToHeadphones} onChange={(monitorToHeadphones) => onChange({ monitorToHeadphones })} />
         <DeviceVolume source="Soundboard" destination="in headphones" value={settings.soundboardMonitorVolume} muted={settings.soundboardMonitorMuted}
           onToggleMute={() => onChange({ soundboardMonitorMuted: !settings.soundboardMonitorMuted })} disabled={!settings.monitorToHeadphones}
-          onChange={(soundboardMonitorVolume) => onChange({ soundboardMonitorVolume, soundboardMonitorMuted: false })} />
+          onChange={(soundboardMonitorVolume) => onChange({ soundboardMonitorVolume, soundboardMonitorMuted: false }, "continuous")} />
         <DeviceSwitch icon={<Ear size={16} />} label="Hear microphone in headphones"
           checked={settings.monitorMicToHeadphones} onChange={(monitorMicToHeadphones) => onChange({ monitorMicToHeadphones })} />
         <DeviceVolume source="Mic" destination="in headphones" value={settings.micMonitorVolume} muted={settings.micMonitorMuted}
           onToggleMute={() => onChange({ micMonitorMuted: !settings.micMonitorMuted })} disabled={!settings.monitorMicToHeadphones}
-          onChange={(micMonitorVolume) => onChange({ micMonitorVolume, micMonitorMuted: false })} />
+          onChange={(micMonitorVolume) => onChange({ micMonitorVolume, micMonitorMuted: false }, "continuous")} />
       </SettingsCard>
     </div>
   );
@@ -3979,7 +4420,12 @@ function HotkeyPanel({ library, results, corsairState, capabilities, onChangeSet
   onChangeSound: (id: string, patch: Partial<SoundSlot>) => void;
   onChangeBoard: (id: string, patch: Partial<SoundBoard>) => void;
 }) {
-  const allSounds = library.boards.flatMap((board) => board.sounds.map((sound) => ({ board, sound })));
+  const soundGroups = useMemo(() => library.boards.map((board) => ({
+    id: board.id,
+    items: board.sounds.map((sound) => ({ board, sound }))
+  })), [library.boards]);
+  const hasSounds = soundGroups.some((group) => group.items.length);
+  const soundResults = useMemo(() => new Map(results.map((result) => [result.soundId, result])), [results]);
   const hasMacPermissionIssue = capabilities?.platform === "darwin" && results.some((result) => result.reason === "macos-input-monitoring-permission");
   const stopResult = results.find((candidate) => candidate.type === "stop-all");
   const cycleResult = results.find((candidate) => candidate.type === "cycle-board");
@@ -4039,23 +4485,26 @@ function HotkeyPanel({ library, results, corsairState, capabilities, onChangeSet
         })}
       </SettingsCard>
 
-      <SettingsCard title="Play sounds" description={library.boards.length > 1 && allSounds.length > 0 && "You can reuse keys across boards. Only the active board responds."}>
-        {allSounds.map(({ board, sound }) => {
-          const result = results.find((candidate) => candidate.soundId === sound.id);
-          const issue = hotkeyIssue(result) || (acceleratorLooksReserved(sound.hotkey) && "Your system may reserve this hotkey.");
-          return (
-            <SettingsRow
-              key={sound.id}
-              icon={<span className="dot" style={{ background: board.color }} />}
-              title={sound.title}
-              description={library.boards.length > 1 && board.name}
-              issue={issue}
-            >
-              <HotkeyCapture action={sound.title} value={sound.hotkey} onChange={(hotkey) => onChangeSound(sound.id, { hotkey })} />
-            </SettingsRow>
-          );
-        })}
-        {!allSounds.length && <div className="settingsEmpty">Add a sound to a board to assign it a hotkey.</div>}
+      <SettingsCard title="Play sounds" description={library.boards.length > 1 && hasSounds && "You can reuse keys across boards. Only the active board responds."}>
+        <SettingsRowList
+          groups={soundGroups}
+          renderRow={({ board, sound }, position) => {
+            const issue = hotkeyIssue(soundResults.get(sound.id)) || (acceleratorLooksReserved(sound.hotkey) && "Your system may reserve this hotkey.");
+            return (
+              <SettingsRow
+                key={sound.id}
+                icon={<span className="dot" style={{ background: board.color }} />}
+                title={sound.title}
+                description={library.boards.length > 1 && board.name}
+                issue={issue}
+                position={position}
+              >
+                <HotkeyCapture action={sound.title} value={sound.hotkey} onChange={(hotkey) => onChangeSound(sound.id, { hotkey })} />
+              </SettingsRow>
+            );
+          }}
+        />
+        {!hasSounds && <div className="settingsEmpty">Add a sound to a board to assign it a hotkey.</div>}
       </SettingsCard>
       </div>
     </div>
@@ -4135,7 +4584,7 @@ function RecorderPanel({ engine, direct, inputDevices, preferredMicrophoneLabel,
         <p>{direct || inputDevices.length || recording
           ? "SoundDeck applies your mic filters and saves the clip to this board."
           : "No microphone found. Connect a mic and allow SoundDeck to use it."}</p>
-        <button className={recording ? "recording" : ""} onClick={recording ? stop : () => void start()}>{recording ? <Square size={18} /> : <Mic size={18} />}{recording ? "Stop recording" : "Start recording"}</button>
+        <button className={recording ? "recording" : ""} onClick={recording ? stop : () => void start()}>{recording && <span className="recPulse" aria-hidden="true" />}{recording ? <Square size={18} /> : <Mic size={18} />}{recording ? "Stop recording" : "Start recording"}</button>
       </section>
     </div>
   );

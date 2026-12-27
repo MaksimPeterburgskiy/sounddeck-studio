@@ -2,12 +2,23 @@ import { defineConfig } from "vitest/config";
 import { streamDeckTestTransform } from "./streamdeck-plugin/testTransform.mjs";
 import react from "@vitejs/plugin-react";
 
+// Fontsource also lists legacy woff copies, which Electron's Chromium never loads.
+const woff2Only = {
+  name: "woff2-only",
+  enforce: "pre" as const,
+  transform(code: string, id: string) {
+    if (/@fontsource.*\.css$/.test(id)) return code.replace(/, url\([^)]+\.woff\) format\('woff'\)/g, "");
+  }
+};
+
 export default defineConfig({
   base: "./",
+  // The bundled fonts' OFL text has to ship with them.
+  build: { license: { fileName: "licenses.md" } },
   // Keep ORT's JS module external to its library bundle; its WASM is served by IPC.
   resolve: { conditions: ["onnxruntime-web-use-extern-wasm", "module", "browser", "development|production"] },
   worker: { format: "es" },
-  plugins: [react(), streamDeckTestTransform()],
+  plugins: [react(), streamDeckTestTransform(), woff2Only],
   server: {
     port: 5173,
     strictPort: true
