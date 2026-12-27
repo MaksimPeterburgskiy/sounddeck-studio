@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Tray, nativeImage, ipcMain, dialog, shell, systemPreferences } = require("electron");
+const { app, BrowserWindow, Menu, Tray, nativeImage, ipcMain, dialog, shell, systemPreferences, powerMonitor } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs/promises");
 const { renameSync } = require("node:fs");
@@ -908,7 +908,7 @@ async function createWindow() {
   const clearControlRendererState = () => {
     if (mainWindow === window) {
       quittingDocument = undefined;
-      startupRead = undefined;
+      if (controlRendererToken) startupSnapshot = undefined;
       resetControlRenderer();
     }
   };
@@ -942,9 +942,13 @@ async function createWindow() {
   }
 
   // Electron skips app-level quit events during Windows shutdown and logout.
-  // session-end is irreversible, so cleanup here without delaying the OS query.
+  // Ask early, while Windows is still querying applications. A session end
+  // cannot be delayed, and a normal close may only hide the window.
+  window.on("query-session-end", requestLibraryFlush);
+  window.on("session-end", requestLibraryFlush);
   registerWindowShutdown(window, shutdownLifecycle);
   window.on("close", (event) => {
+    requestLibraryFlush();
     if (isQuitting || allowWindowCloseForUpdate) return;
     event.preventDefault();
     window.hide();
@@ -1166,7 +1170,8 @@ function setupAutoUpdates() {
 app.whenReady().then(async () => {
   await createWindow();
   if (shutdownLifecycle.isShuttingDown() || !mainWindow) return;
-  void externalControl.start(loadLibrary);
+  powerMonitor.on("suspend", requestLibraryFlush);
+  void externalControl.start(() => librarySaveQueue.load(startupSnapshot));
   app.on("activate", () => {
     if (shutdownLifecycle.isShuttingDown()) return;
     if (mainWindow) {
@@ -1188,6 +1193,7 @@ app.on("before-quit", (event) => {
     return;
   }
   if (shutdownLifecycle.isShuttingDown()) return;
+  requestLibraryFlush();
   shutdownLifecycle.beginShutdown("quit");
   // Let any pending setup finish and release the resulting microphone
   // before Electron closes the worker pipe.
@@ -1215,36 +1221,36 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 
-// One disk queue coalesces cumulative saves and keeps reads behind accepted
-// writes. Cache publication retains the ownership captured at IPC receipt.
+function requestLibraryFlush() {
+  sendToMainWindow("library:flush");
+}
+
+let startupSnapshot = {};
+let lastLibrarySave;
+
+// Both startup readers enter the disk queue. They can reuse a parse only
+// within the same save barrier and while the file on disk is unchanged.
 const librarySaveQueue = createLibrarySaveQueue({
-  load: async () => {
+  load: async (snapshot) => {
     await ensureLibrary();
-    return readJson(libraryFile());
+    const file = libraryFile();
+    if (!snapshot) return readJson(file);
+    const { dev, ino, size, mtimeNs, ctimeNs } = await fs.stat(file, { bigint: true });
+    const revision = `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+    if (snapshot.revision !== revision) {
+      snapshot.library = await readJson(file);
+      snapshot.revision = revision;
+    }
+    return snapshot.library;
   },
   save: createAtomicLibrarySave(libraryFile(), { fileSystem: fs, replace: renameSync })
 });
 
-let startupRead;
-let lastLibrarySave;
-
-// Share the startup read until the renderer consumes it. A save, reload or
-// failed read ends the revision so the next request observes the queue barrier.
-function loadLibrary() {
-  if (!startupRead) {
-    const read = librarySaveQueue.load();
-    startupRead = read;
-    void read.catch(() => { if (startupRead === read) startupRead = undefined; });
-  }
-  return startupRead;
-}
-
 handleTrustedIpc("library:load", (_event, token) => {
   const owner = token && externalControl.beginUpdate(token);
   if (!owner) throw new Error("Obsolete library document");
-  const read = loadLibrary();
-  return read.then((library) => {
-    if (startupRead === read) startupRead = undefined;
+  return librarySaveQueue.load(startupSnapshot).then((library) => {
+    startupSnapshot = undefined;
     externalControl.updateLibrary(library, owner);
     return library;
   });
@@ -1253,7 +1259,7 @@ handleTrustedIpc("library:save", (_event, library, token) => {
   const owner = token && externalControl.beginUpdate(token);
   if (!owner && (!token || token !== quittingDocument)) return { ok: false };
   if (owner) externalControl.updateLibrary(library, owner);
-  startupRead = undefined;
+  startupSnapshot = undefined;
   const saving = librarySaveQueue.save(library);
   lastLibrarySave = saving;
   return saving.finally(() => { if (lastLibrarySave === saving) lastLibrarySave = undefined; });

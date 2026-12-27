@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createLibraryPersistence } from "./libraryPersistence";
-import { makeBoard, normalizeLibrary } from "./model";
+import { createLibraryPersistence, soundEditMode } from "./libraryPersistence";
+import { getDefaultSoundEffects, makeBoard, normalizeLibrary } from "./model";
 import { deferred, makeAudioSettings, makeSound } from "./testing/webAudioFakes";
 
 afterEach(() => vi.useRealTimers());
@@ -12,7 +12,7 @@ function setup() {
   const persistence = createLibraryPersistence(() => library, save);
   function edit(volume: number) {
     library = { ...library, settings: { ...library.settings, micVirtualVolume: volume } };
-    persistence.schedule();
+    persistence.changed("continuous");
   }
   return { persistence, edit, save, current: () => library };
 }
@@ -42,6 +42,28 @@ describe("library persistence", () => {
     expect(save).not.toHaveBeenCalled();
     await vi.runAllTimersAsync();
     expect(save).toHaveBeenCalledExactlyOnceWith(current());
+  });
+
+  it("only coalesces sound gestures, keeping toggles, reset and destructive trims immediate", () => {
+    const defaults = getDefaultSoundEffects();
+    const enabled = { ...defaults, pitchEnabled: true };
+    expect(soundEditMode({ volume: 0.6 })).toBe("continuous");
+    expect(soundEditMode({ effects: { ...enabled, pitchSemitones: 1 } }, enabled)).toBe("continuous");
+    expect(soundEditMode({ effects: enabled }, defaults)).toBe("immediate");
+    expect(soundEditMode({ effects: defaults }, enabled)).toBe("immediate");
+    expect(soundEditMode({ trimStartSec: 0, mediaPath: "trimmed.wav" })).toBe("immediate");
+    expect(soundEditMode({ title: "Renamed" })).toBe("immediate");
+  });
+
+  it("commits a discrete edit together with the pending gesture immediately", async () => {
+    vi.useFakeTimers();
+    const { persistence, edit, current, save } = setup();
+    edit(0.6);
+    current().boards[0].name = "Renamed";
+    persistence.changed();
+    expect(save).toHaveBeenCalledExactlyOnceWith(current());
+    await vi.runAllTimersAsync();
+    expect(save).toHaveBeenCalledOnce();
   });
 
   it("flushes on release and makes a following export wait for the same write", async () => {

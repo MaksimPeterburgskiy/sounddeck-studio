@@ -45,10 +45,10 @@ function createLibrarySaveQueue({ load, save, timeoutMs = 60000 }) {
   }
 
   return {
-    load() {
+    load(snapshot) {
       // A read is a barrier: later saves must not replace snapshots ahead of it.
       pendingSave = undefined;
-      return enqueue(load);
+      return enqueue(() => load(snapshot));
     },
     save(library) {
       if (pendingSave) {

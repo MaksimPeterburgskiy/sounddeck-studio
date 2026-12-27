@@ -2,8 +2,13 @@ const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
 // Each preload belongs to one document. Retain its token so late readiness,
 // state updates or command results from an outgoing document cannot own the next one.
+let documentToken;
 const controlReadyToken = new Promise((resolve) => {
-  ipcRenderer.once("control-ready-token", (_event, token) => resolve(token));
+  ipcRenderer.once("control-ready-token", (_event, token) => {
+    resolve(token);
+    // Drain calls already waiting on readiness before using the fast path.
+    void controlReadyToken.then(() => { documentToken = token; });
+  });
 });
 
 // Pending callbacks survive renderer subscription changes within this document.
@@ -34,6 +39,13 @@ function audioRequest(channel, ...args) {
   return controlReadyToken.then(token => ipcRenderer.invoke(channel, ...args, token));
 }
 
+// Start the IPC before returning from an unload handler. Keep mixer previews
+// and full saves on the same ordered path, including while waiting for a token.
+function libraryRequest(channel, ...args) {
+  if (documentToken) return ipcRenderer.invoke(channel, ...args, documentToken);
+  return audioRequest(channel, ...args);
+}
+
 function audioSubscription(channel, callback) {
   const listener = (_event, value) => callback(value);
   ipcRenderer.on(channel, listener);
@@ -57,8 +69,9 @@ contextBridge.exposeInMainWorld("sounddeck", {
   onDirectMicStatus: (callback) => audioSubscription("audio:directStatus", callback),
   onDirectMicAudio: (callback) => audioSubscription("audio:directInput", callback),
   sendDirectMicAudio: (packet) => { void controlReadyToken.then((token) => ipcRenderer.send("audio:directMix", packet, token)); },
-  loadLibrary: () => controlReadyToken.then((token) => ipcRenderer.invoke("library:load", token)),
-  saveLibrary: (library) => controlReadyToken.then((token) => ipcRenderer.invoke("library:save", library, token)),
+  loadLibrary: () => libraryRequest("library:load"),
+  saveLibrary: (library) => libraryRequest("library:save", library),
+  onLibraryFlush: (callback) => audioSubscription("library:flush", callback),
   exportBoard: (board) => ipcRenderer.invoke("board:export", board),
   importBoard: () => ipcRenderer.invoke("board:import"),
   revealLibrary: () => ipcRenderer.invoke("library:reveal"),
@@ -117,7 +130,7 @@ contextBridge.exposeInMainWorld("sounddeck", {
   getStreamDeckStatus: () => ipcRenderer.invoke("streamdeck:status"),
   setControlSettings: (patch) => ipcRenderer.invoke("control:setSettings", patch),
   regenerateControlToken: () => ipcRenderer.invoke("control:regenerateToken"),
-  pushControlAudio: (settings) => audioRequest("control:audio", settings),
+  pushControlAudio: (settings) => libraryRequest("control:audio", settings),
   pushControlState: (state) => controlReadyToken.then((token) => ipcRenderer.invoke("control:state", state, token)),
 
   controlReady: () => controlReadyToken.then((token) => ipcRenderer.invoke("control:ready", token)),

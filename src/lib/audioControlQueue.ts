@@ -6,7 +6,7 @@ import { applyAudioControlCommand, type AudioControlCommand } from "./controlSet
 export function createAudioControlQueue({ getSettings, writeSettings, persist, waitForConfiguration }: {
   getSettings: () => AudioSettings | null;
   // Writes must start audio configuration before returning.
-  writeSettings: (settings: AudioSettings) => void;
+  writeSettings: (settings: AudioSettings, phase: "apply" | "rollback") => void;
   persist: (deadlineSignal?: AbortSignal) => Promise<unknown>;
   waitForConfiguration: () => Promise<void>;
 }) {
@@ -35,7 +35,7 @@ export function createAudioControlQueue({ getSettings, writeSettings, persist, w
     }
     recordWrites(keys);
     const ownedVersions = keys.map((key) => versions.get(key));
-    writeSettings(applied.settings);
+    writeSettings(applied.settings, "apply");
     try {
       await waitForControlOperation(persist(deadlineSignal), deadlineSignal);
     } catch {
@@ -51,7 +51,7 @@ export function createAudioControlQueue({ getSettings, writeSettings, persist, w
             restored = { ...restored, [key]: previous[key] };
           }
         }
-        if (restored !== current) writeSettings(restored);
+        if (restored !== current) writeSettings(restored, "rollback");
       }
       await waitForControlOperation(waitForConfiguration(), deadlineSignal).catch(() => undefined);
       return { ok: false, code: "internal-error" };

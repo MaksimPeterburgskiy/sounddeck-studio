@@ -57,6 +57,7 @@ async function boot(storageError) {
       if (files.has(file)) return files.get(file);
       throw Object.assign(new Error("Not found"), { code: "ENOENT" });
     }),
+    stat: vi.fn(async () => ({ ino: 1n, size: 500n, mtimeNs: 1n, ctimeNs: 1n })),
     mkdir: vi.fn(async () => { if (storageError) throw storageError; }),
     access: vi.fn(async (file) => { if (!files.has(file)) throw storageError || new Error("Not found"); }),
     writeFile: vi.fn(async (file, data) => { files.set(file, data); }),
@@ -76,6 +77,7 @@ async function boot(storageError) {
     isDestroyed() { return false; }
     isMinimized() { return false; }
     show = vi.fn();
+    hide = vi.fn();
     focus = vi.fn();
     loadFile() {
       this.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
@@ -89,7 +91,7 @@ async function boot(storageError) {
   });
   const icon = { isEmpty: () => false, resize: () => icon };
   const electron = {
-    app, BrowserWindow: Window, dialog: {}, ipcMain: {
+    app, BrowserWindow: Window, powerMonitor: new EventEmitter(), dialog: {}, ipcMain: {
       handle: (name, handler) => handlers.set(name, handler),
       on: (name, listener) => handlers.set(name, listener)
     },
@@ -128,7 +130,7 @@ async function boot(storageError) {
     window.webContents.emit("did-navigate");
     window.webContents.emit("did-finish-load");
   };
-  return { window, application: app, mic, bridge, onCommand, onAudio, mix, event, fileSystem, token, documentLoaded,
+  return { window, application: app, powerMonitor: electron.powerMonitor, mic, bridge, onCommand, onAudio, mix, event, fileSystem, token, documentLoaded,
     invoke: (name, sender = event, ...args) => {
       const arity = { "library:load": 0, "library:save": 1, "control:state": 1, "control:result": 2, "control:received": 1, "hotkeys:capture": 1 }[name];
       if (arity !== undefined && args.length === arity) args.push(token());
@@ -265,6 +267,18 @@ describe("main-process external control lifecycle", () => {
     expect(app.fileSystem.writeFile.mock.calls.filter(([file]) => file.endsWith("library.json"))).toHaveLength(1);
     await app.invoke("control:getSettings");
     expect(app.bridge.getSnapshot().activeBoardId).toBe("board-default");
+    await app.bridge.stop();
+  });
+
+  it("rechecks a completed startup read if another program replaced the file", async () => {
+    const app = await boot();
+    await app.loaded();
+    await app.invoke("control:getSettings");
+    const library = { activeBoardId: "other", boards: [{ id: "other", name: "Changed", sounds: [] }] };
+    app.fileSystem.stat.mockResolvedValueOnce({ ino: 2n, size: 500n, mtimeNs: 1n, ctimeNs: 1n });
+    app.fileSystem.readFile.mockResolvedValueOnce(JSON.stringify(library));
+    expect(await app.invoke("library:load")).toEqual(library);
+    expect(app.bridge.getSnapshot().activeBoardId).toBe("other");
     await app.bridge.stop();
   });
 
@@ -663,6 +677,22 @@ describe("main-process external control lifecycle", () => {
     await app.bridge.stop();
   });
 
+  it("requests the latest edit on suspend, close to tray and session end", async () => {
+    const app = await boot();
+    await app.loaded();
+    const flushes = () => app.window.webContents.send.mock.calls.filter(([name]) => name === "library:flush").length;
+    app.powerMonitor.emit("suspend");
+    expect(flushes()).toBe(1);
+    app.window.emit("close", { preventDefault: vi.fn() });
+    expect(app.window.hide).toHaveBeenCalled();
+    expect(flushes()).toBe(2);
+    app.window.emit("query-session-end");
+    expect(flushes()).toBe(3);
+    app.window.emit("session-end");
+    expect(flushes()).toBe(4);
+    await app.bridge.stop();
+  });
+
   it("requests the original mic when Windows ends the session, never on a cancellable query", async () => {
     const app = await boot();
     await app.loaded();
@@ -701,6 +731,7 @@ describe("main-process external control lifecycle", () => {
     app.fileSystem.writeFile.mockImplementationOnce(() => release.promise);
     const event = { preventDefault: vi.fn() };
     app.application.emit("before-quit", event);
+    expect(app.window.webContents.send).toHaveBeenCalledWith("library:flush", undefined);
     expect(app.invoke("library:save", app.event, library, "obsolete")).toEqual({ ok: false });
     const saving = app.invoke("library:save", app.event, library);
     app.application.emit("will-quit", event);

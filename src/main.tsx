@@ -45,7 +45,7 @@ import {
   Zap
 } from "lucide-react";
 import { NOISE_SUPPRESSION_LIMIT_STOPS, NOISE_SUPPRESSION_MODELS, NOISE_SUPPRESSION_UNLIMITED_DB, formatNoiseSuppressionLimit, noiseSuppressionSummary } from "./lib/noiseSuppressionModels";
-import { createLibraryPersistence } from "./lib/libraryPersistence";
+import { createLibraryPersistence, soundEditMode } from "./lib/libraryPersistence";
 import { createAudioControlQueue } from "./lib/audioControlQueue";
 import { AudioEngine, disabledMicrophoneProcessingStatus } from "./lib/audioEngine";
 import { CONTROL_DEFAULT_PORT } from "./lib/controlProtocol";
@@ -169,7 +169,7 @@ function App() {
   const configuredSettingsRef = useRef<SoundLibrary["settings"] | null>(null);
   const audioControlQueue = useMemo(() => createAudioControlQueue({
     getSettings: () => libraryRef.current?.settings ?? null,
-    writeSettings: (settings) => updateLibrary((current) => ({ ...current, settings })),
+    writeSettings: (settings, phase) => updateLibrary((current) => ({ ...current, settings }), phase === "apply" ? "control" : "immediate"),
     persist: persistence.persistControl,
     waitForConfiguration: () => waitForAudioConfiguration(() => audioConfigurationRef.current)
   }), []);
@@ -345,10 +345,12 @@ function App() {
     window.addEventListener("pointercancel", finishInput, true);
     window.addEventListener("blur", finishInput, true);
     window.addEventListener("beforeunload", persistence.flush);
+    const unsubscribe = window.sounddeck.onLibraryFlush(() => { void persistence.flush(); });
     return () => {
       window.removeEventListener("pointerup", finishInput, true);
       window.removeEventListener("pointercancel", finishInput, true);
       window.removeEventListener("blur", finishInput, true);
+      unsubscribe();
       window.removeEventListener("beforeunload", persistence.flush);
       void persistence.flush();
     };
@@ -786,7 +788,10 @@ function App() {
     });
   }
 
-  function updateLibrary(updater: (current: SoundLibrary) => SoundLibrary) {
+  function updateLibrary(
+    updater: (current: SoundLibrary) => SoundLibrary,
+    save: "immediate" | "continuous" | "control" | "reorder" = "immediate"
+  ) {
     const current = libraryRef.current;
     if (!current) return;
     const next = updater(current);
@@ -796,8 +801,8 @@ function App() {
       void window.sounddeck.pushControlAudio(next.settings).catch(() => undefined);
     }
     setLibrary(next);
-    if (next.activeBoardId !== current.activeBoardId) void persistence.flush();
-    else if (next !== current && !dragCleanupRef.current) persistence.schedule();
+    // Commands own their acknowledged write. Reorders commit on drop.
+    if (next !== current && save !== "control" && save !== "reorder") persistence.changed(save);
   }
 
   function updateBoard(boardId: string, patch: Partial<SoundBoard>) {
@@ -816,7 +821,7 @@ function App() {
         ...board,
         sounds: board.sounds.map((sound) => sound.id === soundId ? { ...sound, ...patch, updatedAt: now() } : sound)
       }))
-    }));
+    }), soundEditMode(patch, editingClipSound?.effects));
   }
 
   function addImportedSounds(results: MediaImportResult[]) {
@@ -938,7 +943,7 @@ function App() {
         ...current,
         boards: current.boards.map((candidate) => (candidate.id === boardId ? { ...candidate, sounds, updatedAt: now() } : candidate))
       };
-    });
+    }, "reorder");
   }
 
   // Restore a specific order on a board (used when a drag is cancelled).
@@ -1161,6 +1166,11 @@ function App() {
     });
   }
 
+  async function exportBoard(board: SoundBoard) {
+    await persistence.flush();
+    await window.sounddeck.exportBoard(board);
+  }
+
   async function restoreBoard() {
     const result = await window.sounddeck.importBoard();
     if (!result.ok || !result.board) {
@@ -1183,7 +1193,7 @@ function App() {
     setMessage(activeBoard?.name === imported.name ? `Restored ${imported.name}` : `Replaced board with ${imported.name}`);
   }
 
-  function changeSettings(patch: Partial<SoundLibrary["settings"]>) {
+  function changeSettings(patch: Partial<SoundLibrary["settings"]>, save?: "continuous") {
     if (!libraryRef.current) return;
     pendingAudioSettingsRef.current.push(beginAudioConfiguration(audioConfigurationRef));
     const normalizedPatch = { ...patch };
@@ -1202,7 +1212,7 @@ function App() {
       settings.monitorDeviceId = normalizeMonitorDeviceId(settings.monitorDeviceId, settings.virtualOutputDeviceId);
       if (!settings.monitorDeviceId) settings.monitorDeviceLabel = "";
       return { ...current, settings };
-    });
+    }, save);
   }
 
   async function syncAudioDevices(state: WindowsAudioState | null, source: "refresh" | WindowsAudioAction, scan: number) {
@@ -1486,7 +1496,7 @@ function App() {
             <div className="topActions">
               <button title="Open the library folder" onClick={async () => { await persistence.flush(); await window.sounddeck.revealLibrary(); }}><FolderOpen size={16} /> Library</button>
               <button onClick={() => setUrlImportOpen(true)}><Link size={16} /> Import from URL</button>
-              <button title={`Save ${activeBoard.name} and its sounds to a .sdboard file`} onClick={async () => { await persistence.flush(); await window.sounddeck.exportBoard(activeBoard); }}><Upload size={16} /> Export board</button>
+              <button title={`Save ${activeBoard.name} and its sounds to a .sdboard file`} onClick={() => void exportBoard(activeBoard)}><Upload size={16} /> Export board</button>
               <button title={`Import a .sdboard file to replace ${activeBoard.name} and its sounds`} onClick={() => void restoreBoard()}><Download size={16} /> Import board</button>
             </div>
           )}
@@ -3038,7 +3048,7 @@ function MicFilterChain({ settings, processingStatus, engine, onChange }: {
   settings: AudioSettings;
   processingStatus: MicrophoneProcessingStatus;
   engine: AudioEngine | null;
-  onChange: (patch: Partial<AudioSettings>) => void;
+  onChange: (patch: Partial<AudioSettings>, save?: "continuous") => void;
 }) {
   const chain = settings.micChain;
   const [editingId, setEditingId] = useState("");
@@ -3447,7 +3457,7 @@ function MicFilterEditor({ entry, settings, noiseSuppressionStatus, onChange, on
   entry: MicChainEntry;
   settings: AudioSettings;
   noiseSuppressionStatus: MicrophoneProcessingStatus["noiseSuppression"];
-  onChange: (patch: Partial<AudioSettings>) => void;
+  onChange: (patch: Partial<AudioSettings>, save?: "continuous") => void;
   onClose: () => void;
 }) {
   const [band, setBand] = useState(3);
@@ -3493,7 +3503,7 @@ function MicFilterEditor({ entry, settings, noiseSuppressionStatus, onChange, on
                 <input type="range" min={0} max={NOISE_SUPPRESSION_LIMIT_STOPS.length - 1} step={1}
                   value={NOISE_SUPPRESSION_LIMIT_STOPS.indexOf(settings.noiseSuppressionAttenuationDb)}
                   aria-valuetext={formatNoiseSuppressionLimit(settings.noiseSuppressionAttenuationDb)}
-                  onChange={(event) => onChange({ noiseSuppressionAttenuationDb: NOISE_SUPPRESSION_LIMIT_STOPS[Number(event.target.value)] })} />
+                  onChange={(event) => onChange({ noiseSuppressionAttenuationDb: NOISE_SUPPRESSION_LIMIT_STOPS[Number(event.target.value)] }, "continuous")} />
                 <output>{formatNoiseSuppressionLimit(settings.noiseSuppressionAttenuationDb)}</output>
               </label>
               <p className="micEditorNote">Higher settings cut more noise but can make your voice sound thin.</p>
@@ -3505,10 +3515,10 @@ function MicFilterEditor({ entry, settings, noiseSuppressionStatus, onChange, on
     );
   }
   const definition = micFilterDefinition(entry.type);
-  const update = (params: MicFilter["params"]) => onChange({
+  const update = (params: MicFilter["params"], save?: "continuous") => onChange({
     micChain: updateMicFilter(settings.micChain, entry.id, (filter) => ({ ...filter, params } as MicFilter))
-  });
-  const setParam = (key: string, value: number) => update({ ...entry.params, [key]: value } as MicFilter["params"]);
+  }, save);
+  const setParam = (key: string, value: number) => update({ ...entry.params, [key]: value } as MicFilter["params"], "continuous");
   const sliders = (definition.fields as MicParamField[]).map((field) => (
     <MicParamSlider key={field.key} field={field} value={(entry.params as unknown as Record<string, number>)[field.key]} onChange={(value) => setParam(field.key, value)} />
   ));
@@ -3533,7 +3543,7 @@ function MicFilterEditor({ entry, settings, noiseSuppressionStatus, onChange, on
   } else if (entry.type === "eq") {
     const params = entry.params;
     const selected = params.bands[band];
-    const setBandValue = (patch: Partial<MicEqBand>) => update({ bands: params.bands.map((candidate, index) => index === band ? { ...candidate, ...patch } : candidate) });
+    const setBandValue = (patch: Partial<MicEqBand>) => update({ bands: params.bands.map((candidate, index) => index === band ? { ...candidate, ...patch } : candidate) }, patch.enabled === undefined ? "continuous" : undefined);
     body = (
       <>
         <MicFrequencyGraph
@@ -3746,7 +3756,7 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
   preferredMonitorLabel: string;
   activeMonitorLabel: string;
   onRefresh: () => void | Promise<void>;
-  onChange: (patch: Partial<SoundLibrary["settings"]>) => void;
+  onChange: (patch: Partial<SoundLibrary["settings"]>, save?: "continuous") => void;
 }) {
   const settings = library.settings;
   const direct = isDirectMic(settings) && windowsRoute;
@@ -3841,12 +3851,12 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
         )}
         <DeviceVolume source="Mic" destination={volumeDestination} value={settings.micVirtualVolume} muted={settings.micVirtualMuted}
           onToggleMute={() => onChange({ micVirtualMuted: !settings.micVirtualMuted })} disabled={!settings.micPassthrough}
-          onChange={(micVirtualVolume) => onChange({ micVirtualVolume, micVirtualMuted: false })} />
+          onChange={(micVirtualVolume) => onChange({ micVirtualVolume, micVirtualMuted: false }, "continuous")} />
         <DeviceSwitch icon={<AudioLines size={16} />} label={`Send soundboard to ${sendTo}`}
           checked={settings.soundboardToVirtualMic} onChange={(soundboardToVirtualMic) => onChange({ soundboardToVirtualMic })} />
         <DeviceVolume source="Soundboard" destination={volumeDestination} value={settings.soundboardVirtualVolume} muted={settings.soundboardVirtualMuted}
           onToggleMute={() => onChange({ soundboardVirtualMuted: !settings.soundboardVirtualMuted })} disabled={!settings.soundboardToVirtualMic}
-          onChange={(soundboardVirtualVolume) => onChange({ soundboardVirtualVolume, soundboardVirtualMuted: false })} />
+          onChange={(soundboardVirtualVolume) => onChange({ soundboardVirtualVolume, soundboardVirtualMuted: false }, "continuous")} />
       </SettingsCard>
 
       <SettingsCard title={direct ? "Voice processing" : "Microphone"}>
@@ -3917,12 +3927,12 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
           checked={settings.monitorToHeadphones} onChange={(monitorToHeadphones) => onChange({ monitorToHeadphones })} />
         <DeviceVolume source="Soundboard" destination="in headphones" value={settings.soundboardMonitorVolume} muted={settings.soundboardMonitorMuted}
           onToggleMute={() => onChange({ soundboardMonitorMuted: !settings.soundboardMonitorMuted })} disabled={!settings.monitorToHeadphones}
-          onChange={(soundboardMonitorVolume) => onChange({ soundboardMonitorVolume, soundboardMonitorMuted: false })} />
+          onChange={(soundboardMonitorVolume) => onChange({ soundboardMonitorVolume, soundboardMonitorMuted: false }, "continuous")} />
         <DeviceSwitch icon={<Ear size={16} />} label="Hear microphone in headphones"
           checked={settings.monitorMicToHeadphones} onChange={(monitorMicToHeadphones) => onChange({ monitorMicToHeadphones })} />
         <DeviceVolume source="Mic" destination="in headphones" value={settings.micMonitorVolume} muted={settings.micMonitorMuted}
           onToggleMute={() => onChange({ micMonitorMuted: !settings.micMonitorMuted })} disabled={!settings.monitorMicToHeadphones}
-          onChange={(micMonitorVolume) => onChange({ micMonitorVolume, micMonitorMuted: false })} />
+          onChange={(micMonitorVolume) => onChange({ micMonitorVolume, micMonitorMuted: false }, "continuous")} />
       </SettingsCard>
     </div>
   );
