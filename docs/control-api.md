@@ -183,7 +183,7 @@ While SoundDeck captures a hotkey, commands that change state return `busy` exce
 ### Results and timeouts
 
 - `sound.play` and `sound.press` confirm the trigger action once audio routing settles. A successful result can arrive while audio is still playing. With no enabled output route, the result is `unavailable`. Other playback and board commands acknowledge dispatch.
-- The renderer applies setting and volume changes one at a time in receipt order. Success confirms the applied values and normally waits for routing to settle. Changes queue a background save and can share one write. A reply can arrive before the file reaches disk. Routing includes device refreshes and retries for preferred devices.
+- The renderer processes setting and volume commands one at a time in receipt order. A successful HTTP or WebSocket reply confirms the values applied in memory. Any change has been queued for saving. An unchanged value needs no new write. Replies normally wait for routing, including device refreshes and retries for preferred devices.
 - The renderer must receive play, press, setting, and volume commands within **5 seconds**. Late commands return `unavailable` without taking effect.
 
 App commands also have a **60-second deadline** from dispatch, including queue time. At the deadline SoundDeck requests cancellation and waits for the renderer to confirm the outcome. A renderer reset or loss fails pending requests.
@@ -195,7 +195,15 @@ App commands also have a **60-second deadline** from dispatch, including queue t
 | Setting or volume change cancelled before application | `unavailable`. Disconnecting cancels queued changes for that client. |
 | Change applied but routing still pending at deadline | Success with the applied values. Routing may finish later. |
 
-Disconnecting leaves active Tap sounds playing and releases held sounds. Applied changes stay queued for saving even after a disconnect. A failed background write is retried once. If the retry fails, the app shows a warning and retains the current values in memory.
+Disconnecting leaves active Tap sounds playing and releases held sounds. Applied changes stay queued even if the client disconnects.
+
+### When settings and volumes reach disk
+
+A reply can arrive before the disk write finishes. SoundDeck writes snapshots in order and can combine several changes into a single write of the latest state. For example, two successful volume adjustments can produce one write containing the final level.
+
+If a background write fails, SoundDeck retries once unless a newer edit has already superseded it. A failed retry shows a warning in the app. The current values stay in memory and the earlier reply still stands.
+
+On normal quit, SoundDeck flushes pending edits and waits for the save queue to finish. A crash, forced termination or write failure can leave the file behind the last acknowledged change.
 
 ### Library and sound lookup
 
@@ -247,7 +255,7 @@ Two settings accept only `setting.set` or HTTP `POST /v1/settings/{key}` with `{
 
 `volume.adjust` adds `delta` and clamps the level to 0–1. `volume.set` rejects out-of-range values. Both commands unmute the bus, even with a zero delta.
 
-Mute applies zero gain and preserves the stored level. Omit `muted` to toggle it. Changes persist and update the UI and routing just like in-app adjustments.
+Mute applies zero gain and preserves the stored level. Omit `muted` to toggle it. Changes update the UI and routing and use the same [background save](#when-settings-and-volumes-reach-disk) as in-app adjustments.
 
 ```jsonl
 {"type":"command","id":"c8","command":"setting.toggle","args":{"key":"micPassthrough"}}
