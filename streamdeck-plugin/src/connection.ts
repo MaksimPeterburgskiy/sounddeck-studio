@@ -104,10 +104,15 @@ export class Connection {
 
   private schedule(generation: number): void {
     if (!this.running || generation !== this.generation || this.reconnectTimer) return;
+    // Spread simultaneous reconnects, including at the cap. Only jitter the
+    // timer, so the exponential sequence still resets on a successful welcome.
+    const lower = Math.max(this.retryMin, this.retryDelay * 0.8);
+    const upper = Math.min(this.retryMax, this.retryDelay * 1.2);
+    const delay = Math.round(lower + Math.random() * (upper - lower));
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       void this.connect(generation);
-    }, this.retryDelay);
+    }, delay);
     this.reconnectTimer.unref?.();
     this.retryDelay = Math.min(this.retryDelay * 2, this.retryMax);
   }

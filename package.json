@@ -204,6 +204,9 @@
     "ws": "^8.23.4"
   },
   "devDependencies": {
+    "@fontsource-variable/unbounded": "^5.3.1",
+    "@fontsource/chakra-petch": "^5.3.1",
+    "@fontsource/ibm-plex-mono": "^5.3.2",
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
