@@ -1293,6 +1293,38 @@ describe("AudioEngine long clips", () => {
     await engine.dispose();
   });
 
+  it("decodes the whole clip when opening it for streaming gets stuck", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    openDecoder.mockReturnValue(new Promise(() => undefined));
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    await engine.configure(playbackSettings, "");
+    vi.useFakeTimers();
+    const play = engine.play(long());
+    await vi.advanceTimersByTimeAsync(10_000);
+    vi.useRealTimers();
+    expect(await play).toEqual(expect.any(String));
+    expect(window.sounddeck.readMedia).toHaveBeenCalledTimes(1);
+    await engine.dispose();
+  });
+
+  it("decodes the whole clip once and keeps playing on every output when streaming fails partway", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    openDecoder.mockImplementation(async () => ({
+      async *chunks(_region: ClipRegion, rate: number) {
+        yield { buffer: {} as AudioBuffer, frames: rate };
+        throw new Error("damaged");
+      }
+    }) as unknown as ClipDecoder);
+    const engine = new AudioEngine(dualRouteSettings, vi.fn());
+    await engine.configure(dualRouteSettings, "cable");
+    const sound = long({ outputTarget: "both", trimEndSec: 5 });
+    await engine.play(sound);
+    await vi.waitFor(() => expect(monitorContext().bufferSources.length + virtualContext().bufferSources.length).toBe(4));
+    expect(window.sounddeck.readMedia).toHaveBeenCalledTimes(1);
+    expect(engine.isPlaying(sound.id)).toBe(true);
+    await engine.dispose();
+  });
+
   it("uses the decoded clip when there already is one", async () => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     await engine.configure(playbackSettings, "");

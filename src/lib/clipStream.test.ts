@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ClipChunk, ClipDecoder } from "./clipDecoder";
+import type { ClipChunk, ClipDecoder, ClipRegion } from "./clipDecoder";
 import { ClipStreamNode } from "./clipStream";
 import { FakeAudioContext, deferred } from "./testing/webAudioFakes";
 
@@ -29,19 +29,21 @@ let context: FakeAudioContext;
 const settle = () => new Promise((resolve) => setTimeout(resolve));
 const starts = () => context.bufferSources.map((source) => source.start.mock.calls[0] as [number, number, number]);
 
-async function open(decoder: ClipDecoder, onError = vi.fn()) {
-  const node = await ClipStreamNode.create(context as unknown as AudioContext, decoder, region, onError);
+async function open(decoder: ClipDecoder, recover = vi.fn(async (): Promise<AudioBuffer> => { throw new Error("unreadable"); }), over: ClipRegion = region) {
+  const node = await ClipStreamNode.create(context as unknown as AudioContext, decoder, over, recover);
   node.onended = vi.fn();
   return node;
 }
 
 /** Move the clock to the end of the next `count` sources and let them finish. */
-async function finish(sources: typeof context.bufferSources) {
+const finish = (sources: typeof context.bufferSources) => finishWith(settle, sources);
+
+async function finishWith(wait: () => Promise<unknown>, sources: typeof context.bufferSources) {
   for (const source of sources) {
     const [time, , duration] = source.start.mock.calls[0] as [number, number, number];
     context.currentTime = time + duration / source.playbackRate.value;
     source.onended?.();
-    await settle();
+    await wait();
   }
 }
 
@@ -55,18 +57,18 @@ afterEach(() => {
 
 describe("ClipStreamNode", () => {
   it("plays pieces end to end while building up a few seconds of lead", async () => {
-    const { decoder, state } = decoderOf(120);
+    const { decoder, state } = decoderOf(200);
     const node = await open(decoder);
     const begin = node.start();
     await settle();
 
     // A few pieces at first, so other clips that are playing keep the processor.
     expect(state.decoded).toBeLessThan(8);
-    await finish(context.bufferSources.slice(0, 4));
-    await finish(context.bufferSources.slice(4, 8));
-    const ahead = state.decoded - 8;
-    expect(ahead).toBeGreaterThan(18);
-    expect(ahead).toBeLessThan(25);
+    let played = 0;
+    for (; played < 45; played += 1) await finish(context.bufferSources.slice(played, played + 1));
+    const ahead = state.decoded - played;
+    expect(ahead).toBeGreaterThan(38);
+    expect(ahead).toBeLessThan(45);
     starts().forEach(([time, offset, duration], index) => {
       expect(time).toBeCloseTo(begin + index / 2, 9);
       expect(offset).toBe(0);
@@ -76,7 +78,7 @@ describe("ClipStreamNode", () => {
     });
 
     const before = state.decoded;
-    await finish(context.bufferSources.slice(8, 12));
+    await finish(context.bufferSources.slice(played, played + 4));
     expect(state.decoded).toBe(before + 4);
     node.stop();
   });
@@ -117,16 +119,55 @@ describe("ClipStreamNode", () => {
     node.stop();
   });
 
-  it("plays what it decoded and reports the error when decoding fails partway", async () => {
-    const failure = new Error("damaged");
-    const onError = vi.fn();
-    const node = await open(decoderOf(4, (index) => { if (index === 2) throw failure; }).decoder, onError);
+  const decoded = { duration: 60 } as AudioBuffer;
+  const failing = (index: number) => { if (index === 2) throw new Error("damaged"); };
+
+  it("carries on from the same frame in the completely decoded clip when streaming fails", async () => {
+    const recover = vi.fn(async () => decoded);
+    const node = await open(decoderOf(120, failing).decoder, recover, { startSec: 10, endSec: 50, loop: false });
+    const begin = node.start();
+    await settle();
+    await finish(context.bufferSources.slice(0, 1));
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(context.bufferSources).toHaveLength(3);
+    const [time, offset, duration] = starts()[2];
+    expect(context.bufferSources[2].buffer).toBe(decoded);
+    expect([time - begin, offset, duration]).toEqual([expect.closeTo(1, 9), expect.closeTo(11, 9), expect.closeTo(39, 6)]);
+    await finish(context.bufferSources.slice(1));
+    expect(node.onended).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps looping after streaming fails", async () => {
+    const node = await open(decoderOf(120, failing).decoder, vi.fn(async () => decoded), { startSec: 10, endSec: 25, loop: true });
+    const begin = node.start();
+    await settle();
+    await finish(context.bufferSources.slice(0, 2));
+    const [, , rest, again] = starts();
+    expect(rest.slice(0, 2)).toEqual([expect.closeTo(begin + 1, 9), expect.closeTo(11, 9)]);
+    expect(again).toEqual([expect.closeTo(begin + 15, 9), 10, expect.closeTo(15, 6)]);
+    node.stop();
+  });
+
+  it("treats decoding that gets stuck as failed", async () => {
+    vi.useFakeTimers();
+    const recover = vi.fn(async () => decoded);
+    const node = await open(decoderOf(120, (index) => index === 2 ? new Promise<void>(() => undefined) : undefined).decoder, recover);
+    node.start();
+    await finishWith(() => vi.advanceTimersByTimeAsync(0), context.bufferSources.slice(0, 1));
+    expect(recover).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(context.bufferSources.at(-1)!.buffer).toBe(decoded);
+    node.stop();
+  });
+
+  it("plays what it has when the clip can't be decoded at all any more", async () => {
+    const node = await open(decoderOf(120, failing).decoder);
     node.start();
     await settle();
-    expect(onError).toHaveBeenCalledWith(failure);
-    expect(context.bufferSources).toHaveLength(2);
     expect(node.onended).not.toHaveBeenCalled();
     await finish(context.bufferSources.slice());
+    expect(context.bufferSources).toHaveLength(2);
     expect(node.onended).toHaveBeenCalledTimes(1);
   });
 

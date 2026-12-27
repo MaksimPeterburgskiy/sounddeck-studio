@@ -1,9 +1,12 @@
 import type { ClipChunk, ClipDecoder, ClipRegion } from "./clipDecoder";
 
-/** Audio scheduled ahead of playback, so a busy window doesn't interrupt the clip. */
-const AHEAD_SEC = 10;
+/** Audio scheduled ahead of playback. Long enough to decode a whole clip if streaming it fails. */
+const AHEAD_SEC = 20;
 /** Chunks decoded in one go. Building up the lead gradually leaves the processor to what is already playing. */
-const FILL_CHUNKS = 4;
+const FILL_CHUNKS = 2;
+/** Give up on streaming when the next chunk, or opening the clip, takes this long. */
+const STALLED_MS = 3000;
+const OPEN_STALLED_MS = 10_000;
 /** Clips whose file index stays in memory, so playing them again starts sooner. */
 const OPEN_CLIPS = 4;
 const SPEED_FADE_SEC = 0.02;
@@ -13,6 +16,9 @@ interface ScheduledChunk extends ClipChunk {
   /** Frames of the clip played before this chunk, counting every pass of a loop. */
   position: number;
 }
+
+/** Provides the completely decoded clip after streaming it failed. */
+type Recover = (error: unknown) => Promise<AudioBuffer>;
 
 /** Chunks playing back to back at one speed: `position` is heard at `time`. */
 interface Run {
@@ -38,21 +44,23 @@ export class ClipStreamNode {
   private filling = false;
   private complete = false;
   private stopped = false;
+  private recovering = false;
 
   /** Resolves once the beginning is decoded, so `start()` is heard immediately. */
-  static async create(context: AudioContext, decoder: ClipDecoder, region: ClipRegion, onError: (error: unknown) => void) {
+  static async create(context: AudioContext, decoder: ClipDecoder, region: ClipRegion, recover: Recover) {
     const decoding = decoder.chunks(region, context.sampleRate);
     const first = await decoding.next();
     if (first.done) throw new Error("This clip has no audio.");
-    const node = new ClipStreamNode(context, decoding, onError);
+    const node = new ClipStreamNode(context, decoding, region, recover);
     node.add(first.value);
     return node;
   }
 
   private constructor(
     readonly context: AudioContext,
-    private readonly decoding: AsyncGenerator<ClipChunk, void>,
-    private readonly onError: (error: unknown) => void
+    private decoding: AsyncGenerator<ClipChunk, void>,
+    private readonly region: ClipRegion,
+    private readonly recover: Recover
   ) {
     this.output = context.createGain();
   }
@@ -169,7 +177,7 @@ export class ClipStreamNode {
       else if (!run.sources.size) run.gain.disconnect();
     };
     // A sliver short, so rounding can't play the next chunk's first frame twice.
-    source.start(this.timeOf(chunk.position + skip, run), skip / sampleRate, (chunk.frames - skip - 1e-4) / sampleRate);
+    source.start(this.timeOf(chunk.position + skip, run), (chunk.offsetSec ?? 0) + skip / sampleRate, (chunk.frames - skip - 1e-4) / sampleRate);
     run.sources.add(source);
   }
 
@@ -190,7 +198,7 @@ export class ClipStreamNode {
     this.filling = true;
     try {
       for (let count = 0; count < FILL_CHUNKS && this.timeOf(this.decodedTo, this.run) < this.context.currentTime + AHEAD_SEC; count += 1) {
-        const { value, done } = await this.decoding.next();
+        const { value, done } = await this.nextChunk();
         if (this.stopped) return;
         if (done) {
           this.complete = true;
@@ -199,16 +207,46 @@ export class ClipStreamNode {
         }
         this.add(value);
       }
-    } catch (error) {
+    } catch {
       if (this.stopped) return;
-      // Finish what was decoded instead of cutting it off.
+      // The clip can't be decoded at all any more. Finish what was scheduled instead of cutting it off.
       this.complete = true;
-      this.onError(error);
       this.finishIfPlayed();
     } finally {
       this.filling = false;
     }
   }
+
+  /** The next chunk, switching to the completely decoded clip if streaming fails or gets stuck. */
+  private async nextChunk() {
+    try {
+      return await withDeadline(this.decoding.next(), STALLED_MS);
+    } catch (error) {
+      if (this.stopped || this.recovering) throw error;
+      this.recovering = true;
+      void this.decoding.return().catch(() => undefined);
+      this.decoding = restOf(await this.recover(error), this.region, this.context.sampleRate, this.decodedTo);
+      return this.decoding.next();
+    }
+  }
+}
+
+/** Everything after the first `position` frames, straight from the completely decoded clip. */
+async function* restOf(buffer: AudioBuffer, region: ClipRegion, rate: number, position: number): AsyncGenerator<ClipChunk, void> {
+  const start = Math.round(region.startSec * rate);
+  const length = Math.round(Math.min(region.endSec, buffer.duration) * rate) - start;
+  if (length <= 0) return;
+  if (region.loop) position %= length;
+  if (position < length) yield { buffer, offsetSec: (start + position) / rate, frames: length - position };
+  while (region.loop) yield { buffer, offsetSec: start / rate, frames: length };
+}
+
+function withDeadline<T>(work: Promise<T>, ms: number) {
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error("Decoding this clip got stuck.")), ms);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
 
 /** One clip playing on one or more outputs. */
@@ -228,9 +266,19 @@ export class ClipStream {
 export class ClipStreams {
   private readonly decoders = new Map<string, Promise<ClipDecoder>>();
 
-  async open(mediaPath: string, duration: number, region: ClipRegion, contexts: AudioContext[], onError: (error: unknown) => void) {
-    const decoder = await this.decoder(mediaPath);
-    const opened = await Promise.allSettled(contexts.map((context) => ClipStreamNode.create(context, decoder, region, onError)));
+  async open(mediaPath: string, duration: number, region: ClipRegion, contexts: AudioContext[], recover: Recover) {
+    const opening = this.create(mediaPath, duration, region, contexts, recover);
+    try {
+      return await withDeadline(opening, OPEN_STALLED_MS);
+    } catch (error) {
+      void opening.then((stream) => stream.dispose(), () => undefined);
+      throw error;
+    }
+  }
+
+  private async create(mediaPath: string, duration: number, region: ClipRegion, contexts: AudioContext[], recover: Recover) {
+    const decoder = await this.decoder(mediaPath, duration);
+    const opened = await Promise.allSettled(contexts.map((context) => ClipStreamNode.create(context, decoder, region, recover)));
     const nodes = new Map<AudioContext, ClipStreamNode>();
     opened.forEach((result, index) => {
       if (result.status === "fulfilled") nodes.set(contexts[index], result.value);
@@ -248,9 +296,9 @@ export class ClipStreams {
     this.decoders.delete(mediaPath);
   }
 
-  private decoder(mediaPath: string) {
+  private decoder(mediaPath: string, duration: number) {
     // Loaded on demand: most libraries never play a clip long enough to need it.
-    const decoder = this.decoders.get(mediaPath) ?? import("./clipDecoder").then(({ ClipDecoder }) => ClipDecoder.open(mediaPath));
+    const decoder = this.decoders.get(mediaPath) ?? import("./clipDecoder").then(({ ClipDecoder }) => ClipDecoder.open(mediaPath, duration));
     this.decoders.delete(mediaPath);
     this.decoders.set(mediaPath, decoder);
     for (const oldest of this.decoders.keys()) {

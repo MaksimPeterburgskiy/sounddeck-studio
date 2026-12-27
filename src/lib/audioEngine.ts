@@ -312,8 +312,13 @@ export class AudioEngine {
         this.unstreamable.add(mediaPath);
         this.streams.forget(mediaPath);
       };
+      let decoded: Promise<AudioBuffer> | undefined;
+      const recover = (error: unknown) => {
+        if (!decoded) failed(error);
+        return decoded ??= this.preload(sound);
+      };
       try {
-        return await this.streams.open(mediaPath, duration, { startSec: trimStart, endSec: trimEnd, loop: sound.loop }, contexts, failed);
+        return await this.streams.open(mediaPath, duration, { startSec: trimStart, endSec: trimEnd, loop: sound.loop }, contexts, recover);
       } catch (error) {
         failed(error);
       }
