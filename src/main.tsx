@@ -2454,6 +2454,11 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
     if (updateTime && timeRef.current) timeRef.current.textContent = `${(position - start).toFixed(2)}s`;
   }, [start, end, duration]);
 
+  function onPreviewStarted(decoded?: AudioBuffer) {
+    // A retry can recover a failed waveform load.
+    if (decoded && !buffer) setBuffer(decoded);
+  }
+
   function onPreviewFailed() {
     setPreviewState("stopped");
     setPreviewError(true);
@@ -2464,9 +2469,14 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
     const current = previewState === "playing" && engine?.isPreviewing() ? engine.getPreviewPosition() : null;
     setPlayhead(current ?? playheadSec.current);
     if (previewState !== "playing" || !engine) return;
-    if (playheadSec.current >= endThreshold) setPlayhead(start);
+    // Edits and scrubs can reach the end. Only Play and Restart should rewind.
+    if (playheadSec.current >= endThreshold && playheadSec.current > start) {
+      engine.previewPause();
+      setPreviewState("stopped");
+      return;
+    }
     setPreviewError(false);
-    engine.previewPlay(sound, playheadSec.current, rate).catch(onPreviewFailed);
+    engine.previewPlay(sound, playheadSec.current, rate).then(onPreviewStarted, onPreviewFailed);
     let frame = 0;
     // Long clips can take many frames to advance a pixel. Refresh the clock at
     // 10 Hz and only draw extra frames when the marker has visibly moved.
@@ -2490,6 +2500,11 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
     return () => cancelAnimationFrame(frame);
   }, [previewState, engine, start, endThreshold, duration, rate, setPlayhead]);
 
+  function playPreview() {
+    if (playheadSec.current >= endThreshold) setPlayhead(start);
+    setPreviewState("playing");
+  }
+
   function pausePreview() {
     if (!engine) return;
     engine.previewPause();
@@ -2501,7 +2516,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
   function restartPreview() {
     if (!engine || !duration) return;
     setPlayhead(start);
-    if (previewState === "playing") engine.previewRestart(sound, rate).catch(onPreviewFailed);
+    if (previewState === "playing") engine.previewRestart(sound, rate).then(onPreviewStarted, onPreviewFailed);
     else setPreviewState("playing");
   }
 
@@ -2555,8 +2570,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", up);
       if (upEvent.type === "pointerup") move(upEvent);
-      // Finish at the trim boundary instead of replaying the selection on release.
-      if (resume) setPreviewState(playheadSec.current >= endThreshold ? "stopped" : "playing");
+      if (resume) setPreviewState("playing");
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
@@ -2639,8 +2653,8 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
           <span className="clipTitle">{sound.title}</span>
           <button onClick={onClose} aria-label="Close clip editor"><X size={16} /></button>
         </header>
-        {loadError && <p className="clipError">Couldn't load this clip.</p>}
-        {!loadError && previewError && <p className="clipError" role="alert">Couldn't start the preview.</p>}
+        {loadError && !buffer && !previewError && <p className="clipError">Couldn't load this clip.</p>}
+        {previewError && <p className="clipError" role="alert">Couldn't start the preview.</p>}
         <div className={`clipTrack${buffer ? "" : " loading"}`} ref={trackRef} onPointerDown={scrub}>
           <div className="clipWave">
             {(peaks.length ? peaks : Array.from({ length: 120 }, () => 0.2)).map((peak, index, all) => {
@@ -2663,7 +2677,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
         </div>
         <LiveEffectsEditor effects={sound.effects} onChange={(effects) => onChange({ effects })} />
         <div className="clipActions">
-          <button className="clipPreview" onClick={previewState === "playing" ? pausePreview : () => setPreviewState("playing")} disabled={!engine || !duration}>
+          <button className="clipPreview" onClick={previewState === "playing" ? pausePreview : playPreview} disabled={!engine || !duration}>
             {previewState === "playing" ? <Pause size={15} /> : <Play size={15} />}{previewState === "playing" ? "Pause" : previewState === "paused" ? "Resume" : "Play"}
           </button>
           <button onClick={restartPreview} disabled={!duration}><RotateCcw size={15} /> Restart</button>

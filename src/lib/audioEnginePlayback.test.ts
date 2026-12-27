@@ -1210,6 +1210,22 @@ describe("AudioEngine preview lifecycle", () => {
     await engine.dispose();
   });
 
+  it("starts with edits made to the preview while it loads", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const sound = makeSound({ volume: 1 });
+    const pending = engine.previewPlay(sound, 0, 1);
+    engine.setSoundEffects(sound.id, normalizeSoundEffects({ pitchEnabled: true, pitchSemitones: 12 }));
+    engine.setSoundVolume(sound.id, 0.4);
+    engine.setSoundEffects("other", undefined);
+    await pending;
+
+    const monitor = monitorContext();
+    expect(monitor.bufferSources[0].detune.value).toBe(1200);
+    expect(monitor.gains.find((gain) => gain.connections.includes(monitor.gains[1]))?.gain.value).toBe(0.4);
+    expect(sound.volume).toBe(1);
+    await engine.dispose();
+  });
+
   it.each(["decode", "resume"])("clears a failed %s and allows a preview retry", async (stage) => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     const failure = new Error(stage);
