@@ -939,7 +939,7 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
 .volumeRow { display: grid; grid-template-columns: minmax(0, 1fr) 62px auto; align-items: center; gap: 8px; }
 .volumeRowWithMute { grid-template-columns: auto minmax(0, 1fr) 62px auto; }
 .volumeRowWithMute button[aria-pressed="true"] { color: var(--accent); }
-.volumeRow input[type="number"] {
+.volumeRow input[type="number"], .fadeDuration input {
   width: 62px;
   min-height: 32px;
   padding: 4px 8px;
@@ -951,7 +951,7 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
   font-family: var(--font-mono);
   font-size: 12.5px;
 }
-.volumeRow input[type="number"]:focus { border-color: var(--accent); outline: none; }
+.volumeRow input[type="number"]:focus, .fadeDuration input:focus { border-color: var(--accent); outline: none; }
 .volumeRow .volumeUnit { color: var(--text-faint); font-family: var(--font-mono); font-size: 11.5px; }
 
 /* ---------- playhead ---------- */
@@ -1824,6 +1824,17 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
   width: 240px;
 }
 .settingsSlider output { color: var(--text-dim); font-family: var(--font-mono); font-size: 12px; text-align: right; }
+#sound-defaults .settingsRow { padding-block: 11px; }
+#sound-defaults .settingsRowControl { gap: 16px; }
+#sound-defaults .settingsSelect, #sound-defaults .volumeRow { width: 236px; }
+#sound-defaults .volumeUnit, .fadeDuration span {
+  width: 16px;
+  color: var(--text-dim);
+  font: 12px var(--font-mono);
+}
+.fadeDuration { display: flex; align-items: center; gap: 8px; }
+.fadeDuration input { width: 96px; min-height: 36px; border-radius: 8px; }
+
 .settingsRowControl .volumeRow { width: 260px; }
 .settingsRowControl .volumeRow input[type="number"] { min-height: 36px; border-radius: 8px; }
 .settingsRowControl .hotkeyCapture { width: 220px; }

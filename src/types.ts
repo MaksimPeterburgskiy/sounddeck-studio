@@ -147,6 +147,10 @@ export interface SoundSlot {
   updatedAt: string;
 }
 
+export type SoundDefaults = Pick<SoundSlot,
+  "volume" | "fadeInMs" | "fadeOutMs" | "outputTarget" | "triggerMode" | "retriggerMode" | "loop" | "soloPlay"
+>;
+
 export interface SoundBoard {
   id: string;
   name: string;
@@ -273,8 +277,8 @@ export interface AudioSettings {
   /** Master switch for global hotkeys; when off only the toggle hotkey stays live. */
   hotkeysEnabled: boolean;
   toggleHotkeysHotkey: string;
-  /** Retrigger behaviour assigned to newly imported or recorded sounds. */
-  defaultRetriggerMode: RetriggerMode;
+  /** Playback settings assigned to newly imported or recorded sounds. */
+  soundDefaults: SoundDefaults;
 }
 
 export interface SoundLibrary {

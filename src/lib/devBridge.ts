@@ -1,3 +1,4 @@
+import { DEFAULT_SOUND_SETTINGS } from "./model";
 import { NOISE_SUPPRESSION_UNLIMITED_DB } from "./noiseSuppressionModels";
 import { CONTROL_DEFAULT_PORT } from "./controlProtocol";
 import type { HotkeyBinding, MediaImportResult, SoundLibrary, UpdateChannel } from "../types";
@@ -47,7 +48,7 @@ export function installDevBridge() {
           cycleBoardsHotkey: "",
           hotkeysEnabled: true,
           toggleHotkeysHotkey: "",
-          defaultRetriggerMode: "stop"
+          soundDefaults: { ...DEFAULT_SOUND_SETTINGS }
         },
         boards: [{ id: "board-default", name: "Main Board", color: "#1db7a6", icon: "zap", createdAt, updatedAt: createdAt, sounds: [] }]
       };

@@ -1,4 +1,4 @@
-import type { MediaImportResult, OutputTarget, RetriggerMode, SoundBoard, SoundEffects, SoundLibrary, SoundSlot } from "../types";
+import type { MediaImportResult, RetriggerMode, SoundBoard, SoundDefaults, SoundEffects, SoundLibrary, SoundSlot } from "../types";
 import { normalizeMonitorDeviceId, normalizeSelectableDeviceId } from "./devices";
 import { normalizeAccelerator } from "./hotkeys";
 import { defaultMicChain, normalizeMicChain } from "./micFilters";
@@ -12,6 +12,17 @@ export function nextBoard(library: Pick<SoundLibrary, "boards" | "activeBoardId"
 
 const palette = ["#1db7a6", "#ffcf5c", "#ff6b6b", "#8f7cff", "#4ba3ff", "#74d66b", "#ef7bd5", "#f6903d"];
 const icons = ["zap", "radio", "music", "mic", "laugh", "siren", "sparkles", "gamepad"];
+export const DEFAULT_SOUND_SETTINGS: SoundDefaults = {
+  volume: 1,
+  fadeInMs: 0,
+  fadeOutMs: 0,
+  outputTarget: "both",
+  triggerMode: "tap",
+  retriggerMode: "stop",
+  loop: false,
+  soloPlay: true
+};
+
 const defaultSettings: SoundLibrary["settings"] = {
   micPassthrough: false,
   micPassthroughAlwaysOn: false,
@@ -44,17 +55,7 @@ const defaultSettings: SoundLibrary["settings"] = {
   cycleBoardsHotkey: "",
   hotkeysEnabled: true,
   toggleHotkeysHotkey: "",
-  defaultRetriggerMode: "stop"
-};
-const defaultSoundOptions: Pick<SoundSlot, "fadeInMs" | "fadeOutMs" | "loop" | "soloPlay" | "retriggerMode" | "triggerMode" | "hotkey" | "outputTarget"> = {
-  fadeInMs: 0,
-  fadeOutMs: 0,
-  loop: false,
-  soloPlay: true,
-  retriggerMode: "restart",
-  triggerMode: "tap",
-  hotkey: "",
-  outputTarget: "both"
+  soundDefaults: DEFAULT_SOUND_SETTINGS
 };
 const defaultEffects: SoundEffects = {
   pitchEnabled: false,
@@ -100,12 +101,8 @@ export const RETRIGGER_MODES: { value: RetriggerMode; label: string }[] = [
   { value: "stop", label: "Stop" }
 ];
 
-export function normalizeRetriggerMode(value: unknown, fallback: RetriggerMode = defaultSettings.defaultRetriggerMode): RetriggerMode {
+export function normalizeRetriggerMode(value: unknown, fallback: RetriggerMode = DEFAULT_SOUND_SETTINGS.retriggerMode): RetriggerMode {
   return RETRIGGER_MODES.some((mode) => mode.value === value) ? (value as RetriggerMode) : fallback;
-}
-
-export function retriggerModeLabel(value: RetriggerMode) {
-  return RETRIGGER_MODES.find((mode) => mode.value === value)?.label ?? value;
 }
 
 function numberIn(value: unknown, fallback: number, min: number, max: number) {
@@ -192,7 +189,38 @@ export function makeBoard(index: number): SoundBoard {
   };
 }
 
-export function soundFromImport(result: MediaImportResult, index: number, outputTarget: OutputTarget, retriggerMode: RetriggerMode = defaultSettings.defaultRetriggerMode): SoundSlot | null {
+function normalizeSoundDefaults(value: Partial<SoundDefaults>): SoundDefaults {
+  const defaults = DEFAULT_SOUND_SETTINGS;
+  return {
+    volume: numberIn(value.volume, defaults.volume, 0, 1),
+    fadeInMs: numberIn(value.fadeInMs, defaults.fadeInMs, 0, Number.MAX_SAFE_INTEGER),
+    fadeOutMs: numberIn(value.fadeOutMs, defaults.fadeOutMs, 0, Number.MAX_SAFE_INTEGER),
+    outputTarget: value.outputTarget === "monitor" || value.outputTarget === "virtual" ? value.outputTarget : defaults.outputTarget,
+    triggerMode: value.triggerMode === "hold" ? "hold" : defaults.triggerMode,
+    retriggerMode: normalizeRetriggerMode(value.retriggerMode),
+    loop: boolOr(value.loop, defaults.loop),
+    soloPlay: boolOr(value.soloPlay, defaults.soloPlay)
+  };
+}
+
+/** Copy one playback setting across boards, keeping unrelated sound edits intact. */
+export function applySoundDefault(library: SoundLibrary, key: keyof SoundDefaults): SoundLibrary {
+  const value = library.settings.soundDefaults[key];
+  const updatedAt = now();
+  return {
+    ...library,
+    boards: library.boards.map((board) => {
+      if (board.sounds.every((sound) => sound[key] === value)) return board;
+      return {
+        ...board,
+        updatedAt,
+        sounds: board.sounds.map((sound) => sound[key] === value ? sound : { ...sound, [key]: value, updatedAt })
+      };
+    })
+  };
+}
+
+export function soundFromImport(result: MediaImportResult, index: number, defaults: SoundDefaults = DEFAULT_SOUND_SETTINGS): SoundSlot | null {
   if (!result.ok || !result.id || !result.mediaPath || !result.storedName || !result.mime || !result.ext || !result.size) return null;
   const timestamp = now();
   return {
@@ -205,15 +233,8 @@ export function soundFromImport(result: MediaImportResult, index: number, output
     size: result.size,
     color: palette[index % palette.length],
     icon: icons[index % icons.length],
-    volume: 1,
-    fadeInMs: 0,
-    fadeOutMs: 0,
-    loop: false,
-    soloPlay: true,
-    retriggerMode: normalizeRetriggerMode(retriggerMode),
-    triggerMode: "tap",
+    ...defaults,
     hotkey: "",
-    outputTarget,
     effects: getDefaultSoundEffects(),
     createdAt: timestamp,
     updatedAt: timestamp
@@ -223,9 +244,9 @@ export function soundFromImport(result: MediaImportResult, index: number, output
 export function normalizeLibrary(library: SoundLibrary): SoundLibrary {
   const boards = library.boards?.length ? library.boards : [makeBoard(1)];
   const activeBoardId = boards.some((board) => board.id === library.activeBoardId) ? library.activeBoardId : boards[0].id;
-  type LegacySettings = Partial<SoundLibrary["settings"]> & { micVolume?: number; soundboardVolume?: number; monitorVolume?: number };
+  type LegacySettings = Partial<SoundLibrary["settings"]> & { defaultRetriggerMode?: RetriggerMode; micVolume?: number; soundboardVolume?: number; monitorVolume?: number };
   const incomingSettings = (library.settings || {}) as LegacySettings;
-  const currentSettings = { ...incomingSettings };
+  const { defaultRetriggerMode, ...currentSettings } = incomingSettings;
   delete currentSettings.micVolume;
   delete currentSettings.soundboardVolume;
   delete currentSettings.monitorVolume;
@@ -234,6 +255,7 @@ export function normalizeLibrary(library: SoundLibrary): SoundLibrary {
   const settings = {
     ...defaultSettings,
     ...currentSettings,
+    soundDefaults: normalizeSoundDefaults(currentSettings.soundDefaults ?? { retriggerMode: defaultRetriggerMode }),
     directMicEndpointId: typeof currentSettings.directMicEndpointId === "string" ? currentSettings.directMicEndpointId : "",
     directMicReferenceId: typeof currentSettings.directMicReferenceId === "string" ? currentSettings.directMicReferenceId : "",
     micVirtualVolume: volumeOr(currentSettings.micVirtualVolume, defaultSettings.micVirtualVolume),
@@ -252,7 +274,6 @@ export function normalizeLibrary(library: SoundLibrary): SoundLibrary {
     noiseSuppressionAttenuationDb: normalizeNoiseSuppressionAttenuation(currentSettings.noiseSuppressionAttenuationDb),
     micChain: normalizeMicChain(currentSettings.micChain)
   };
-  settings.defaultRetriggerMode = normalizeRetriggerMode(settings.defaultRetriggerMode, defaultSettings.defaultRetriggerMode);
   settings.stopAllHotkey = normalizeAccelerator(settings.stopAllHotkey);
   settings.cycleBoardsHotkey = normalizeAccelerator(settings.cycleBoardsHotkey);
   settings.toggleHotkeysHotkey = normalizeAccelerator(settings.toggleHotkeysHotkey);
@@ -273,14 +294,14 @@ export function normalizeLibrary(library: SoundLibrary): SoundLibrary {
     boards: boards.map((board) => ({
       ...board,
       switchHotkey: normalizeAccelerator(board.switchHotkey ?? ""),
-      // volume 0.9 was the old import default; lift it to the new 100% default.
+      // Migrate the old 90% import volume only once. New libraries can choose 90% explicitly.
       sounds: board.sounds.map((sound) => ({
-        ...defaultSoundOptions,
+        ...DEFAULT_SOUND_SETTINGS,
         ...sound,
         hotkey: normalizeAccelerator(sound.hotkey || ""),
-        retriggerMode: normalizeRetriggerMode(sound.retriggerMode, defaultSoundOptions.retriggerMode),
+        retriggerMode: normalizeRetriggerMode(sound.retriggerMode, "restart"),
         triggerMode: sound.triggerMode === "hold" ? "hold" : "tap",
-        volume: sound.volume === 0.9 ? 1 : sound.volume,
+        volume: !currentSettings.soundDefaults && sound.volume === 0.9 ? 1 : sound.volume,
         effects: normalizeSoundEffects(sound.effects)
       }))
     }))
