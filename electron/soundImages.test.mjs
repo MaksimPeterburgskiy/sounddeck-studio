@@ -166,12 +166,12 @@ describe("sound image files", () => {
     await images.removeUnused(libraryOf(kept, kept));
     expect((await fs.readdir(root)).sort()).toEqual([path.basename(kept), `${path.basename(unused)}.unused`].sort());
 
-    await images.removeUnused(libraryOf(kept, unused));
+    await images.restoreUsed(libraryOf(kept, unused));
     expect(await fs.readFile(file)).toEqual(bytesOf("b"));
 
     await images.removeUnused(libraryOf(kept));
-    await images.removeUnused(libraryOf(kept));
-    expect(await fs.readdir(root)).toHaveLength(2);
+    await images.restoreUsed(libraryOf(kept));
+    expect(await fs.readdir(root)).toEqual(expect.arrayContaining([`${path.basename(unused)}.unused`]));
     const old = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
     await fs.utimes(`${file}.unused`, old, old);
     await images.removeUnused(libraryOf(kept));

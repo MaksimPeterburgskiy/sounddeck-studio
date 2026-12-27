@@ -1225,6 +1225,7 @@ function canShowImageFiles() {
 let removedUnusedImages = false;
 
 async function prepareImages(library) {
+  await soundImages.restoreUsed(library);
   if (!canShowImageFiles()) return soundImages.inlineLibrary(library);
   const prepared = await soundImages.migrate(library, libraryFile());
   if (!removedUnusedImages) void soundImages.removeUnused(prepared);

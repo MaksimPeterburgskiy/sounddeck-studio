@@ -169,11 +169,25 @@ function createSoundImages(root, { budgetMs = 2000 } = {}) {
     return mapLibrary(library, (sounds) => storeAll(sounds));
   }
 
+  const usedNames = (library) => new Set(library.boards.flatMap((board) => Array.isArray(board?.sounds) ? board.sounds.map((sound) => fileName(sound?.image)) : []));
+
+  // Brings back set-aside files the library uses again, such as after an older
+  // copy of library.json returns. Must finish before anything loads the images.
+  async function restoreUsed(library) {
+    if (!Array.isArray(library?.boards)) return;
+    const used = usedNames(library);
+    for (const name of await fs.readdir(root).catch(() => [])) {
+      const original = name.slice(0, -".unused".length);
+      // A locked file stays aside until the next start.
+      if (UNUSED_NAME.test(name) && used.has(original)) await fs.rename(path.join(root, name), path.join(root, original)).catch(() => {});
+    }
+  }
+
   // Sets aside files the library no longer uses and deletes them a month later,
   // so an older copy of library.json can still find its images.
   async function removeUnused(library) {
     if (!Array.isArray(library?.boards)) return;
-    const used = new Set(library.boards.flatMap((board) => Array.isArray(board?.sounds) ? board.sounds.map((sound) => fileName(sound?.image)) : []));
+    const used = usedNames(library);
     const cutoff = Date.now() - UNUSED_DAYS * 24 * 60 * 60 * 1000;
     for (const name of await fs.readdir(root).catch(() => [])) {
       const file = path.join(root, name);
@@ -183,10 +197,8 @@ function createSoundImages(root, { budgetMs = 2000 } = {}) {
           const now = new Date();
           await fs.utimes(file, now, now);
           await fs.rename(file, `${file}.unused`);
-        } else if (UNUSED_NAME.test(name)) {
-          const original = file.slice(0, -".unused".length);
-          if (used.has(path.basename(original))) await fs.rename(file, original);
-          else if ((await fs.stat(file)).mtimeMs < cutoff) await fs.unlink(file);
+        } else if (UNUSED_NAME.test(name) && !used.has(name.slice(0, -".unused".length)) && (await fs.stat(file)).mtimeMs < cutoff) {
+          await fs.unlink(file);
         }
       } catch {
         // Locked, or already gone. The next start tries again.
@@ -194,7 +206,7 @@ function createSoundImages(root, { budgetMs = 2000 } = {}) {
     }
   }
 
-  return { store, read, storeAll, inlineAll, inlineLibrary, migrate, removeUnused };
+  return { store, read, storeAll, inlineAll, inlineLibrary, migrate, restoreUsed, removeUnused };
 }
 
 module.exports = { createSoundImages };
