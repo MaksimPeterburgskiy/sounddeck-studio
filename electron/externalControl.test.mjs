@@ -611,6 +611,12 @@ describe("external control protocol and dispatch", () => {
     expect(JSON.stringify([welcome, changed])).not.toContain("file:");
     connection.send({ type: "command", id: "missing", command: "sound.image", args: { soundId: "sound-new" } });
     expect(await connection.next()).toEqual({ type: "result", id: "missing", ok: true, data: { image: null } });
+    // Picking the same picture repairs the file without changing its URL.
+    readImage.mockResolvedValue(icon);
+    bridge.imageAvailable("file:///private/missing.png");
+    expect(await connection.next()).toMatchObject({ type: "event", event: "library.changed" });
+    connection.send({ type: "command", id: "repaired", command: "sound.image", args: { soundId: "sound-new" } });
+    expect(await connection.next()).toMatchObject({ id: "repaired", data: { image: icon } });
   });
 
   it("keeps ordinary libraries whole and bounds hostile summaries well below the plugin frame limit", async () => {

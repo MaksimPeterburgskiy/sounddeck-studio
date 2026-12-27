@@ -54,7 +54,7 @@ async function mapSounds(sounds, convert) {
   return result;
 }
 
-function createSoundImages(root, { budgetMs = 2000 } = {}) {
+function createSoundImages(root, { budgetMs = 2000, onAvailable = () => {} } = {}) {
   const baseUrl = `${pathToFileURL(root).href}/`;
   const stored = new Set();
   const cache = new Map();
@@ -67,6 +67,7 @@ function createSoundImages(root, { budgetMs = 2000 } = {}) {
     // An earlier write may have been cut short, so compare instead of trusting the name.
     const existing = await fs.readFile(file).catch(() => null);
     if (!existing?.equals(bytes)) await fs.writeFile(file, bytes, { flush: true });
+    onAvailable(baseUrl + name);
     return baseUrl + name;
   }
 
@@ -133,6 +134,13 @@ function createSoundImages(root, { budgetMs = 2000 } = {}) {
   // For exports. A missing image is left out, since its URL means nothing elsewhere.
   const inlineAll = (sounds) => mapSounds(sounds, inline);
 
+  async function importAll(sounds, useFiles) {
+    // Older versions can export file URLs after a downgrade. The original
+    // board may have been deleted and its images set aside since then.
+    await restoreUsed({ boards: [{ sounds }] });
+    return useFiles ? storeAll(sounds) : inlineAll(sounds);
+  }
+
   async function mapLibrary(library, convert) {
     if (!Array.isArray(library?.boards)) return library;
     const lists = library.boards.map((board) => Array.isArray(board?.sounds) ? board.sounds : []);
@@ -148,10 +156,14 @@ function createSoundImages(root, { budgetMs = 2000 } = {}) {
   }
 
   // For the dev server, whose pages can't load file URLs.
-  const inlineLibrary = (library) => mapLibrary(library, (sounds) => mapSounds(sounds, async (image) => await inline(image) ?? (fileName(image) ? image : undefined)));
+  const inlineLibrary = (library) => mapLibrary(library, (sounds) => mapSounds(sounds, async (image) => {
+    const name = fileName(image);
+    return await inline(image) ?? (name ? baseUrl + name : undefined);
+  }));
 
   // Keeps one copy of the library from before its images moved. It holds every
   // image itself and is never deleted, so it can always be put back by hand.
+  let backupInProgress;
   async function backUp(libraryFile) {
     const backup = path.join(path.dirname(libraryFile), "library.before-image-files.json");
     if (await fs.access(backup).then(() => true, () => false)) return;
@@ -165,7 +177,12 @@ function createSoundImages(root, { budgetMs = 2000 } = {}) {
     if (!Array.isArray(library?.boards)) return library;
     const changes = (image) => image && !fileName(image) && (!isInline(image) || decode(image));
     try {
-      if (library.boards.some((board) => Array.isArray(board?.sounds) && board.sounds.some((sound) => changes(sound?.image)))) await backUp(libraryFile);
+      if (library.boards.some((board) => Array.isArray(board?.sounds) && board.sounds.some((sound) => changes(sound?.image)))) {
+        // A reload can overlap the first copy. Neither load should save moved
+        // references until the one shared backup is complete.
+        backupInProgress ??= backUp(libraryFile).finally(() => { backupInProgress = undefined; });
+        await backupInProgress;
+      }
     } catch (error) {
       console.warn("Could not back up the library, so its images stay inline:", error);
       return mapLibrary(library, (sounds) => storeAll(sounds, -1));
@@ -180,10 +197,20 @@ function createSoundImages(root, { budgetMs = 2000 } = {}) {
   async function restoreUsed(library) {
     if (!Array.isArray(library?.boards)) return;
     const used = usedNames(library);
-    for (const name of await fs.readdir(root).catch(() => [])) {
+    used.delete(null);
+    if (!used.size) return;
+    const files = new Set(await fs.readdir(root).catch(() => []));
+    for (const name of files) {
       const original = name.slice(0, -".unused".length);
-      // A locked file stays aside until the next start.
-      if (UNUSED_NAME.test(name) && used.has(original)) await fs.rename(path.join(root, name), path.join(root, original)).catch(() => {});
+      if (!UNUSED_NAME.test(name) || !used.has(original)) continue;
+      try {
+        // Never replace a freshly picked image with a damaged older copy.
+        if (files.has(original) && !encode(original, await fs.readFile(path.join(root, name)))) continue;
+        await fs.rename(path.join(root, name), path.join(root, original));
+        onAvailable(baseUrl + original);
+      } catch {
+        // A locked file stays aside until the next start.
+      }
     }
   }
 
@@ -210,7 +237,7 @@ function createSoundImages(root, { budgetMs = 2000 } = {}) {
     }
   }
 
-  return { store, read, storeAll, inlineAll, inlineLibrary, migrate, restoreUsed, removeUnused };
+  return { store, read, storeAll, importAll, inlineAll, inlineLibrary, migrate, restoreUsed, removeUnused };
 }
 
 module.exports = { createSoundImages };

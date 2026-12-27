@@ -286,6 +286,22 @@ describe("main-process external control lifecycle", () => {
     await app.bridge.stop();
   });
 
+  it("restores set-aside icons before external controls can cache a missing image at startup", async () => {
+    const restoring = deferred();
+    const restoreUsed = vi.fn(() => restoring.promise);
+    const app = await boot(undefined, { restoreUsed });
+    const library = { activeBoardId: "a", boards: [{ id: "a", sounds: [{ id: "s", image: `file:///images/${"a".repeat(64)}.png` }] }] };
+    await app.fileSystem.writeFile(path.join("/test/userData", "library", "library.json"), JSON.stringify(library));
+    await app.loaded();
+    const ready = app.invoke("control:getSettings");
+    await vi.waitFor(() => expect(restoreUsed).toHaveBeenCalledWith(library));
+    expect(app.bridge.getSnapshot().library.boards).toEqual([]);
+    restoring.resolve();
+    await ready;
+    expect(app.bridge.getSnapshot().library.boards[0].sounds[0].hasImage).toBe(true);
+    await app.bridge.stop();
+  });
+
   it("saves moved images itself, before the page's first save and never over a newer page's", async () => {
     const inline = { activeBoardId: "a", boards: [{ id: "a", name: "A", sounds: [{ id: "s", title: "S", image: "data:image/png;base64,AA==" }] }] };
     const moved = { ...inline, boards: [{ ...inline.boards[0], sounds: [{ ...inline.boards[0].sounds[0], image: "file:///images/s.png" }] }] };

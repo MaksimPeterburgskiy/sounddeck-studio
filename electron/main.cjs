@@ -267,7 +267,7 @@ function mediaRoot() {
   return path.join(appRoot(), "media");
 }
 
-const soundImages = createSoundImages(path.join(appRoot(), "images"));
+const soundImages = createSoundImages(path.join(appRoot(), "images"), { onAvailable: externalControl.imageAvailable });
 
 function bundledYtDlpCandidates() {
   if (app.isPackaged) {
@@ -1212,7 +1212,10 @@ app.on("window-all-closed", () => {
 const librarySaveQueue = createLibrarySaveQueue({
   load: async () => {
     await ensureLibrary();
-    return readJson(libraryFile());
+    const library = await readJson(libraryFile());
+    // Both the page and external controls can be the first to request an icon.
+    await soundImages.restoreUsed(library);
+    return library;
   },
   save: createAtomicLibrarySave(libraryFile(), { fileSystem: fs, replace: renameSync })
 });
@@ -1222,14 +1225,12 @@ function canShowImageFiles() {
   return Boolean(trustedRendererPolicy?.isPackaged);
 }
 
-let removedUnusedImages = false;
+let imageCleanup;
 
 async function prepareImages(library) {
-  await soundImages.restoreUsed(library);
   if (!canShowImageFiles()) return { library: await soundImages.inlineLibrary(library), changed: false };
   const prepared = await soundImages.migrate(library, libraryFile());
-  if (!removedUnusedImages) void soundImages.removeUnused(prepared);
-  removedUnusedImages = true;
+  imageCleanup ??= soundImages.removeUnused(prepared);
   return { library: prepared, changed: prepared !== library };
 }
 
@@ -1259,7 +1260,11 @@ handleTrustedIpc("library:reveal", async () => {
   return { ok: true };
 });
 
-handleTrustedIpc("image:store", (_event, image) => canShowImageFiles() ? soundImages.store(image) : image);
+handleTrustedIpc("image:store", async (_event, image) => {
+  if (!canShowImageFiles()) return image;
+  await imageCleanup;
+  return soundImages.store(image);
+});
 
 handleTrustedIpc("board:export", async (_event, board) => {
   const target = await dialog.showSaveDialog(mainWindow, {
@@ -1321,7 +1326,9 @@ handleTrustedIpc("board:import", async () => {
     }
     sounds.push({ ...sound, id: crypto.randomUUID(), mediaPath, storedName: path.basename(mediaPath) });
   }
-  return { ok: true, board: { ...payload.board, sounds: canShowImageFiles() ? await soundImages.storeAll(sounds) : sounds } };
+  await imageCleanup;
+  const restored = await soundImages.importAll(sounds, canShowImageFiles());
+  return { ok: true, board: { ...payload.board, sounds: restored } };
 });
 
 handleTrustedIpc("media:import", async (_event, filePaths) => {

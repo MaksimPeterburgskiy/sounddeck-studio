@@ -96,7 +96,32 @@ describe("sound image files", () => {
     expect(inline.image).toBe(png("b"));
     expect(await images.read(pathToFileURL(outside).href)).toBeNull();
     // Imports turn the embedded images back into files.
-    expect((await images.storeAll([embedded]))[0].image).toBe(stored);
+    expect((await images.importAll([embedded], true))[0].image).toBe(stored);
+  });
+
+  it("recovers an older board's file references after startup cleanup sets them aside", async () => {
+    const stored = await images.store(png("a"));
+    const sounds = [{ image: stored }, { image: "https://example.test/icon.png" }];
+    images = createSoundImages(root);
+    await images.removeUnused(libraryOf());
+    const imported = await images.importAll(sounds, true);
+    expect(imported).toEqual([{ image: stored }, { image: undefined }]);
+    expect(images.read(imported[0].image)).toBe(png("a"));
+
+    // Dev-server pages need the same filtering and an inline copy.
+    await images.removeUnused(libraryOf());
+    expect(await images.importAll(sounds, false)).toEqual([{ image: png("a") }, { image: undefined }]);
+  });
+
+  it("keeps a repaired image when a damaged copy was previously set aside", async () => {
+    const stored = await images.store(png("a"));
+    await fs.writeFile(fileURLToPath(stored), "damaged");
+    images = createSoundImages(root);
+    await images.removeUnused(libraryOf());
+    await images.store(png("a"));
+    images = createSoundImages(root);
+    await images.restoreUsed(libraryOf(stored));
+    expect(images.read(stored)).toBe(png("a"));
   });
 
   it("drops references to anything but its own images", async () => {
