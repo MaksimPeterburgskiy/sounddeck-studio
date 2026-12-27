@@ -949,9 +949,7 @@ function App() {
     const pad = grid?.querySelector(`.pad[data-sound-id="${CSS.escape(soundId)}"]`) as HTMLElement | null;
     if (!pad || !library) return;
     event.preventDefault();
-    const handle = event.currentTarget as HTMLElement;
     const pointerId = event.pointerId;
-    handle.setPointerCapture?.(pointerId);
     const startBoardId = library.activeBoardId;
     const originalOrder = activeBoard ? activeBoard.sounds.map((sound) => sound.id) : [];
     const rect = pad.getBoundingClientRect();
@@ -981,7 +979,12 @@ function App() {
     ghost.style.height = `${rect.height}px`;
     ghost.style.transform = `translate(${rect.left}px, ${rect.top}px)`;
     document.body.appendChild(ghost);
-    document.body.classList.add("draggingPad");
+    // The ghost holds pointer capture, and the browser takes the cursor from
+    // the capture target, so its own `cursor: grabbing` shows everywhere. A
+    // page-wide cursor rule would restyle every element on grab and drop, and
+    // the grip can't hold capture: reordering moves its pad in the DOM, which
+    // drops capture.
+    ghost.setPointerCapture?.(pointerId);
     setDraggingSoundId(soundId);
 
     let lastX = event.clientX;
@@ -1074,14 +1077,10 @@ function App() {
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
       window.removeEventListener("keydown", onKey);
+      document.removeEventListener("selectstart", preventSelection);
       boardsEl?.removeEventListener("scroll", refreshBoardRects);
-      try {
-        handle.releasePointerCapture?.(pointerId);
-      } catch {
-        // pointer already released
-      }
+      // Removing the ghost also releases its pointer capture.
       ghost.remove();
-      document.body.classList.remove("draggingPad");
       dragCleanupRef.current = null;
     };
 
@@ -1110,11 +1109,13 @@ function App() {
     const onKey = (keyEvent: KeyboardEvent) => {
       if (keyEvent.key === "Escape") finish(false);
     };
+    const preventSelection = (selectEvent: Event) => selectEvent.preventDefault();
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);
     window.addEventListener("keydown", onKey);
+    document.addEventListener("selectstart", preventSelection);
     dragCleanupRef.current = teardown;
   }
 
