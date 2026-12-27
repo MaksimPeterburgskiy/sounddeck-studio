@@ -23,8 +23,39 @@ describe("MicChain", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("reuses worklets during a fade and stops them once the filters are released", async () => {
+    vi.useFakeTimers();
+    const chain = await MicChain.create(vi.fn());
+    const context = FakeAudioContext.instances[0];
+    const limiter = createMicFilter("limiter", "limiter");
+    const enabled = chainSettings([noiseSlot, limiter]);
+    const disabled = chainSettings([noiseSlot, { ...limiter, enabled: false }], { noiseSuppressionEnabled: false });
+    chain.apply(enabled);
+    chain.apply(disabled);
+    vi.advanceTimersByTime(10);
+    chain.apply(enabled);
+    vi.advanceTimersByTime(50);
+    expect(context.workletNodes).toHaveLength(2);
+    chain.apply(disabled);
+    vi.advanceTimersByTime(10);
+    for (const { port } of context.workletNodes) {
+      expect(port.postMessage).not.toHaveBeenCalledWith({ type: "dispose" });
+      expect(port.close).not.toHaveBeenCalled();
+    }
+    vi.advanceTimersByTime(40);
+    for (const { port } of context.workletNodes) {
+      expect(port.postMessage).toHaveBeenLastCalledWith({ type: "dispose" });
+      expect(port.close).toHaveBeenCalledOnce();
+    }
+    chain.apply(enabled);
+    expect(context.workletNodes).toHaveLength(4);
+    expect(context.close).not.toHaveBeenCalled();
+    chain.dispose();
   });
 
   it("builds every filter type, applies edits in place, and tracks noise suppression", async () => {

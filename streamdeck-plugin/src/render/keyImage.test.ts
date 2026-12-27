@@ -47,6 +47,16 @@ describe("key rendering", () => {
     expect(keyImage({ ...input, now: 10_000 })).not.toBe(keyImage({ ...input, now: 11_000 }));
     expect(keyImage({ ...input, now: 10_000 })).toBe(keyImage({ ...input, now: 12_000 }));
   });
+  it("keeps custom artwork current as the same ring switches between progress and ring only", () => {
+    const input = { title: "Horn", image: "data:image/png;base64,AA==", playingRing: true };
+    expect(svg({ ...input, playing: voice, now: 15_000 })).toContain('data-progress-pixels="56"');
+    expect(svg(input)).not.toContain("data-progress");
+    const image = "data:image/png;base64,AQ==";
+    const updated = svg({ ...input, image, playing: voice, now: 17_500 });
+    expect(updated).toContain(`href="${image}" xlink:href="${image}"`);
+    expect(updated).not.toContain(input.image);
+    expect(updated).toContain('data-progress-pixels="84"');
+  });
   it("keeps rings on a dark margin and draws warning paths after dimming without a competing glyph", () => {
     for (const color of ["#1db7a6", "#62ffe7", "#ffff00"]) {
       expect(svg({ title: "Board", color, active: true })).toContain('data-ring="active"');

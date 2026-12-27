@@ -49,6 +49,14 @@ function dbToGain(db: number) {
   return 10 ** (db / 20);
 }
 
+function disposeWorklet(node: AudioWorkletNode) {
+  // Disconnecting alone leaves a processor that returns true running in the live context.
+  node.port.postMessage({ type: "dispose" });
+  node.port.onmessage = null;
+  node.port.close();
+  node.disconnect();
+}
+
 /**
  * One position in the chain. The dry path is always wired, so switching a filter on or off is a
  * crossfade between dry and wet with no rewiring. The filter itself only exists while it's on.
@@ -493,10 +501,7 @@ export class MicChain {
         if (!enabled) unit.gainReductionDb = 0;
         node.port.postMessage({ type: "meter", enabled });
       },
-      dispose: () => {
-        node.port.onmessage = null;
-        node.disconnect();
-      }
+      dispose: () => disposeWorklet(node)
     };
     node.port.onmessage = (event: MessageEvent<{ type?: string; db?: number }>) => {
       if (event.data?.type === "gr" && typeof event.data.db === "number") unit.gainReductionDb = event.data.db;
@@ -537,8 +542,7 @@ export class MicChain {
         disposed = true;
         worker.postMessage({ type: "dispose" });
         worker.terminate();
-        node.port.onmessage = null;
-        node.disconnect();
+        disposeWorklet(node);
       }
     };
     const setState = (state: NoiseSuppressionState) => {
