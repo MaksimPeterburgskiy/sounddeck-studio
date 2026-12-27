@@ -16,6 +16,16 @@ describe("sound binding resolution", () => {
     expect(resolveSound(library, { soundId: "three", boardId: "a", title: "Airhorn" })?.id).toBe("three");
   });
 
+  it("uses the first duplicate id and its board in each new library snapshot", () => {
+    const second = { ...library.boards[1], sounds: [sound("one", "Second")] };
+    const snapshot = { ...library, boards: [library.boards[0], second] };
+    const binding = { soundId: "one" };
+    expect(currentSoundBinding(snapshot, binding)).toEqual({ ...binding, boardId: "a", title: "Airhorn" });
+    const reordered = { ...snapshot, boards: [second, library.boards[0]] };
+    expect(resolveSound(reordered, binding)).toBe(second.sounds[0]);
+    expect(currentSoundBinding(reordered, binding)).toEqual({ ...binding, boardId: "b", title: "Second" });
+  });
+
   it("resolves re-imported sounds by exact board and title, using the first duplicate as the server does", () => {
     expect(resolveSound(library, { soundId: "old-id", boardId: "a", title: "Airhorn" })?.id).toBe("one");
     expect(resolveSound(library, { boardId: "b", title: "Airhorn" })?.id).toBe("three");
@@ -25,9 +35,10 @@ describe("sound binding resolution", () => {
     const prefix = "H".repeat(256);
     const bounded: ControlLibrary = { activeBoardId: "a", boards: [{ id: "a", name: "One", color: "", sounds: [sound("new-id", prefix)] }] };
     expect(resolveSound(bounded, { soundId: "old-id", boardId: "a", title: prefix + "original" })?.id).toBe("new-id");
-    bounded.boards[0].sounds.push(sound("other-id", prefix));
-    expect(resolveSound(bounded, { soundId: "old-id", boardId: "a", title: prefix })).toBeUndefined();
-    expect(resolveSound(bounded, { soundId: "other-id", boardId: "a", title: prefix })?.id).toBe("other-id");
+    const board = bounded.boards[0];
+    const collision = { ...bounded, boards: [{ ...board, sounds: [...board.sounds, sound("other-id", prefix)] }] };
+    expect(resolveSound(collision, { soundId: "old-id", boardId: "a", title: prefix })).toBeUndefined();
+    expect(resolveSound(collision, { soundId: "other-id", boardId: "a", title: prefix })?.id).toBe("other-id");
   });
 
   it("preserves missing stable bindings in incomplete summaries while keeping summarized IDs usable", () => {

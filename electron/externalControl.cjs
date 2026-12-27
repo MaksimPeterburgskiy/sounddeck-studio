@@ -55,6 +55,28 @@ function validPort(value) {
   return Number.isInteger(value) && value >= 1 && value <= 65535;
 }
 
+function sameBoards(previous, next) {
+  return previous.length === next.length && next.every((board, index) => {
+    const before = previous[index];
+    return board.id === before.id && board.name === before.name && board.color === before.color
+      && board.sounds.length === before.sounds.length && board.sounds.every((sound, soundIndex) => {
+        const old = before.sounds[soundIndex];
+        return sound.id === old.id && sound.title === old.title && sound.color === old.color && sound.hasImage === old.hasImage;
+      });
+  });
+}
+
+function sameImages(previous, next) {
+  if (previous.size !== next.size) return false;
+  // Compare in insertion order after duplicate IDs have resolved to their last valid image.
+  const entries = previous.entries();
+  for (const [id, image] of next) {
+    const [oldId, oldImage] = entries.next().value;
+    if (id !== oldId || image !== oldImage) return false;
+  }
+  return true;
+}
+
 function validateCommand(command, args) {
   if (!object(args)) return "invalid-args";
   switch (command) {
@@ -131,12 +153,13 @@ function createExternalControlBridge({
   let stopped = false;
   let queue = Promise.resolve();
   let library = { boards: [] };
-  let imageFingerprint = "";
+  let images = new Map();
   let libraryPublished = false;
   let documentToken = null;
   let generation = 0;
   let appliedLibraryGeneration = 0;
   let appliedLiveGeneration = 0;
+  let appliedAudioGeneration = 0;
   // Both library and live updates can publish the active board.
   let appliedBoardGeneration = 0;
 
@@ -161,7 +184,6 @@ function createExternalControlBridge({
   }
   let live = { activeBoardId: "", playback: [] };
   let audio = audioState();
-  const images = new Map();
   const missingImages = new Set();
   const clients = new Map();
   const failures = new Map();
@@ -198,18 +220,27 @@ function createExternalControlBridge({
     return { ...live, library: getLibrary(), ...audio };
   }
 
-  function send(ws, message) {
-    if (ws.readyState !== 1) return;
+  function canSend(ws) {
+    if (ws.readyState !== 1) return false;
     if (ws.bufferedAmount > MAX_BUFFERED) {
       revokeSession(ws);
       ws.terminate();
-      return;
+      return false;
     }
-    ws.send(JSON.stringify(message));
+    return true;
+  }
+
+  function send(ws, message) {
+    if (canSend(ws)) ws.send(JSON.stringify(message));
   }
 
   function event(name, data) {
-    for (const ws of clients.keys()) send(ws, { type: "event", event: name, data });
+    let encoded;
+    for (const ws of clients.keys()) {
+      if (!canSend(ws)) continue;
+      encoded ??= JSON.stringify({ type: "event", event: name, data });
+      ws.send(encoded);
+    }
   }
 
   function updateLiveState(state, owner = beginUpdate()) {
@@ -233,13 +264,28 @@ function createExternalControlBridge({
     return true;
   }
 
+  function publishAudioChanges(previous) {
+    if (JSON.stringify(previous.settings) !== JSON.stringify(audio.settings)) event("settings.changed", audio.settings);
+    if (JSON.stringify(previous.volumes) !== JSON.stringify(audio.volumes)) event("volumes.changed", audio.volumes);
+  }
+
+  // Mixer gestures publish settings without resending every board and image.
+  function updateAudio(settings, owner = beginUpdate()) {
+    if (!currentUpdate(owner, appliedAudioGeneration)) return false;
+    const previous = audio;
+    appliedAudioGeneration = owner.generation;
+    audio = audioState(settings);
+    publishAudioChanges(previous);
+    return true;
+  }
+
   function updateLibrary(value, owner = beginUpdate()) {
     if (!currentUpdate(owner, appliedLibraryGeneration)) return false;
     const requestedBoardId = value?.activeBoardId ?? "";
     if (typeof requestedBoardId !== "string" || (requestedBoardId !== "" && !id(requestedBoardId))) throw new Error("Invalid active board");
-    const nextAudio = audioState(value?.settings);
-    const settingsChanged = JSON.stringify(audio.settings) !== JSON.stringify(nextAudio.settings);
-    const volumesChanged = JSON.stringify(audio.volumes) !== JSON.stringify(nextAudio.volumes);
+    // A pending library load can supply the boards without reverting newer audio.
+    const previousAudio = audio;
+    const nextAudio = currentUpdate(owner, appliedAudioGeneration) ? audioState(value?.settings) : audio;
     const boards = [];
     // Reserve the envelope and the longest valid active ID, including the
     // completeness marker, before accounting for metadata entries.
@@ -250,7 +296,7 @@ function createExternalControlBridge({
       if (summaryBytes > MAX_SUMMARY_BYTES) incomplete = true;
       return !incomplete;
     };
-    images.clear();
+    const nextImages = new Map();
     summarize: for (const board of Array.isArray(value?.boards) ? value.boards : []) {
       if (!id(board?.id)) continue;
       const sounds = [];
@@ -264,33 +310,32 @@ function createExternalControlBridge({
           color: typeof sound.color === "string" ? sound.color.slice(0, MAX_SUMMARY_COLOR_LENGTH) : "", hasImage: Boolean(sound.image) };
         if (!fits(entry)) break summarize;
         sounds.push(entry);
-        if (typeof sound.image === "string" && /^(?:data:image\/[a-zA-Z0-9.+-]+;base64,|file:)/.test(sound.image)) images.set(sound.id, sound.image);
+        if (typeof sound.image === "string" && /^(?:data:image\/[a-zA-Z0-9.+-]+;base64,|file:)/.test(sound.image)) nextImages.set(sound.id, sound.image);
       }
     }
-    const changed = (library.incomplete === true) !== incomplete || JSON.stringify(library.boards) !== JSON.stringify(boards);
+    // Images are fetched separately, but replacing one must invalidate client caches.
+    const changed = !libraryPublished || (library.incomplete === true) !== incomplete
+      || !sameBoards(library.boards, boards) || !sameImages(images, nextImages);
     const updatesBoard = currentUpdate(owner, appliedBoardGeneration);
     const activeBoardId = updatesBoard
       // Budgeting controls metadata, not the desktop's selected board.
       ? (Array.isArray(value?.boards) ? value.boards : []).find((board) => board?.id === requestedBoardId)?.id || boards[0]?.id || ""
       : live.activeBoardId;
     const boardChanged = live.activeBoardId !== activeBoardId;
-    // Images are fetched separately, but replacing one must invalidate client caches.
-    const fingerprint = crypto.createHash("sha256").update(JSON.stringify([...images])).digest("hex");
-    const imageChanged = imageFingerprint !== fingerprint;
-    imageFingerprint = fingerprint;
     appliedLibraryGeneration = owner.generation;
+    if (nextAudio !== audio) appliedAudioGeneration = owner.generation;
     if (updatesBoard) appliedBoardGeneration = owner.generation;
     libraryPublished = true;
     library = { boards, ...(incomplete ? { incomplete: true } : {}) };
+    images = nextImages;
     live = { ...live, activeBoardId };
     audio = nextAudio;
-    if (changed || imageChanged) {
+    if (changed) {
       missingImages.clear();
       event("library.changed", getLibrary());
     }
     if (boardChanged) event("board.changed", { activeBoardId });
-    if (settingsChanged) event("settings.changed", audio.settings);
-    if (volumesChanged) event("volumes.changed", audio.volumes);
+    publishAudioChanges(previousAudio);
     return true;
   }
 
@@ -755,10 +800,9 @@ function createExternalControlBridge({
   function start(loadLibrary) {
     stopped = false;
     const owner = { token: documentToken, generation };
-    const hadLibrary = libraryPublished;
     return serial(async () => {
       await initialize();
-      if (loadLibrary && !hadLibrary) {
+      if (loadLibrary && !libraryPublished) {
         try {
           const value = await loadLibrary();
           updateLibrary(value, owner);
@@ -819,7 +863,7 @@ function createExternalControlBridge({
     });
   }
 
-  return { start, stop, getState, getSettings, setSettings, regenerateToken, beginUpdate, setDocument, updateLibrary, imageAvailable, updateLiveState, getSnapshot };
+  return { start, stop, getState, getSettings, setSettings, regenerateToken, beginUpdate, setDocument, updateLibrary, updateAudio, imageAvailable, updateLiveState, getSnapshot };
 }
 
 module.exports = { createExternalControlBridge, launcherPath, PROTOCOL_VERSION, DEFAULT_PORT, MAX_IMAGE_DATA_BYTES, HTTP_PRESS_TIMEOUT_MS };

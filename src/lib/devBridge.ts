@@ -52,6 +52,9 @@ export function installDevBridge() {
         boards: [{ id: "board-default", name: "Main Board", color: "#1db7a6", icon: "zap", createdAt, updatedAt: createdAt, sounds: [] }]
       };
     },
+    onLibraryFlush() {
+      return () => undefined;
+    },
     async saveLibrary(library: SoundLibrary) {
       localStorage.setItem(storageKey, JSON.stringify(library));
       return { ok: true };
@@ -74,7 +77,13 @@ export function installDevBridge() {
     async downloadMedia(urls: string[]) {
       return urls.map((url): MediaImportResult => ({ ok: false, sourcePath: url, sourceUrl: url, reason: "Run in Electron to download URL audio" }));
     },
+    async cancelDownload() {
+      return { ok: false };
+    },
     async readMedia() {
+      throw new Error("Run in Electron to read app-managed media");
+    },
+    async readMediaRange() {
       throw new Error("Run in Electron to read app-managed media");
     },
     onCableCaptureDemand(_outputLabel, callback) {
@@ -123,6 +132,7 @@ export function installDevBridge() {
     async getVersion() {
       return "dev";
     },
+    hasPreloadMemory: () => false,
     getPlatformSync() {
       return platform;
     },
@@ -185,6 +195,9 @@ export function installDevBridge() {
     },
     async regenerateControlToken() {
       return this.setControlSettings({});
+    },
+    async pushControlAudio() {
+      return { ok: true };
     },
     async pushControlState() {
       return { ok: true };

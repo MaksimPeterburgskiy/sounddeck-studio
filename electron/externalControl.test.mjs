@@ -594,6 +594,70 @@ describe("external control protocol and dispatch", () => {
     expect(onCommand).not.toHaveBeenCalled();
   });
 
+  it("publishes the first empty library only once", async () => {
+    await create({}, true, false);
+    const connection = await session();
+    bridge.updateLibrary({ boards: [] });
+    bridge.updateLibrary({ boards: [] });
+    connection.send({ type: "command", id: "read", command: "library.get", args: {} });
+    expect(await connection.next()).toMatchObject({ event: "library.changed", data: { boards: [] } });
+    expect(await connection.next()).toMatchObject({ type: "result", id: "read" });
+  });
+
+  it("reports image replacements, removals and additions but ignores rebuilt equal strings", async () => {
+    await create();
+    const connection = await session();
+    const summary = bridge.getSnapshot().library;
+    const replacement = "data:image/png;base64,aWNvbmU=";
+    // Keep hasImage true even when the image is no longer fetchable.
+    for (const [image, changed, expected] of [
+      [Buffer.from(icon).toString(), false, icon],
+      [replacement, true, replacement],
+      ["invalid", true, null],
+      [icon, true, icon]
+    ]) {
+      const next = structuredClone(library);
+      next.boards[0].sounds[0].image = image;
+      bridge.updateLibrary(next);
+      connection.send({ type: "command", id: "read", command: "sound.image", args: { soundId: "sound-new" } });
+      if (changed) expect(await connection.next()).toEqual({ type: "event", event: "library.changed", data: summary });
+      expect(await connection.next()).toMatchObject({ id: "read", ok: true, data: { image: expected } });
+    }
+  });
+
+  it("reports a change in image order even when the summary and final images match", async () => {
+    await create();
+    const withFirstImage = (image) => ({
+      ...library, boards: [{ ...library.boards[0], sounds: [
+        { id: "a", image }, { id: "b", image: icon }, { id: "a", image: icon }
+      ] }]
+    });
+    // The second 'a' wins in both cases. Only the first valid occurrence moves.
+    bridge.updateLibrary(withFirstImage(icon));
+    const summary = bridge.getSnapshot().library;
+    const connection = await session();
+    bridge.updateLibrary(withFirstImage("invalid"));
+    expect(await connection.next()).toEqual({ type: "event", event: "library.changed", data: summary });
+  });
+
+  it("broadcasts a title edit to every client only when the published title changes", async () => {
+    await create();
+    const connections = [await session(), await session()];
+    const next = structuredClone(library);
+    const title = "x".repeat(256);
+    next.boards[1].sounds[0].title = title;
+    bridge.updateLibrary(next);
+    next.boards[1].sounds[0].title += "truncated";
+    bridge.updateLibrary(next);
+    for (const connection of connections) {
+      connection.send({ type: "command", id: "read", command: "library.get", args: {} });
+      const change = await connection.next();
+      expect(change.event).toBe("library.changed");
+      expect(change.data.boards[1].sounds[0].title).toBe(title);
+      expect(await connection.next()).toEqual({ type: "result", id: "read", ok: true, data: change.data });
+    }
+  });
+
   it("reads stored images on request, reports replacements and never sends their location", async () => {
     const withImage = (image) => ({ ...library, boards: [{ ...library.boards[0], sounds: [{ ...library.boards[0].sounds[0], image }] }] });
     const readImage = vi.fn(async (image) => image === "file:///private/a.png" ? icon : null);
@@ -1184,19 +1248,17 @@ describe("external control protocol and dispatch", () => {
     ...["disconnect", "token", "disable", "port", "LAN", "stop", "invalid-message", "backpressure", "socket-error"].map((reason) => ["WebSocket", reason])
   ])("cancels queued %s mutations on %s while applied mutations finish", async (transport, reason) => {
     let settings = { ...audioSettings };
-    let finishSave;
-    const saving = new Promise((resolve) => { finishSave = resolve; });
-    const persisted = [];
+    let finishRouting;
+    const routing = new Promise((resolve) => { finishRouting = resolve; });
+    const applied = [];
     const requests = new Map();
     const completed = [];
     const queue = createAudioControlQueue({
       getSettings: () => settings,
-      writeSettings: (next) => { settings = next; },
-      persist: async () => {
-        persisted.push(settings.micVirtualVolume);
-        if (persisted.length === 1) await saving;
-      },
-      waitForConfiguration: async () => {}
+      writeSettings: (next) => { settings = next; applied.push(next.micVirtualVolume); },
+      waitForConfiguration: async () => {
+        if (applied.length === 1) await routing;
+      }
     });
     const renderer = rendererModule.createControlRenderer({ send: (message) => {
       if (message.command === "control.cancel") {
@@ -1235,7 +1297,7 @@ describe("external control protocol and dispatch", () => {
       }
     };
     await submit(0.6);
-    await vi.waitFor(() => expect(persisted).toEqual([0.6]));
+    await vi.waitFor(() => expect(applied).toEqual([0.6]));
     await submit(0.9);
     await vi.waitFor(() => expect(onCommand).toHaveBeenCalledTimes(2));
     let other;
@@ -1260,33 +1322,30 @@ describe("external control protocol and dispatch", () => {
     }
     await vi.waitFor(() => expect(onCommand.mock.calls.slice(0, 2).every(([, signal]) => signal.aborted)).toBe(true));
     expect(settings.micVirtualVolume).toBe(0.6);
-    finishSave();
+    finishRouting();
     const expected = [
       { ok: true, data: { bus: "micVirtual", value: 0.6, muted: false } },
       { ok: false, code: "unavailable" }
     ];
     if (other) {
       expect(await other).toEqual({ status: 200, body: { ok: true, data: { bus: "micVirtual", value: 0.8, muted: false } } });
-      expect(persisted).toEqual([0.6, 0.8]);
+      expect(applied).toEqual([0.6, 0.8]);
       expected.push({ ok: true, data: { bus: "micVirtual", value: 0.8, muted: false } });
     } else {
       await vi.waitFor(() => expect(completed).toHaveLength(2));
-      expect(persisted).toEqual([0.6]);
+      expect(applied).toEqual([0.6]);
       expect(settings.micVirtualVolume).toBe(0.6);
     }
     expect(completed).toEqual(expected);
     expect(requests.size).toBe(0);
   });
 
-  it.each(["WebSocket", "HTTP"].flatMap((transport) => ["save", "routing"].map((hung) => [transport, hung])))
-  ("releases accepted mutations hung on %s/%s at the deadline after disconnect through preload", async (transport, hung) => {
+  it.each(["WebSocket", "HTTP"])("releases %s mutations hung on routing at the deadline after disconnect through preload", async (transport) => {
     let settings = { ...audioSettings };
-    const persist = vi.fn(async () => {});
-    const routing = vi.fn(async () => {});
-    (hung === "save" ? persist : routing).mockImplementationOnce(() => new Promise(() => {}));
+    const routing = vi.fn(async () => {}).mockImplementationOnce(() => new Promise(() => {}));
     const queue = createAudioControlQueue({
       getSettings: () => settings, writeSettings: (next) => { settings = next; },
-      persist, waitForConfiguration: routing
+      waitForConfiguration: routing
     });
     const requests = new Map();
     const completed = vi.fn();
@@ -1327,8 +1386,7 @@ describe("external control protocol and dispatch", () => {
       disconnected.on("error", () => {});
       disconnected.end(JSON.stringify({ value: 0.6 }));
     }
-    await vi.waitFor(() => expect(persist).toHaveBeenCalledOnce());
-    if (hung === "routing") await vi.waitFor(() => expect(routing).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(routing).toHaveBeenCalledOnce());
     const original = [...requests.values()][0];
     connection?.ws.terminate();
     disconnected?.destroy();
@@ -1345,9 +1403,7 @@ describe("external control protocol and dispatch", () => {
     expect(original.signal.reason).not.toBe("operation-timeout");
     expect(original.deadlineSignal.reason).toBe("operation-timeout");
     expect(cancellations.map(({ reason }) => reason)).toEqual([undefined, "operation-timeout"]);
-    expect(completed.mock.calls[0][0]).toEqual(hung === "save"
-      ? { ok: false, code: "unavailable" }
-      : { ok: true, data: { bus: "micVirtual", value: 0.6, muted: false } });
+    expect(completed.mock.calls[0][0]).toEqual({ ok: true, data: { bus: "micVirtual", value: 0.6, muted: false } });
     vi.useRealTimers();
     expect(await later).toEqual({ status: 200, body: { ok: true, data: { bus: "micVirtual", value: 0.8, muted: false } } });
     expect(requests.size).toBe(0);
