@@ -1,3 +1,51 @@
+import type { AudioSettings } from "../types";
+import { isSelectableMediaDevice, normalizeMonitorDeviceId, normalizeSelectableDeviceId } from "./devices";
+import { isDirectMic } from "./windowsAudio";
+
+const virtualCablePattern = /vb-audio|cable input|blackhole|^sounddeck/i;
+
+function describeDevices(devices: MediaDeviceInfo[]) {
+  return JSON.stringify(devices.map(({ kind, deviceId, groupId, label }) => [kind, deviceId, groupId, label].join("\n")).sort());
+}
+
+function sameOutput(before: MediaDeviceInfo[], after: MediaDeviceInfo[], outputId: string) {
+  const describe = (devices: MediaDeviceInfo[]) => {
+    const output = devices.find((device) => device.kind === "audiooutput" && device.deviceId === (outputId || "default"));
+    // The endpoints of one headset share a group. They can come and go one
+    // event at a time, so losing its microphone also puts its output in doubt.
+    return output && describeDevices(devices.filter((device) => device === output ||
+      (output.groupId && device.groupId === output.groupId && isSelectableMediaDevice(device))));
+  };
+  const previous = describe(before);
+  if (!previous || previous !== describe(after)) return false;
+  if (outputId) return true;
+  // A new output may be about to become the system default. Some systems don't
+  // say which device the default is, so there a removal can be a switch too.
+  const outputs = (devices: MediaDeviceInfo[]) => devices.filter((device) => device.kind === "audiooutput" && isSelectableMediaDevice(device));
+  const groupId = before.find((device) => device.kind === "audiooutput" && device.deviceId === "default")?.groupId;
+  const defaultKnown = outputs(before).some((device) => groupId && device.groupId === groupId);
+  const known = new Set(outputs(before).map((device) => device.deviceId));
+  return outputs(after).every((device) => known.has(device.deviceId)) &&
+    (defaultKnown || outputs(after).length === known.size);
+}
+
+/** True only if no sound output, or device that decides the sound output, differs between two scans. */
+export function soundOutputsUnchanged(
+  before: MediaDeviceInfo[],
+  after: MediaDeviceInfo[],
+  settings: Pick<AudioSettings, "monitorDeviceId" | "virtualOutputDeviceId" | "virtualOutputMode" | "virtualBackend">
+) {
+  const same = (matches: (device: MediaDeviceInfo) => boolean) => describeDevices(before.filter(matches)) === describeDevices(after.filter(matches));
+  const direct = isDirectMic(settings);
+  const virtualId = direct ? "" : normalizeSelectableDeviceId(settings.virtualOutputDeviceId);
+  if (!sameOutput(before, after, normalizeMonitorDeviceId(settings.monitorDeviceId, virtualId))) return false;
+  if (virtualId && !sameOutput(before, after, virtualId)) return false;
+  // Direct sends sound through a microphone known only by its Windows ID.
+  if (direct && !same((device) => device.kind === "audioinput" && isSelectableMediaDevice(device))) return false;
+  // Managed routing follows the installed cable.
+  return settings.virtualOutputMode !== "managed" || same((device) => isSelectableMediaDevice(device) && virtualCablePattern.test(device.label));
+}
+
 // Settings changes and device retries can overlap, including work that restores
 // the latest sinks after an older operation finishes. Retain all pending work.
 export function trackAudioConfiguration(configuration: { current: Promise<void> | null }, work: Promise<void>): Promise<void> {
@@ -19,31 +67,52 @@ export function beginAudioConfiguration(configuration: { current: Promise<void> 
   return complete;
 }
 
-// The debounce itself owns routing readiness, before enumeration or sink work
-// starts. Repeated events extend that wait; cleanup releases a cancelled timer.
+// Routing is pending from the first event, before enumeration or sink work
+// starts. Repeated events extend that wait. It ends early only if a quick look
+// at the devices shows that no sound output is involved; the retry still runs.
 export function watchAudioDeviceChanges(
   mediaDevices: Pick<MediaDevices, "addEventListener" | "removeEventListener">,
   configuration: { current: Promise<void> | null },
-  retry: () => Promise<void>
+  retry: () => Promise<void>,
+  outputsUnchanged: () => Promise<boolean>
 ) {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let scheduled: ReturnType<typeof beginAudioConfiguration> | null = null;
+  let earlier: Promise<void> | null = null;
+  let change = { outputsAffected: false, checks: 0 };
+  const check = async (current: typeof change) => {
+    const id = ++current.checks;
+    // Routing that had already failed needs the retry whatever changed.
+    const unchanged = await Promise.all([outputsUnchanged(), earlier]).then(([result]) => result, () => false);
+    // Once an output is in doubt, only the retry can settle it.
+    if (!unchanged) current.outputsAffected = true;
+    // A newer event has its own check, and a started retry keeps its wait.
+    if (current !== change || id !== current.checks || current.outputsAffected) return;
+    scheduled?.(Promise.resolve());
+    scheduled = null;
+  };
   const changed = () => {
     if (timer !== null) clearTimeout(timer);
     if (!scheduled) {
+      earlier = configuration.current;
       scheduled = beginAudioConfiguration(configuration);
     }
-    const work = scheduled;
     timer = setTimeout(() => {
+      const work = scheduled;
       timer = null;
       scheduled = null;
-      work(Promise.resolve().then(retry));
+      change = { outputsAffected: false, checks: 0 };
+      const pending = Promise.resolve().then(retry);
+      if (work) work(pending);
+      else void pending.catch(() => undefined);
     }, 600);
+    void check(change);
   };
   mediaDevices.addEventListener("devicechange", changed);
   return () => {
     mediaDevices.removeEventListener("devicechange", changed);
     if (timer !== null) clearTimeout(timer);
+    change = { outputsAffected: false, checks: 0 };
     scheduled?.(Promise.resolve());
     timer = null;
     scheduled = null;

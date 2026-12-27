@@ -400,7 +400,7 @@ describe("AudioEngine output routing", () => {
     monitorContext().setSinkId.mockReturnValueOnce(preferred.promise).mockReturnValueOnce(fallback.promise);
     const devices = new EventTarget() as MediaDevices;
     const retry = vi.fn(() => refresh.promise.then(() => engine.retryPreferredDevices({ recheckMonitor: true })));
-    const cleanup = watchAudioDeviceChanges(devices, configuration, retry);
+    const cleanup = watchAudioDeviceChanges(devices, configuration, retry, async () => false);
     devices.dispatchEvent(new Event("devicechange"));
     const play = vi.fn(() => engine.play(makeSound({ outputTarget: "monitor" })));
     const result = vi.fn();

@@ -110,7 +110,7 @@ describe("external audio mutation FIFO", () => {
     expect(persist).toHaveBeenCalledOnce();
     const devices = new EventTarget() as MediaDevices;
     const retry = vi.fn(() => routing.promise);
-    const cleanup = watchAudioDeviceChanges(devices, configuration, retry);
+    const cleanup = watchAudioDeviceChanges(devices, configuration, retry, async () => false);
     let complete: ReturnType<typeof beginAudioConfiguration> | undefined;
     if (source === "devicechange") devices.dispatchEvent(new Event("devicechange"));
     else complete = beginAudioConfiguration(configuration);

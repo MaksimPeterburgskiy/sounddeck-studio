@@ -48,7 +48,7 @@ import { NOISE_SUPPRESSION_LIMIT_STOPS, NOISE_SUPPRESSION_MODELS, NOISE_SUPPRESS
 import { createAudioControlQueue, persistControlLibrary } from "./lib/audioControlQueue";
 import { AudioEngine, disabledMicrophoneProcessingStatus } from "./lib/audioEngine";
 import { CONTROL_DEFAULT_PORT } from "./lib/controlProtocol";
-import { beginAudioConfiguration, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
+import { beginAudioConfiguration, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
 import { createControlCancellation } from "./lib/controlCancellation";
 import { SoundTriggers } from "./lib/soundTriggers";
 import type { ControlPlaybackResult, ControlPlaybackVoice, ControlSettingsPatch, ControlStatus } from "./lib/controlProtocol";
@@ -155,6 +155,7 @@ function App() {
   const [audioNotice, setAudioNotice] = useState<WindowsRoute["notice"]>(null);
   const [directStatus, setDirectStatus] = useState<DirectMicStatus | null>(null);
   const audioScan = useRef(0);
+  const scannedDevicesRef = useRef<MediaDeviceInfo[]>([]);
   const audioSetupPending = useRef(false);
   const scanDelay = useRef(1000);
   const [capabilities, setCapabilities] = useState<AppCapabilities | null>(null);
@@ -606,7 +607,10 @@ function App() {
       currentDeviceStatus.monitor.requestedDeviceId !== "" &&
       !list.some((device) => device.kind === "audiooutput" && device.deviceId === currentDeviceStatus.monitor.requestedDeviceId);
     if (micNeedsRetry || monitorNeedsRetry || monitorMissing) {
-      await engineRef.current?.retryPreferredDevices({ recheckMonitor: monitorMissing });
+      // An unrelated device change doesn't hold up control plays, but switching sinks must.
+      const work = engineRef.current?.retryPreferredDevices({ recheckMonitor: monitorMissing });
+      if (work) void trackAudioConfiguration(audioConfigurationRef, work).catch(() => undefined);
+      await work;
     }
   }, [platform]);
 
@@ -624,9 +628,18 @@ function App() {
   }, [audioSetup, windowsAudio, refreshDevicesAndRetryPreferredDevices]);
 
   useEffect(() => {
+    // After a failed Windows scan the next one can still move the route.
+    scannedDevicesRef.current = windowsAudio?.scanFailed ? [] : devices;
+  }, [devices, windowsAudio]);
+
+  useEffect(() => {
     const mediaDevices = navigator.mediaDevices;
     if (!mediaDevices?.addEventListener) return;
-    return watchAudioDeviceChanges(mediaDevices, audioConfigurationRef, refreshDevicesAndRetryPreferredDevices);
+    return watchAudioDeviceChanges(mediaDevices, audioConfigurationRef, refreshDevicesAndRetryPreferredDevices, async () => {
+      const settings = libraryRef.current?.settings;
+      if (!settings || deviceStatusRef.current.monitor.state !== "selected") return false;
+      return soundOutputsUnchanged(scannedDevicesRef.current, await mediaDevices.enumerateDevices(), settings);
+    });
   }, [refreshDevicesAndRetryPreferredDevices]);
 
   const registerHotkeys = useCallback(async (current: SoundLibrary) => {

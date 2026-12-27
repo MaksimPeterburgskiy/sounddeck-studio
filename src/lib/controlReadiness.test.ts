@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { beginAudioConfiguration, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./controlReadiness";
+import { beginAudioConfiguration, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./controlReadiness";
 import { deferred } from "./testing/webAudioFakes";
 
 describe("external control audio readiness", () => {
@@ -27,7 +27,7 @@ describe("external control audio readiness", () => {
     const configuration = { current: Promise.resolve() };
     const work = deferred<void>();
     const retry = vi.fn(() => work.promise);
-    const cleanup = watchAudioDeviceChanges(devices, configuration, retry);
+    const cleanup = watchAudioDeviceChanges(devices, configuration, retry, async () => false);
     devices.dispatchEvent(new Event("devicechange"));
     const ready = vi.fn();
     const failed = vi.fn();
@@ -49,6 +49,50 @@ describe("external control audio readiness", () => {
     cleanup();
   });
 
+  it("stops blocking once a device change turns out to be unrelated, but still runs the retry", async () => {
+    vi.useFakeTimers();
+    const devices = new EventTarget() as MediaDevices;
+    const configuration = { current: Promise.resolve() };
+    const check = deferred<boolean>();
+    const retry = vi.fn(() => new Promise<void>(() => undefined));
+    const cleanup = watchAudioDeviceChanges(devices, configuration, retry, vi.fn(async () => true).mockReturnValueOnce(check.promise));
+    devices.dispatchEvent(new Event("devicechange"));
+    const ready = vi.fn();
+    void waitForAudioConfiguration(() => configuration.current).then(ready);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(ready).not.toHaveBeenCalled();
+    check.resolve(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ready).toHaveBeenCalledOnce();
+    devices.dispatchEvent(new Event("devicechange"));
+    await vi.advanceTimersByTimeAsync(600);
+    expect(retry).toHaveBeenCalledOnce();
+    await waitForAudioConfiguration(() => configuration.current);
+    cleanup();
+  });
+
+  it.each(["disappears and returns", "cannot be checked", "had already failed"])("blocks until the retry when an output %s", async (reason) => {
+    vi.useFakeTimers();
+    const devices = new EventTarget() as MediaDevices;
+    const configuration = { current: Promise.resolve() };
+    const work = deferred<void>();
+    const unchanged = vi.fn(async () => true);
+    if (reason === "had already failed") void trackAudioConfiguration(configuration, Promise.reject(new Error("Routing failed"))).catch(() => undefined);
+    else if (reason === "cannot be checked") unchanged.mockRejectedValueOnce(new Error("Enumeration failed"));
+    else unchanged.mockResolvedValueOnce(false);
+    const cleanup = watchAudioDeviceChanges(devices, configuration, () => work.promise, unchanged);
+    devices.dispatchEvent(new Event("devicechange"));
+    devices.dispatchEvent(new Event("devicechange"));
+    const ready = vi.fn();
+    const pending = waitForAudioConfiguration(() => configuration.current).then(ready);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(ready).not.toHaveBeenCalled();
+    work.resolve();
+    await pending;
+    expect(ready).toHaveBeenCalledOnce();
+    cleanup();
+  });
+
   it("tracks a new device debounce while an older retry is in flight", async () => {
     vi.useFakeTimers();
     const devices = new EventTarget() as MediaDevices;
@@ -56,7 +100,7 @@ describe("external control audio readiness", () => {
     const first = deferred<void>();
     const second = deferred<void>();
     const retry = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
-    const cleanup = watchAudioDeviceChanges(devices, configuration, retry);
+    const cleanup = watchAudioDeviceChanges(devices, configuration, retry, async () => false);
     devices.dispatchEvent(new Event("devicechange"));
     await vi.advanceTimersByTimeAsync(600);
     devices.dispatchEvent(new Event("devicechange"));
@@ -78,7 +122,7 @@ describe("external control audio readiness", () => {
     const work = deferred<void>();
     const configuration = { current: work.promise };
     const retry = vi.fn();
-    const cleanup = watchAudioDeviceChanges(devices, configuration, retry);
+    const cleanup = watchAudioDeviceChanges(devices, configuration, retry, async () => false);
     devices.dispatchEvent(new Event("devicechange"));
     const ready = vi.fn();
     const pending = waitForAudioConfiguration(() => configuration.current).then(ready);
@@ -194,5 +238,49 @@ describe("external control audio readiness", () => {
     latest.resolve();
     await pending;
     expect(play).toHaveBeenCalledOnce();
+  });
+});
+
+describe("sound output comparison", () => {
+  const device = (kind: MediaDeviceKind, deviceId: string, groupId: string, label = deviceId) => ({ kind, deviceId, groupId, label }) as MediaDeviceInfo;
+  const systemDefault = (groupId: string) => device("audiooutput", "default", groupId, `Default - ${groupId}`);
+  const speakers = device("audiooutput", "speakers", "speakers");
+  const headset = [device("audiooutput", "headset", "headset"), device("audioinput", "headset-mic", "headset")];
+  const screen = device("audiooutput", "screen", "screen");
+  const webcam = device("audioinput", "webcam", "webcam");
+  const cable = device("audiooutput", "cable", "cable", "CABLE Input (VB-Audio Virtual Cable)");
+  const base = [systemDefault("speakers"), speakers, ...headset, cable];
+  const route = { monitorDeviceId: "headset", virtualOutputDeviceId: "cable", virtualOutputMode: "manual" as const, virtualBackend: "manual" as const };
+  const followDefault = { ...route, monitorDeviceId: "" };
+  const without = (id: string) => base.filter(({ deviceId }) => deviceId !== id);
+  // Linux lists a default without saying which device it is.
+  const unnamed = [device("audiooutput", "default", "default", "Default"), speakers, screen];
+
+  it.each([
+    ["a microphone appears", base, [...base, webcam], route],
+    ["another output appears", base, [...base, screen], route],
+    ["another output disappears", [...base, screen], base, route],
+    ["the unused system default moves", base, [systemDefault("cable"), ...base.slice(1)], route],
+    ["a microphone appears while following the default", base, [...base, webcam], followDefault],
+    ["another output disappears while following the default", [...base, screen], base, followDefault],
+    ["a microphone appears beside an unnamed default", unnamed, [...unnamed, webcam], { ...followDefault, virtualOutputDeviceId: "" }],
+    ["a microphone appears in managed mode", base, [...base, webcam], { ...route, virtualOutputMode: "managed" as const, virtualBackend: "windows-vbcable" as const }]
+  ])("ignores a change when %s", (_change, before, after, settings) => {
+    expect(soundOutputsUnchanged(before, after, settings)).toBe(true);
+  });
+
+  it.each([
+    ["the selected output disappears", base, without("headset"), route],
+    ["the selected headset loses its microphone", base, without("headset-mic"), route],
+    ["the virtual output disappears", base, without("cable"), route],
+    ["the followed default moves", base, [systemDefault("headset"), ...base.slice(1)], followDefault],
+    ["an output that could become the followed default appears", base, [...base, screen], followDefault],
+    ["an output disappears beside an unnamed default", unnamed, unnamed.slice(0, 2), { ...followDefault, virtualOutputDeviceId: "" }],
+    ["the selected output was already missing", without("headset"), without("headset"), route],
+    ["nothing has been scanned yet", [], base, route],
+    ["a managed cable appears", without("cable"), base, { ...route, virtualOutputDeviceId: "", virtualOutputMode: "managed" as const, virtualBackend: "windows-vbcable" as const }],
+    ["a microphone changes while Direct is routed through one", base, [...base, webcam], { ...route, virtualOutputMode: "managed" as const, virtualBackend: "windows-apo" as const }]
+  ])("reports a change when %s", (_change, before, after, settings) => {
+    expect(soundOutputsUnchanged(before, after, settings)).toBe(false);
   });
 });
