@@ -155,6 +155,18 @@ export function sameHotkeyBindings(a: HotkeyBinding[], b: HotkeyBinding[]) {
   );
 }
 
+export function shouldRetryHotkeys(results: HotkeyResult[], capabilities?: AppCapabilities["hotkeys"]) {
+  // A failed hook can still register single keys through the tap-only fallback.
+  // Retry those too so granting permission restores key releases for held sounds.
+  const hookFailed = capabilities?.advancedHookAvailable && !!capabilities.lastFailureReason;
+  return results.some(({ accelerator, ok, reason }) =>
+    reason === "global-shortcut-registration-failed" ||
+    reason === "macos-input-monitoring-permission" ||
+    reason === "hotkey-engine-start-failed" ||
+    (hookFailed && !GKEY_PATTERN.test(accelerator) && (ok || reason === "global-shortcut-unavailable"))
+  );
+}
+
 export function hotkeyFallsBackToTap(value: string, results: HotkeyResult[], capabilities?: AppCapabilities["hotkeys"]): boolean {
   const accelerator = normalizeAccelerator(value);
   if (!accelerator || GKEY_PATTERN.test(accelerator)) return false;

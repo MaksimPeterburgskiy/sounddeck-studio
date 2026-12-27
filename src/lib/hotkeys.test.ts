@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, getHotkeyBindings, normalizeAccelerator, orderTokens, sameHotkeyBindings } from "./hotkeys";
+import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, getHotkeyBindings, normalizeAccelerator, orderTokens, sameHotkeyBindings, shouldRetryHotkeys } from "./hotkeys";
 import { makeBoard } from "./model";
 import { makeAudioSettings, makeSound } from "./testing/webAudioFakes";
 import type { SoundLibrary } from "../types";
@@ -85,6 +85,25 @@ describe("global hotkey registration", () => {
     edited.boards[0].sounds.reverse();
     edited.boards[0].sounds[0].hotkey = "Y";
     expect(sameHotkeyBindings(before, getHotkeyBindings(edited))).toBe(false);
+  });
+
+  it("retries a failed keyboard hook even when every key registered as tap-only", () => {
+    const fallback = { advancedHookAvailable: true, globalShortcutFallbackAvailable: true, lastFailureReason: "macos-input-monitoring-permission" };
+    const key = { type: "sound" as const, accelerator: "B", ok: true, reason: "" };
+    expect(shouldRetryHotkeys([key], fallback)).toBe(true);
+    expect(shouldRetryHotkeys([{ ...key, accelerator: "A+K", ok: false, reason: fallback.lastFailureReason }])).toBe(true);
+    expect(shouldRetryHotkeys([key], { ...fallback, lastFailureReason: "" })).toBe(false);
+  });
+
+  it("retries a busy shortcut but skips permanent failures and disconnected G-keys", () => {
+    const fallback = { advancedHookAvailable: false, globalShortcutFallbackAvailable: true, lastFailureReason: "hotkey-engine-unavailable" };
+    const key = { type: "sound" as const, accelerator: "B", ok: false, reason: "global-shortcut-registration-failed" };
+    expect(shouldRetryHotkeys([key])).toBe(true);
+    expect(shouldRetryHotkeys([
+      { ...key, ok: true, reason: "" },
+      { ...key, reason: "duplicate" },
+      { ...key, accelerator: "G1", reason: "icue-not-connected" }
+    ], fallback)).toBe(false);
   });
 
   it("keeps board shortcuts global, limits sound keys to the active board and preserves the toggle when disabled", () => {
