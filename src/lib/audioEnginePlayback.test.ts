@@ -940,6 +940,44 @@ describe("AudioEngine reverb overlap", () => {
     }
   });
 
+  it("limits how many taps can reinforce one impulse", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const sound = { ...wetSound("tap"), outputTarget: "monitor" as const };
+      for (let i = 0; i < 50; i++) await engine.play(sound);
+      const context = monitorContext();
+      const sends = (convolver: typeof context.convolvers[number]) =>
+        context.gains.filter((gain) => gain.connections.includes(convolver)).length;
+      // Two private taps and three independent groups of sixteen.
+      expect(context.convolvers.slice(2).map(sends)).toEqual([16, 16, 16]);
+      await engine.play(sound);
+      expect(context.convolvers.slice(2).map(sends)).toEqual([16, 16, 16, 1]);
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  it("keeps explicit release and replacement modes independent of ringing overlap taps", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const sound = { ...wetSound("tap"), outputTarget: "monitor" as const };
+      for (let i = 0; i < 3; i++) await engine.play(sound);
+      const context = monitorContext();
+      const shared = context.convolvers[2];
+      const modes = [
+        { soloPlay: true }, { loop: true }, { triggerMode: "hold" },
+        { retriggerMode: "stop" }, { retriggerMode: "restart", id: "other" }
+      ] as const;
+      for (const mode of modes) await engine.play({ ...sound, ...mode });
+      // A live mix change must keep these voices on private paths.
+      engine.setSoundEffects("tap", wetSound("tap", 0.5, 0.75).effects);
+      expect(context.convolvers).toHaveLength(3 + modes.length);
+      expect(context.gains.filter((node) => node.connections.includes(shared))).toHaveLength(1);
+    } finally {
+      await engine.dispose();
+    }
+  });
+
   it("stops one tap or voice independently and reuses freed capacity without moving live taps", async () => {
     vi.useFakeTimers();
     window.setTimeout = setTimeout;

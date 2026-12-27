@@ -115,9 +115,12 @@ export const disabledMicrophoneProcessingStatus: MicrophoneProcessingStatus = {
 };
 
 const METER_INTERVAL_MS = 33;
-// Two private taps plus a third convolver for overflow, per output and decay.
+// Two private taps followed by bounded groups, per output and decay.
 // The first three taps therefore have independent tails without moving a live voice.
 const PRIVATE_REVERB_TAPS = 2;
+// Identical simultaneous taps reinforce each other through the same impulse.
+// Split large bursts without moving existing sends or rescaling live audio.
+const MAX_REVERB_SENDS = 16;
 
 export class AudioEngine {
   private monitorContext: AudioContext;
@@ -339,9 +342,10 @@ export class AudioEngine {
         source.loopStart = trimStart;
         source.loopEnd = trimEnd;
       }
-      // A Hold release must be able to fade just that press's existing tail.
-      // Keep these voices and editor previews on private convolvers.
-      const tapBus = fresh || sound.triggerMode === "hold" ? undefined : route.bus;
+      // Keep tails independently controllable for holds, loops, solo,
+      // restart and toggle playback, even when other pads are ringing.
+      const canShare = !fresh && sound.triggerMode === "tap" && sound.retriggerMode === "overlap" && !sound.loop && !sound.soloPlay;
+      const tapBus = canShare ? route.bus : undefined;
       const chain = this.connectEffectChain(source, gain, effects, rate, tapBus);
       if (!tapBus) gain.connect(route.bus);
       const now = context.currentTime;
@@ -698,6 +702,7 @@ export class AudioEngine {
     }
     if (privateCount < PRIVATE_REVERB_TAPS) return undefined;
     for (const bus of this.reverbBuses) {
+      if (bus.users.size >= MAX_REVERB_SENDS) continue;
       if (bus.destination === destination && bus.decaySec === decaySec && bus.fadeEndsAt === undefined) {
         bus.users.add(chain);
         return bus;
