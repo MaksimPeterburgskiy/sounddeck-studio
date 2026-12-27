@@ -95,4 +95,4 @@ function createLibrarySaveQueue({ load, save, timeoutMs = 60000 }) {
   };
 }
 
-module.exports = { createLibrarySaveQueue, createAtomicLibrarySave };
+module.exports = { createLibrarySaveQueue, createAtomicLibrarySave, replaceFile, retryWhileLocked };

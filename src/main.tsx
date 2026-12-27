@@ -49,6 +49,7 @@ import { analyzeImport, type ApplyAnalysis } from "./lib/importAnalysis";
 import { createLibraryPersistence, soundEditMode, type LibraryEdit } from "./lib/libraryPersistence";
 import { createAudioControlQueue } from "./lib/audioControlQueue";
 import { AudioEngine, disabledMicrophoneProcessingStatus } from "./lib/audioEngine";
+import { boardImportError, boardImportedMessage } from "./lib/boardFiles";
 import { CONTROL_DEFAULT_PORT } from "./lib/controlProtocol";
 import { beginAudioConfiguration, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
 import { createControlCancellation } from "./lib/controlCancellation";
@@ -1181,32 +1182,44 @@ function App() {
   }
 
   async function restoreBoard() {
-    // Switching boards while the import runs must not redirect the replacement.
-    const boardId = activeBoard?.id;
+    // A large import takes a while, so the user can edit or switch boards before it finishes.
+    const boardId = libraryRef.current?.activeBoardId;
     const result = await window.sounddeck.importBoard();
     if (!result.ok || !result.board) {
-      if (!result.canceled) setMessage("Couldn't read the board file");
+      if (!result.canceled) setMessage(boardImportError(result.reason));
       return;
     }
-    const latest = libraryRef.current!;
-    const imported = normalizeLibrary({ ...latest, boards: [result.board], activeBoardId: result.board.id }).boards[0];
-    const replaced = latest.boards.find((board) => board.id === boardId);
+    const library = libraryRef.current!;
+    const imported = normalizeLibrary({ ...library, boards: [result.board], activeBoardId: result.board.id }).boards[0];
+    const replaced = library.boards.find((board) => board.id === boardId);
     if (!replaced) {
       deleteMediaFiles(imported.sounds);
       setMessage("The board was deleted before the import finished");
       return;
     }
     replaced.sounds.forEach((sound) => stopSound(sound.id));
-    updateLibrary((current) => ({
-      ...current,
-      boards: current.boards.map((board) => board.id === boardId ? { ...imported, id: board.id, createdAt: board.createdAt, updatedAt: now() } : board)
-    }));
-    if (latest.activeBoardId === boardId) {
+    const boards = library.boards.map((board) => board.id === boardId ? { ...imported, id: board.id, createdAt: board.createdAt, updatedAt: now() } : board);
+    const replacement = { ...library, boards };
+    updateLibrary(() => replacement);
+    if (library.activeBoardId === boardId) {
       setSelectedSoundId("");
       setEditingClipId("");
     }
+    // Extraction can fill the disk. Keep the previous board's audio until the
+    // library on disk no longer depends on it.
+    try {
+      await mediaStore.save();
+    } catch {
+      // Undo only our own change. Later edits may already use the new files.
+      if (libraryRef.current === replacement) {
+        updateLibrary(() => ({ ...library }));
+        deleteMediaFiles(imported.sounds);
+      }
+      setMessage("Couldn't save the library");
+      return;
+    }
     deleteMediaFiles(replaced.sounds);
-    setMessage(replaced.name === imported.name ? `Restored ${imported.name}` : `Replaced board with ${imported.name}`);
+    setMessage(boardImportedMessage(replaced.name, imported.name, result.missing));
   }
 
   function changeSettings(patch: Partial<SoundLibrary["settings"]>, save?: "continuous") {

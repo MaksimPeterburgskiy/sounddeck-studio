@@ -14,6 +14,7 @@ const { createExternalControlBridge, launcherPath } = require("./externalControl
 const { createStreamDeckInstaller } = require("./streamdeckInstall.cjs");
 const { createControlRenderer } = require("./controlRenderer.cjs");
 const { createLibrarySaveQueue, createAtomicLibrarySave } = require("./librarySaveQueue.cjs");
+const { createBoardArchive } = require("./boardArchive.cjs");
 const { createHotkeyEngine, isSameHotkeyTarget } = require("./hotkeys.cjs");
 const { buildCropArgs } = require("./ffmpegArgs.cjs");
 const {
@@ -37,7 +38,6 @@ const {
   inferMime,
   allowedAudioExtensions,
   safeAudioExtension,
-  storedAudioExtension,
   isHttpUrl,
   isInsideMediaRoot,
   readFileRange,
@@ -188,6 +188,7 @@ const externalControl = createExternalControlBridge({
   }
 });
 
+const boardArchive = createBoardArchive({ root: appRoot(), mediaRoot: mediaRoot(), libraryFile: libraryFile() });
 let micRestoration;
 let quittingDocument;
 const shutdownLifecycle = createShutdownLifecycle({
@@ -204,6 +205,7 @@ const shutdownLifecycle = createShutdownLifecycle({
     corsairPressTracker.releaseAll();
     corsair.stop();
     void externalControl.stop();
+    boardArchive.cancel();
     if (updateCheckTimer) {
       clearInterval(updateCheckTimer);
       updateCheckTimer = undefined;
@@ -1109,6 +1111,7 @@ app.whenReady().then(async () => {
   if (shutdownLifecycle.isShuttingDown()) return;
   void urlImporter.reclaimAbandoned();
   corsair.start();
+  void boardArchive.removeLeftovers();
   setupAutoUpdates();
 });
 
@@ -1217,6 +1220,26 @@ handleTrustedIpc("library:reveal", async () => {
   return { ok: true };
 });
 
+// Shown as a dialog so nobody relies on a backup that failed or is incomplete.
+function exportNotice(name, { ok, canceled, reason, missing }) {
+  if (canceled) return null;
+  if (!ok) {
+    return {
+      type: "error",
+      message: `Couldn't export “${name}”`,
+      detail: reason === "disk-full"
+        ? "There isn't enough disk space. If you were replacing a file, it hasn't changed."
+        : "Check that SoundDeck can read the board’s audio files and save to that folder. If you were replacing a file, it hasn't changed."
+    };
+  }
+  if (!missing) return null;
+  return {
+    type: "warning",
+    message: missing === 1 ? "1 sound wasn't exported" : `${missing} sounds weren't exported`,
+    detail: missing === 1 ? `Its audio file is missing from “${name}”.` : `Their audio files are missing from “${name}”.`
+  };
+}
+
 handleTrustedIpc("board:export", async (_event, board) => {
   const target = await dialog.showSaveDialog(mainWindow, {
     title: board?.name ? `Export “${board.name}”` : "Export board",
@@ -1225,17 +1248,10 @@ handleTrustedIpc("board:export", async (_event, board) => {
   });
   if (target.canceled || !target.filePath) return { ok: false, canceled: true };
   // Audio bytes are embedded so the backup stays valid after the originals are deleted.
-  const media = {};
-  for (const sound of board?.sounds || []) {
-    if (!sound.storedName || media[sound.storedName]) continue;
-    try {
-      media[sound.storedName] = (await fs.readFile(sound.mediaPath)).toString("base64");
-    } catch {
-      // Missing source audio: keep the slot in the backup, restore will skip it.
-    }
-  }
-  await fs.writeFile(target.filePath, JSON.stringify({ format: "sounddeck-board", version: 1, board, media }));
-  return { ok: true, filePath: target.filePath };
+  const result = await boardArchive.exportBoard(board, target.filePath);
+  const notice = exportNotice(sanitizeName(board?.name), result);
+  if (notice && mainWindow) void dialog.showMessageBox(mainWindow, notice);
+  return result;
 });
 
 handleTrustedIpc("board:import", async () => {
@@ -1247,36 +1263,8 @@ handleTrustedIpc("board:import", async () => {
     filters: [{ name: "SoundDeck Board", extensions: ["sdboard"] }]
   });
   if (picked.canceled || !picked.filePaths[0]) return { ok: false, canceled: true };
-  let payload;
-  try {
-    payload = await readJson(picked.filePaths[0]);
-  } catch {
-    return { ok: false, reason: "unreadable-file" };
-  }
-  if (payload?.format !== "sounddeck-board" || !payload.board || !Array.isArray(payload.board.sounds)) {
-    return { ok: false, reason: "not-a-board-backup" };
-  }
   await ensureLibrary();
-  // Fresh ids and media files so a restored board never collides with the original.
-  const restoredPaths = new Map();
-  const sounds = [];
-  for (const sound of payload.board.sounds) {
-    if (!sound || typeof sound !== "object") continue;
-    const data = payload.media?.[sound.storedName];
-    if (typeof data !== "string") continue;
-    let mediaPath = restoredPaths.get(sound.storedName);
-    if (!mediaPath) {
-      const ext = storedAudioExtension(sound.storedName, sound.ext);
-      if (!ext) continue;
-      const storedName = `${crypto.randomUUID()}${ext}`;
-      mediaPath = path.join(mediaRoot(), storedName);
-      if (!isInsideMediaRoot(mediaRoot(), mediaPath)) continue;
-      await fs.writeFile(mediaPath, Buffer.from(data, "base64"), { flag: "wx" });
-      restoredPaths.set(sound.storedName, mediaPath);
-    }
-    sounds.push({ ...sound, id: crypto.randomUUID(), mediaPath, storedName: path.basename(mediaPath) });
-  }
-  return { ok: true, board: { ...payload.board, sounds } };
+  return boardArchive.importBoard(picked.filePaths[0]);
 });
 
 handleTrustedIpc("media:import", async (_event, filePaths) => {
