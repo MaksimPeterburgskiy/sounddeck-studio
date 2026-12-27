@@ -40,7 +40,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function boot(storageError) {
+async function boot(storageError, soundImages) {
   const handlers = new Map();
   let onAudio, mic;
   const mix = vi.fn();
@@ -57,6 +57,7 @@ async function boot(storageError) {
       if (files.has(file)) return files.get(file);
       throw Object.assign(new Error("Not found"), { code: "ENOENT" });
     }),
+    stat: vi.fn(async () => ({ ino: 1n, size: 500n, mtimeNs: 1n, ctimeNs: 1n })),
     mkdir: vi.fn(async () => { if (storageError) throw storageError; }),
     access: vi.fn(async (file) => { if (!files.has(file)) throw storageError || new Error("Not found"); }),
     writeFile: vi.fn(async (file, data) => { files.set(file, data); }),
@@ -76,6 +77,7 @@ async function boot(storageError) {
     isDestroyed() { return false; }
     isMinimized() { return false; }
     show = vi.fn();
+    hide = vi.fn();
     focus = vi.fn();
     loadFile() {
       this.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
@@ -89,7 +91,7 @@ async function boot(storageError) {
   });
   const icon = { isEmpty: () => false, resize: () => icon };
   const electron = {
-    app, BrowserWindow: Window, dialog: {}, ipcMain: {
+    app, BrowserWindow: Window, powerMonitor: new EventEmitter(), dialog: {}, ipcMain: {
       handle: (name, handler) => handlers.set(name, handler),
       on: (name, listener) => handlers.set(name, listener)
     },
@@ -108,6 +110,7 @@ async function boot(storageError) {
     } },
     electron, "node:fs/promises": fileSystem,
     "node:fs": { renameSync: (from, to) => { files.set(to, files.get(from)); files.delete(from); } },
+    ...(soundImages && { "./soundImages.cjs": { createSoundImages: () => soundImages } }),
     "./hotkeys.cjs": { createHotkeyEngine: () => ({ stop: () => {}, setSuspended: vi.fn() }) },
     "./corsair.cjs": { ...corsairModule, createCorsairBridge: () => ({ start: () => {}, stop: () => {} }) },
     "./externalControl.cjs": { ...controlModule, createExternalControlBridge: (options) => {
@@ -128,7 +131,7 @@ async function boot(storageError) {
     window.webContents.emit("did-navigate");
     window.webContents.emit("did-finish-load");
   };
-  return { window, application: app, mic, bridge, onCommand, onAudio, mix, event, fileSystem, token, documentLoaded,
+  return { window, application: app, powerMonitor: electron.powerMonitor, mic, bridge, onCommand, onAudio, mix, event, fileSystem, token, documentLoaded,
     invoke: (name, sender = event, ...args) => {
       const arity = { "library:load": 0, "library:save": 1, "control:state": 1, "control:result": 2, "control:received": 1, "hotkeys:capture": 1 }[name];
       if (arity !== undefined && args.length === arity) args.push(token());
@@ -261,9 +264,49 @@ describe("main-process external control lifecycle", () => {
     await reveal;
     expect(libraries[0]).toMatchObject({ activeBoardId: "board-default", boards: [{ id: "board-default" }] });
     expect(libraries[1]).toEqual(libraries[0]);
+    expect(app.fileSystem.readFile.mock.calls.filter(([file]) => file.endsWith("library.json"))).toHaveLength(1);
     expect(app.fileSystem.writeFile.mock.calls.filter(([file]) => file.endsWith("library.json"))).toHaveLength(1);
     await app.invoke("control:getSettings");
     expect(app.bridge.getSnapshot().activeBoardId).toBe("board-default");
+    await app.bridge.stop();
+  });
+
+  it("rechecks a completed startup read if another program replaced the file", async () => {
+    const app = await boot();
+    await app.loaded();
+    await app.invoke("control:getSettings");
+    const library = { activeBoardId: "other", boards: [{ id: "other", name: "Changed", sounds: [] }] };
+    app.fileSystem.stat.mockResolvedValueOnce({ ino: 2n, size: 500n, mtimeNs: 1n, ctimeNs: 1n });
+    app.fileSystem.readFile.mockResolvedValueOnce(JSON.stringify(library));
+    expect(await app.invoke("library:load")).toEqual(library);
+    expect(app.bridge.getSnapshot().activeBoardId).toBe("other");
+    await app.bridge.stop();
+  });
+
+  it("shares the completed startup read only until the next accepted save", async () => {
+    const app = await boot();
+    await app.loaded();
+    await app.invoke("control:getSettings");
+    const before = app.bridge.getSnapshot().library;
+    const edited = { version: 1, ...before, settings: { micVirtualVolume: 0.4 } };
+    await app.invoke("library:save", undefined, edited);
+    expect(await app.invoke("library:load")).toEqual(edited);
+    expect(app.bridge.getSnapshot().volumes.micVirtual.value).toBe(0.4);
+    await app.bridge.stop();
+  });
+
+  it("publishes live mixer changes without letting a delayed load revert them", async () => {
+    const app = await boot();
+    app.documentLoaded();
+    const loading = app.invoke("library:load");
+    const settings = { micVirtualVolume: 0.3 };
+    expect(app.invoke("control:audio", app.event, settings, "obsolete")).toEqual({ ok: false });
+    expect(app.invoke("control:audio", app.event, settings, app.token())).toEqual({ ok: true });
+    expect(app.bridge.getSnapshot().volumes.micVirtual.value).toBe(0.3);
+    await loading;
+    await app.loaded();
+    await app.invoke("control:getSettings");
+    expect(app.bridge.getSnapshot()).toMatchObject({ activeBoardId: "board-default", volumes: { micVirtual: { value: 0.3 } } });
     await app.bridge.stop();
   });
 
@@ -282,6 +325,64 @@ describe("main-process external control lifecycle", () => {
     expect(app.bridge.getSnapshot()).toMatchObject({ library, activeBoardId: "board-a", playback: [] });
     await app.loaded();
     await app.invoke("control:getSettings");
+    await app.bridge.stop();
+  });
+
+  it("restores set-aside icons before external controls can cache a missing image at startup", async () => {
+    const restoring = deferred();
+    const restoreUsed = vi.fn(() => restoring.promise);
+    const app = await boot(undefined, { restoreUsed });
+    const library = { activeBoardId: "a", boards: [{ id: "a", sounds: [{ id: "s", image: `file:///images/${"a".repeat(64)}.png` }] }] };
+    await app.fileSystem.writeFile(path.join("/test/userData", "library", "library.json"), JSON.stringify(library));
+    await app.loaded();
+    const ready = app.invoke("control:getSettings");
+    await vi.waitFor(() => expect(restoreUsed).toHaveBeenCalledWith(library));
+    expect(app.bridge.getSnapshot().library.boards).toEqual([]);
+    restoring.resolve();
+    await ready;
+    expect(app.bridge.getSnapshot().library.boards[0].sounds[0].hasImage).toBe(true);
+    await app.bridge.stop();
+  });
+
+  it("saves moved images itself, before the page's first save and never over a newer page's", async () => {
+    const inline = { activeBoardId: "a", boards: [{ id: "a", name: "A", sounds: [{ id: "s", title: "S", image: "data:image/png;base64,AA==" }] }] };
+    const moved = { ...inline, boards: [{ ...inline.boards[0], sounds: [{ ...inline.boards[0].sounds[0], image: "file:///images/s.png" }] }] };
+    const migrate = vi.fn(async () => moved);
+    const app = await boot(undefined, { restoreUsed: async () => {}, removeUnused: async () => {}, migrate });
+    app.documentLoaded();
+    const file = path.join("/test/userData", "library", "library.json");
+    const onDisk = async () => JSON.parse(await app.fileSystem.readFile(file, "utf8"));
+    const saves = () => app.fileSystem.writeFile.mock.calls.filter(([name]) => name.includes("library.json.")).map(([, data]) => JSON.parse(data));
+    await app.fileSystem.writeFile(file, JSON.stringify(inline));
+
+    // The page loads the library and never saves.
+    expect(await app.invoke("library:load")).toEqual(moved);
+    await vi.waitFor(async () => expect(await onDisk()).toEqual(moved));
+    expect(saves()).toEqual([moved]);
+
+    // An immediate edit is written after the move, not before or during it.
+    const edited = { ...moved, activeBoardId: "" };
+    await app.invoke("library:save", undefined, await app.invoke("library:load").then(() => edited));
+    expect(await onDisk()).toEqual(edited);
+    expect(saves().at(-1)).toEqual(edited);
+
+    // The page is replaced while its images are still moving.
+    const written = saves().length;
+    const moving = deferred();
+    migrate.mockImplementationOnce(() => moving.promise);
+    const outgoing = app.invoke("library:load");
+    await vi.waitFor(() => expect(migrate).toHaveBeenCalledTimes(3));
+    app.window.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+    moving.resolve(moved);
+    await outgoing;
+    expect(saves()).toHaveLength(written);
+
+    // Nothing moved, so nothing is written.
+    app.documentLoaded();
+    migrate.mockImplementation(async (library) => library);
+    await app.invoke("library:load");
+    await app.invoke("library:load");
+    expect(saves()).toHaveLength(written);
     await app.bridge.stop();
   });
 
@@ -635,6 +736,22 @@ describe("main-process external control lifecycle", () => {
     await app.bridge.stop();
   });
 
+  it("requests the latest edit on suspend, close to tray and session end", async () => {
+    const app = await boot();
+    await app.loaded();
+    const flushes = () => app.window.webContents.send.mock.calls.filter(([name]) => name === "library:flush").length;
+    app.powerMonitor.emit("suspend");
+    expect(flushes()).toBe(1);
+    app.window.emit("close", { preventDefault: vi.fn() });
+    expect(app.window.hide).toHaveBeenCalled();
+    expect(flushes()).toBe(2);
+    app.window.emit("query-session-end");
+    expect(flushes()).toBe(3);
+    app.window.emit("session-end");
+    expect(flushes()).toBe(4);
+    await app.bridge.stop();
+  });
+
   it("requests the original mic when Windows ends the session, never on a cancellable query", async () => {
     const app = await boot();
     await app.loaded();
@@ -662,6 +779,32 @@ describe("main-process external control lifecycle", () => {
     app.application.emit("before-quit", event);
     expect(event.preventDefault).toHaveBeenCalledTimes(2);
     await app.bridge.stop();
+  });
+
+  it("drains the current document's final save and retries a transient failure after before-quit", async () => {
+    const app = await boot();
+    await app.loaded();
+    const library = await app.invoke("library:load");
+    await app.invoke("control:getSettings");
+    const release = deferred();
+    app.fileSystem.writeFile.mockClear().mockImplementationOnce(async () => {
+      await release.promise;
+      throw Object.assign(new Error("Temporary write failure"), { code: "EBUSY" });
+    });
+    const event = { preventDefault: vi.fn() };
+    app.application.emit("before-quit", event);
+    expect(app.window.webContents.send).toHaveBeenCalledWith("library:flush", undefined);
+    expect(app.invoke("library:save", app.event, library, "obsolete")).toEqual({ ok: false });
+    const saving = app.invoke("library:save", app.event, library);
+    app.application.emit("will-quit", event);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    expect(app.application.quit).not.toHaveBeenCalled();
+    release.resolve();
+    expect(await saving).toEqual({ ok: true });
+    expect(app.fileSystem.writeFile.mock.calls.map(([, data]) => JSON.parse(data))).toEqual([library, library]);
+    await vi.waitFor(() => expect(app.application.quit).toHaveBeenCalledOnce());
+    app.application.emit("will-quit", event);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
   });
 
   it("quits immediately when no mic worker needs to finish", async () => {

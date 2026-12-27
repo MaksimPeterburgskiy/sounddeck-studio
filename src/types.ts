@@ -131,6 +131,7 @@ export interface SoundSlot {
   effects?: SoundEffects;
   color: string;
   icon: string;
+  /** A file URL in the library's images folder, or a data URL. */
   image?: string;
   volume: number;
   fadeInMs: number;
@@ -283,6 +284,8 @@ export interface SoundLibrary {
   boards: SoundBoard[];
 }
 
+export type PreloadSkipReason = "playback" | "direct-mic";
+
 export interface MediaImportResult {
   ok: boolean;
   id?: string;
@@ -295,6 +298,7 @@ export interface MediaImportResult {
   mime?: string;
   size?: number;
   reason?: string;
+  canceled?: boolean;
 }
 
 export interface MediaCropResult {
@@ -389,13 +393,19 @@ declare global {
   interface Window {
     sounddeck: {
       loadLibrary: () => Promise<SoundLibrary>;
+      onLibraryFlush: (callback: () => void) => () => void;
       saveLibrary: (library: SoundLibrary) => Promise<{ ok: boolean }>;
-      exportBoard: (board: SoundBoard) => Promise<{ ok: boolean; canceled?: boolean; filePath?: string }>;
-      importBoard: () => Promise<{ ok: boolean; canceled?: boolean; reason?: string; board?: SoundBoard }>;
+      exportBoard: (board: SoundBoard) => Promise<{ ok: boolean; canceled?: boolean; reason?: string; filePath?: string; missing?: number }>;
+      importBoard: () => Promise<{ ok: boolean; canceled?: boolean; reason?: string; board?: SoundBoard; missing?: number }>;
       revealLibrary: () => Promise<{ ok: boolean }>;
+      storeImage: (image: string) => Promise<string>;
       importMedia: (paths: string[]) => Promise<MediaImportResult[]>;
-      downloadMedia: (urls: string[]) => Promise<MediaImportResult[]>;
-      readMedia: (mediaPath: string) => Promise<ArrayBuffer>;
+      downloadMedia: (urls: string[], jobId?: string) => Promise<MediaImportResult[]>;
+      cancelDownload: (jobId: string) => Promise<{ ok: boolean }>;
+      readMedia: {
+        (mediaPath: string): Promise<ArrayBuffer>;
+        (mediaPath: string, speculative: boolean): Promise<ArrayBuffer | PreloadSkipReason>;
+      };
       getMediaSize: (mediaPath: string) => Promise<number>;
       /** Bytes [start, end) of a media file. */
       readMediaRange: (mediaPath: string, start: number, end: number) => Promise<ArrayBuffer>;
@@ -418,6 +428,7 @@ declare global {
       setHotkeyCapture: (active: boolean) => Promise<{ ok: boolean }>;
       openExternal: (url: string) => Promise<{ ok: boolean }>;
       getVersion: () => Promise<string>;
+      hasPreloadMemory: () => boolean;
       getPlatformSync: () => SoundDeckPlatform;
       minimizeWindow: () => Promise<void>;
       toggleMaximizeWindow: () => Promise<void>;
@@ -435,6 +446,7 @@ declare global {
       getStreamDeckStatus: () => Promise<StreamDeckStatus>;
       setControlSettings: (patch: ControlSettingsPatch) => Promise<ControlStatus>;
       regenerateControlToken: () => Promise<ControlStatus>;
+      pushControlAudio: (settings: AudioSettings) => Promise<{ ok: boolean }>;
       pushControlState: (state: Pick<ControlLiveState, "playback">) => Promise<{ ok: boolean }>;
       controlReady: () => Promise<{ ok: boolean }>;
       onControlStatus: (callback: (status: ControlStatus) => void) => () => void;
