@@ -1325,6 +1325,46 @@ describe("AudioEngine long clips", () => {
     await engine.dispose();
   });
 
+  describe("with one output finishing before the other", () => {
+    const playUntilMonitorEnds = async () => {
+      openDecoder.mockImplementation(async () => ({
+        async *chunks(_region: ClipRegion, rate: number) {
+          yield { buffer: {} as AudioBuffer, frames: rate };
+        }
+      }) as unknown as ClipDecoder);
+      const engine = new AudioEngine(dualRouteSettings, vi.fn());
+      await engine.configure(dualRouteSettings, "cable");
+      await engine.play(long({ outputTarget: "both", trimEndSec: 1 }));
+      await new Promise((resolve) => setTimeout(resolve));
+      vi.useFakeTimers();
+      monitorContext().bufferSources[0].onended?.();
+      return engine;
+    };
+
+    it("lets the other one play to the end", async () => {
+      const engine = await playUntilMonitorEnds();
+      const [other] = virtualContext().bufferSources;
+      for (let second = 1; second <= 3; second += 1) {
+        virtualContext().currentTime = second;
+        await vi.advanceTimersByTimeAsync(1000);
+      }
+      expect(engine.isPlaying("sound-1")).toBe(true);
+      expect(other.stop).not.toHaveBeenCalled();
+      other.onended?.();
+      expect(engine.isPlaying("sound-1")).toBe(false);
+      vi.useRealTimers();
+      await engine.dispose();
+    });
+
+    it("doesn't wait for an output that has stopped running", async () => {
+      const engine = await playUntilMonitorEnds();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(engine.isPlaying("sound-1")).toBe(false);
+      vi.useRealTimers();
+      await engine.dispose();
+    });
+  });
+
   it("uses the decoded clip when there already is one", async () => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     await engine.configure(playbackSettings, "");

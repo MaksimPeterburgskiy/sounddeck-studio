@@ -372,8 +372,8 @@ export class AudioEngine {
       const now = source instanceof ClipStreamNode ? source.start() : context.currentTime;
       gain.gain.setValueAtTime(sound.fadeInMs > 0 ? 0.0001 : totalGain, now);
       if (sound.fadeInMs > 0) gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, totalGain), now + sound.fadeInMs / 1000);
-      source.onended = () => this.finishVoice(sound.id, voice);
       if (!(source instanceof ClipStreamNode)) {
+        source.onended = () => this.finishVoice(sound.id, voice);
         source.buffer = clip as AudioBuffer;
         source.loop = sound.loop;
         if (sound.loop) {
@@ -386,6 +386,7 @@ export class AudioEngine {
       voice.gains.push(gain);
       voice.effects.push(chain);
     }
+    if (clip instanceof ClipStream) clip.onended = () => this.finishVoice(sound.id, voice);
 
     this.active.set(sound.id, [...(this.active.get(sound.id) || []), voice]);
     this.emitStatus();

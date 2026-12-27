@@ -189,4 +189,16 @@ describe("ClipStreamNode", () => {
     expect(old.every((source) => source.stop.mock.calls[0][0] > time)).toBe(true);
     node.stop();
   });
+
+  it("still ends when the speed changes in the clip's last moment", async () => {
+    const node = await open(decoderOf(2).decoder);
+    const begin = node.start();
+    await settle();
+    context.currentTime = begin + 0.99;
+    node.setSpeed(2);
+    await settle();
+    for (const source of [...context.bufferSources]) source.onended?.();
+    await settle();
+    expect(node.onended).toHaveBeenCalledTimes(1);
+  });
 });

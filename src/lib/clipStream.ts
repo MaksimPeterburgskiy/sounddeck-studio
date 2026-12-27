@@ -11,6 +11,8 @@ const OPEN_STALLED_MS = 10_000;
 const OPEN_CLIPS = 4;
 const SPEED_FADE_SEC = 0.02;
 const SPEED_INTERVAL_MS = 80;
+/** How often to check that the other output is still playing once one has finished. */
+const CLOCK_CHECK_MS = 1000;
 
 interface ScheduledChunk extends ClipChunk {
   /** Frames of the clip played before this chunk, counting every pass of a loop. */
@@ -106,6 +108,8 @@ export class ClipStreamNode {
   private changeSpeed(old: Run) {
     const { sampleRate } = this.context;
     const position = Math.max(old.position, Math.ceil(old.position + (this.soonest() - old.time) * sampleRate * old.speed));
+    // Nothing is left to play at the new speed. Let the last moment finish at the old one.
+    if (this.complete && position >= this.decodedTo) return;
     const time = this.timeOf(position, old);
     const faded = time + SPEED_FADE_SEC;
     old.gain.gain.setValueAtTime(1, time);
@@ -251,14 +255,45 @@ function withDeadline<T>(work: Promise<T>, ms: number) {
 
 /** One clip playing on one or more outputs. */
 export class ClipStream {
-  constructor(readonly duration: number, private readonly nodes: Map<AudioContext, ClipStreamNode>) {}
+  /** Called once the clip has finished on every output. */
+  onended: (() => void) | null = null;
+  private readonly playing: Set<ClipStreamNode>;
+  private clockCheck?: ReturnType<typeof setTimeout>;
+
+  constructor(readonly duration: number, private readonly nodes: Map<AudioContext, ClipStreamNode>) {
+    this.playing = new Set(nodes.values());
+    for (const node of this.playing) {
+      node.onended = () => {
+        this.playing.delete(node);
+        if (this.playing.size) this.waitForOthers();
+        else this.finish();
+      };
+    }
+  }
 
   nodeFor(context: AudioContext) {
     return this.nodes.get(context)!;
   }
 
   dispose() {
+    clearTimeout(this.clockCheck);
+    this.onended = null;
     for (const node of this.nodes.values()) node.stop();
+  }
+
+  private finish() {
+    clearTimeout(this.clockCheck);
+    this.onended?.();
+  }
+
+  /** An output whose device has gone away never finishes, so don't wait for one whose clock stands still. */
+  private waitForOthers() {
+    const clocks = [...this.playing].map((node) => ({ node, time: node.context.currentTime }));
+    clearTimeout(this.clockCheck);
+    this.clockCheck = setTimeout(() => {
+      if (clocks.some(({ node, time }) => node.context.currentTime > time)) this.waitForOthers();
+      else this.finish();
+    }, CLOCK_CHECK_MS);
   }
 }
 
