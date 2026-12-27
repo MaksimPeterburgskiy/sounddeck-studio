@@ -1568,6 +1568,7 @@ describe("AudioEngine live effects", () => {
       const off = getDefaultSoundEffects();
       const on = getDefaultSoundEffects();
       on.eq = { enabled: true, lowGainDb: 6, midGainDb: -4, highGainDb: 2 };
+      on.compressor.enabled = true;
       on.limiter.enabled = true;
       on.reverb = { enabled: true, mix: 0.5, decaySec: 0.5 };
       await engine.play(makeSound({ effects: off }));
@@ -1580,26 +1581,36 @@ describe("AudioEngine live effects", () => {
       expect(source.connections).toEqual([low]);
       expect(low.connections).toEqual([mid]);
       expect(mid.connections).toEqual([high]);
-      expect(high.connections).toEqual([context.compressors[0]]);
-      expect(context.compressors[0].connections).toContain(context.convolvers[0]);
+      const [compressor, limiter] = context.compressors;
+      expect(high.connections).toEqual([compressor]);
+      expect(compressor.connections).toEqual([limiter]);
+      expect(limiter.connections).toContain(context.convolvers[0]);
 
       engine.setSoundEffects("sound-1", off);
       expect(low.gain.setTargetAtTime).toHaveBeenLastCalledWith(0, 0, 0.02);
-      expect(high.connections).not.toContain(context.compressors[0]);
+      expect(high.connections).toContain(context.convolvers[0]);
+      expect(compressor.connections).toHaveLength(0);
+      expect(limiter.connections).toHaveLength(0);
       await vi.advanceTimersByTimeAsync(50);
       engine.setSoundEffects("sound-1", on);
       await vi.advanceTimersByTimeAsync(250);
       expect(source.connections).toEqual([low]);
-      expect(high.connections).toEqual([context.compressors[1]]);
+      expect(context.compressors).toHaveLength(2);
+      expect(high.connections).toEqual([compressor]);
+      expect(compressor.connections).toEqual([limiter]);
 
       engine.setSoundEffects("sound-1", off);
       // A sink switch may stall the audio clock while wall time keeps advancing.
       await engine.configure({ ...playbackSettings, monitorDeviceId: "other-output" }, "");
       await vi.advanceTimersByTimeAsync(250);
       expect(source.connections.includes(low)).toBe(true);
+      // Moving another slider must not restart either fade.
+      context.currentTime = 0.15;
+      engine.setSoundEffects("sound-1", { ...off, pitchEnabled: true, pitchSemitones: 2 });
       context.currentTime = 0.2;
-      await vi.advanceTimersByTimeAsync(200);
-      expect(source.connections).toEqual([gain]);
+      await vi.advanceTimersByTimeAsync(75);
+      expect(source.connections).toHaveLength(1);
+      expect(source.connections[0]).toBe(gain);
       expect(context.convolvers[0].connections).toHaveLength(0);
       expect(source.start).toHaveBeenCalledOnce();
     } finally {
@@ -1695,6 +1706,39 @@ describe("AudioEngine live effects", () => {
     expect(monitorContext.biquads).toHaveLength(0);
 
     await engine.dispose();
+  });
+
+  it("lets a reverb fade finish when playback and preview reach the end of the clip", async () => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const effects = getDefaultSoundEffects();
+      effects.reverb.enabled = true;
+      const sound = makeSound({ effects });
+      await engine.play(sound);
+      await engine.previewPlay(sound, 0, 1);
+      const context = FakeAudioContext.instances[0];
+      engine.setSoundEffects(sound.id, getDefaultSoundEffects());
+      context.currentTime = 0.012;
+      await vi.advanceTimersByTimeAsync(12);
+      for (const source of context.bufferSources) source.onended?.();
+
+      // The sink stalls just after the source ends.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(engine.isPlaying(sound.id)).toBe(false);
+      expect(context.convolvers).toHaveLength(2);
+      for (const node of context.convolvers) expect(node.connections).toHaveLength(1);
+
+      context.currentTime = 0.25;
+      await vi.advanceTimersByTimeAsync(250);
+      for (const source of context.bufferSources) expect(source.connections).toHaveLength(0);
+      expect(engine.isPreviewing()).toBe(false);
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it("keeps reverb tails connected without reporting the sound as playing", async () => {
