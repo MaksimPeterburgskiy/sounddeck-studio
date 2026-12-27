@@ -1,5 +1,6 @@
 import { AudioSampleSink, CustomSource, EncodedPacketSink, FLAC, Input, type InputAudioTrack, type InputFormat, MP3, MP4, OGG, WAVE, WEBM } from "mediabunny";
 import { ClipResampler } from "./clipResampler";
+import { decodedLength } from "./decodedLength";
 import { barHeight } from "./waveform";
 
 /** A run of `frames` frames of the clip, starting `offsetSec` into the buffer. */
@@ -52,8 +53,11 @@ export class ClipDecoder {
     private readonly firstPacket: number | null
   ) {}
 
-  /** `duration` is how long the completely decoded clip is. A file that disagrees is damaged or unusual. */
-  static async open(mediaPath: string, duration: number) {
+  /**
+   * `duration` is how long the completely decoded clip is. A file that disagrees is damaged or unusual.
+   * Without it, the length comes from the file, which only works for some that FFmpeg has just written.
+   */
+  static async open(mediaPath: string, duration?: number) {
     const input = new Input({
       formats: [...STREAMABLE.keys()],
       source: new CustomSource({
@@ -73,7 +77,11 @@ export class ClipDecoder {
     if (config.numberOfChannels > 2) throw new Error("Surround audio can't be streamed.");
     if (!(await track.canDecode())) throw new Error("This audio format can't be streamed.");
     const stated = format === OGG ? await track.computeDuration() : await track.getDurationFromMetadata();
-    if (stated === null || stated < duration - TIMING_SLACK_SEC || stated > duration + MAX_PADDING_SEC) {
+    if (duration === undefined && stated !== null) {
+      const read = async (start: number, end: number) => new DataView(await window.sounddeck.readMediaRange(mediaPath, start, end));
+      duration = await decodedLength(format, Math.round(stated * config.sampleRate), config.sampleRate, read) / config.sampleRate;
+    }
+    if (stated === null || duration === undefined || stated < duration - TIMING_SLACK_SEC || stated > duration + MAX_PADDING_SEC) {
       throw new Error("The length in this file doesn't match its audio.");
     }
     const packets = new EncodedPacketSink(track);
@@ -85,6 +93,11 @@ export class ClipDecoder {
     const first = format === WEBM ? await packets.getFirstPacket() : null;
     const firstPacket = first && Math.round(first.timestamp * config.sampleRate);
     return new ClipDecoder(track, config.numberOfChannels, config.sampleRate, Math.round(duration * config.sampleRate), firstPacket);
+  }
+
+  /** The clip's length when it is decoded completely at `rate`, which rounds down to whole frames. */
+  duration(rate: number) {
+    return Math.floor(this.length / (this.sourceRate / rate)) / rate;
   }
 
   /** The bars makeWaveform draws for the clip decoded at `rate`, holding only a few seconds of audio at a time. */

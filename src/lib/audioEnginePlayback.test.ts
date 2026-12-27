@@ -1468,6 +1468,41 @@ describe("AudioEngine long clips", () => {
     });
   });
 
+  describe("after a cut", () => {
+    const cut = (duration: number) => long({ mediaPath: "/media/cut.mp3", duration });
+
+    it("checks all of a long clip without decoding it into memory", async () => {
+      const waveform = vi.fn(async (_rate: number, buckets: number) => Array(buckets).fill(0.5));
+      openDecoder.mockImplementation(async () => ({ duration: () => 299.99, waveform }) as unknown as ClipDecoder);
+      const engine = new AudioEngine(playbackSettings, vi.fn());
+      expect(await engine.inspect(cut(300))).toEqual({ duration: 299.99, peaks: Array(48).fill(0.5) });
+      // The length has to come from the new file, not from the requested cut.
+      expect(openDecoder).toHaveBeenCalledWith("/media/cut.mp3", undefined);
+      expect(window.sounddeck.readMedia).not.toHaveBeenCalled();
+      await engine.dispose();
+    });
+
+    it.each(["opening it", "decoding it"])("leaves the verdict to a complete decode when %s fails", async (step) => {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const failed = async () => { throw new Error("damaged"); };
+      openDecoder.mockImplementation(step === "opening it" ? failed : async () => ({ duration: () => 300, waveform: failed }) as unknown as ClipDecoder);
+      const engine = new AudioEngine(playbackSettings, vi.fn());
+      const { duration, peaks } = await engine.inspect(cut(300));
+      expect([duration, peaks.length]).toEqual([2, 48]);
+
+      vi.mocked(window.sounddeck.readMedia).mockRejectedValueOnce(new Error("unreadable"));
+      await expect(engine.inspect({ ...cut(300), mediaPath: "/media/other.mp3" })).rejects.toThrow("unreadable");
+      await engine.dispose();
+    });
+
+    it("decodes a short clip completely, ready to play", async () => {
+      const engine = new AudioEngine(playbackSettings, vi.fn());
+      expect((await engine.inspect(cut(30))).duration).toBe(2);
+      expect(openDecoder).not.toHaveBeenCalled();
+      await engine.dispose();
+    });
+  });
+
   it("closes the clip without a sound when the press is cancelled while it opens", async () => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     await engine.configure(playbackSettings, "");

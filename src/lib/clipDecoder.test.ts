@@ -102,6 +102,13 @@ describe("ClipDecoder", () => {
     }
   });
 
+  it("finds the length of a new file that wasn't decoded yet, as a complete decode rounds it", async () => {
+    serve(countingWav(RATE * 3 + 1));
+    const decoder = await ClipDecoder.open("clip.wav");
+    expect(decoder.duration(RATE)).toBe((RATE * 3 + 1) / RATE);
+    expect(decoder.duration(44100)).toBe(Math.floor((RATE * 3 + 1) * 5.5125) / 44100);
+  });
+
   it("stops reading when the bars aren't needed any more", async () => {
     const readMediaRange = serve(countingWav(RATE * 400));
     const decoder = await ClipDecoder.open("clip.wav", 400);

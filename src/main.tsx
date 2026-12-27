@@ -2565,9 +2565,9 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
         return;
       }
       // Verify the new file actually decodes before we replace the original and delete it.
-      let decoded: AudioBuffer;
+      let decoded: { duration: number; peaks: number[] };
       try {
-        decoded = await engine.preload({ ...sound, mediaPath: result.mediaPath, trimStartSec: 0, trimEndSec: undefined });
+        decoded = await engine.inspect({ ...sound, mediaPath: result.mediaPath, duration: (end - start) / rate });
       } catch {
         engine.invalidate(result.mediaPath);
         await window.sounddeck.deleteMedia(result.mediaPath).catch(() => undefined);
@@ -2585,7 +2585,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
         trimEndSec: undefined,
         playbackRate: 1,
         duration: decoded.duration,
-        waveform: makeWaveform(decoded)
+        waveform: decoded.peaks
       });
       // Only remove the old file if no other slot still points at it (e.g. imported duplicates).
       if (oldPath && oldPath !== result.mediaPath && !mediaUsedElsewhere(oldPath)) {

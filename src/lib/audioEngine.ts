@@ -303,6 +303,21 @@ export class AudioEngine {
     return { duration: buffer.duration, peaks: makeWaveform(buffer, buckets) };
   }
 
+  /** Check that all of a newly written clip decodes. Returns its length and `buckets` bars to draw. */
+  async inspect(sound: SoundSlot, buckets = 48): Promise<{ duration: number; peaks: number[] }> {
+    const { mediaPath, duration = 0 } = sound;
+    if (duration >= STREAM_FROM_SEC) {
+      try {
+        return await this.streams.inspect(mediaPath, this.sampleRate, buckets);
+      } catch (error) {
+        console.warn("Could not check a new clip piece by piece; decoding it completely", error);
+        this.streams.forget(mediaPath);
+      }
+    }
+    const buffer = await this.preload(sound);
+    return { duration: buffer.duration, peaks: makeWaveform(buffer, buckets) };
+  }
+
   async play(sound: SoundSlot, signal?: AbortSignal, options: { fresh?: boolean; waitForRouting?: () => Promise<void> } | (() => Promise<void>) = {}): Promise<string | false> {
     const { fresh, waitForRouting } = typeof options === "function" ? { waitForRouting: options } : options;
     if (signal?.aborted || !this.hasLiveRoute(sound.outputTarget)) return false;
