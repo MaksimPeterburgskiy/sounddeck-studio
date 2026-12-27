@@ -3,18 +3,16 @@ const { renameSync } = require("node:fs");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 
-// Replaces `file` with `temporary`, retrying while a Windows antivirus or
-// indexer briefly holds a lock.
-async function replaceFile(temporary, file, { replace = renameSync, platform = process.platform, signal }) {
-  const retryUntil = Date.now() + 1000;
+// Retries while a Windows antivirus or indexer briefly holds a lock.
+async function retryWhileLocked(operation, { platform = process.platform, signal, retryMs = 1000 } = {}) {
+  const retryUntil = Date.now() + retryMs;
   let backoff = 10;
   for (;;) {
-    // No async gap between checking ownership and replacing the file,
+    // No async gap between checking ownership and starting the operation,
     // including retries.
-    signal.throwIfAborted();
+    signal?.throwIfAborted();
     try {
-      replace(temporary, file);
-      return;
+      return await operation();
     } catch (error) {
       const delay = Math.min(backoff, retryUntil - Date.now());
       if (platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error.code) || delay <= 0) throw error;
@@ -22,6 +20,10 @@ async function replaceFile(temporary, file, { replace = renameSync, platform = p
       backoff = Math.min(backoff + 10, 100);
     }
   }
+}
+
+function replaceFile(temporary, file, { replace = renameSync, ...options }) {
+  return retryWhileLocked(() => replace(temporary, file), options);
 }
 
 function createAtomicLibrarySave(file, { fileSystem = fs, replace = renameSync, platform = process.platform } = {}) {
@@ -87,4 +89,4 @@ function createLibrarySaveQueue({ load, save, timeoutMs = 60000 }) {
   };
 }
 
-module.exports = { createLibrarySaveQueue, createAtomicLibrarySave, replaceFile };
+module.exports = { createLibrarySaveQueue, createAtomicLibrarySave, replaceFile, retryWhileLocked };

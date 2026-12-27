@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -7,16 +7,19 @@ import archiveModule from "./boardArchive.cjs";
 
 const { createBoardArchive } = archiveModule;
 
-let root, sourceRoot, mediaRoot, file, archive;
+// Every board fits in version 1, or none does.
+const formats = [["version 1", undefined], ["version 2", 0]];
+
+let root, sourceRoot, mediaRoot, exportRoot, file;
 
 beforeEach(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), "sounddeck-board-"));
   sourceRoot = path.join(root, "source");
   mediaRoot = path.join(root, "media");
-  await fs.mkdir(sourceRoot);
-  await fs.mkdir(mediaRoot);
-  file = path.join(root, "board.sdboard");
-  archive = createBoardArchive();
+  exportRoot = path.join(root, "exports");
+  await Promise.all([sourceRoot, mediaRoot, exportRoot].map((directory) => fs.mkdir(directory)));
+  await fs.writeFile(path.join(root, "library.json"), "{}");
+  file = path.join(exportRoot, "board.sdboard");
 });
 
 afterEach(async () => {
@@ -24,12 +27,17 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
+function createArchive(version1MaxBytes) {
+  return createBoardArchive({ root, mediaRoot, libraryFile: path.join(root, "library.json"), version1MaxBytes });
+}
+
 async function addSound(name, bytes) {
   const mediaPath = path.join(sourceRoot, name);
   await fs.writeFile(mediaPath, bytes);
   return { id: name, title: `Title ${name}`, storedName: name, mediaPath, ext: path.extname(name), volume: 0.4 };
 }
 
+// How earlier releases wrote every board.
 function version1(board, media) {
   return JSON.stringify({ format: "sounddeck-board", version: 1, board, media });
 }
@@ -38,23 +46,36 @@ function restoredBytes(result) {
   return Promise.all(result.board.sounds.map((sound) => fs.readFile(sound.mediaPath)));
 }
 
-async function expectRejected(reason) {
-  expect(await archive.importBoard(file, mediaRoot)).toEqual({ ok: false, reason });
-  expect(await fs.readdir(mediaRoot)).toEqual([]);
+async function expectRejected(bytes, reason) {
+  await fs.writeFile(file, bytes);
+  expect(await createArchive().importBoard(file)).toEqual({ ok: false, reason });
+  await expectNoLeftovers();
 }
 
-describe("board files", () => {
+async function expectNoLeftovers() {
+  expect(await fs.readdir(mediaRoot)).toEqual([]);
+  expect(await fs.readdir(exportRoot)).toEqual(["board.sdboard"]);
+  expect((await fs.readdir(root)).sort()).toEqual(["exports", "library.json", "media", "source"]);
+}
+
+describe.each(formats)("board files in %s", (format, version1MaxBytes) => {
   it("round-trips settings, order and byte-identical audio", async () => {
-    // Empty, smaller than a copy chunk, exactly one chunk, and spanning chunks.
-    const clips = [0, 1000, 1024 * 1024, 2.5 * 1024 * 1024].map((size) => randomBytes(size));
+    // Empty, both base64 paddings, whole and partial chunks.
+    const clips = [0, 1000, 1001, 768 * 1024, 1024 * 1024, 2.5 * 1024 * 1024].map((size) => randomBytes(size));
     const sounds = await Promise.all(clips.map((bytes, index) => addSound(`clip-${index}.wav`, bytes)));
-    const board = { id: "b", name: "Szenen 🎧", color: "#123456", sounds };
+    const board = { id: "b", name: 'Szenen 🎧 ,"media":{', color: "#123456", sounds };
+    const archive = createArchive(version1MaxBytes);
 
     expect(await archive.exportBoard(board, file)).toEqual({ ok: true, filePath: file, missing: 0 });
+    if (format === "version 1") {
+      // Earlier releases must be able to read it.
+      const expected = version1(board, Object.fromEntries(clips.map((bytes, index) => [`clip-${index}.wav`, bytes.toString("base64")])));
+      expect((await fs.readFile(file)).equals(Buffer.from(expected))).toBe(true);
+    }
     await fs.rm(sourceRoot, { recursive: true });
-    const result = await archive.importBoard(file, mediaRoot);
+    const result = await archive.importBoard(file);
 
-    expect(result).toMatchObject({ ok: true, missing: 0, board: { name: "Szenen 🎧", color: "#123456" } });
+    expect(result).toMatchObject({ ok: true, missing: 0, board: { name: board.name, color: "#123456" } });
     expect(result.board.sounds.map(({ title, volume }) => ({ title, volume }))).toEqual(sounds.map(({ title, volume }) => ({ title, volume })));
     for (const [index, sound] of result.board.sounds.entries()) {
       expect(sound.id).not.toBe(sounds[index].id);
@@ -62,93 +83,30 @@ describe("board files", () => {
     }
     const restored = await restoredBytes(result);
     restored.forEach((bytes, index) => expect(bytes.equals(clips[index])).toBe(true));
+    expect((await fs.readdir(root)).sort()).toEqual(["exports", "library.json", "media"]);
   });
 
   it("stores and restores shared audio once", async () => {
     const bytes = randomBytes(300_000);
     const sound = await addSound("shared.mp3", bytes);
+    const archive = createArchive(version1MaxBytes);
     await archive.exportBoard({ sounds: [sound, { ...sound, id: "copy", title: "Copy" }] }, file);
 
     expect((await fs.stat(file)).size).toBeLessThan(2 * bytes.length);
-    const { board } = await archive.importBoard(file, mediaRoot);
+    const { board } = await archive.importBoard(file);
     expect(board.sounds.map((entry) => entry.title)).toEqual(["Title shared.mp3", "Copy"]);
     expect(board.sounds[0].mediaPath).toBe(board.sounds[1].mediaPath);
     expect(await fs.readdir(mediaRoot)).toHaveLength(1);
-  });
-
-  it("imports version 1 files and reports sounds without audio", async () => {
-    const bytes = randomBytes(1000);
-    const sounds = [
-      { id: "a", storedName: "a.wav" },
-      { id: "b", storedName: "a.wav" },
-      { id: "c", storedName: "missing.wav" }
-    ];
-    await fs.writeFile(file, version1({ name: "Old", sounds }, { "a.wav": bytes.toString("base64") }));
-
-    const result = await archive.importBoard(file, mediaRoot);
-    expect(result).toMatchObject({ ok: true, missing: 1, board: { name: "Old" } });
-    expect(await fs.readdir(mediaRoot)).toHaveLength(1);
-    expect((await restoredBytes(result)).map((restored) => restored.equals(bytes))).toEqual([true, true]);
-  });
-
-  it("rejects a version 1 file that is too large to parse", async () => {
-    await fs.writeFile(file, version1({ sounds: [] }, {}));
-    // Sparse, so this takes no real disk space. Node refuses to read it as text.
-    await fs.truncate(file, 3 * 1024 ** 3);
-    await expectRejected("file-too-large");
-  });
-
-  it("writes only app-named audio files inside the media folder", async () => {
-    const data = Buffer.from("x").toString("base64");
-    const names = ["../escape.wav", "..\\escape.wav", "/tmp/escape.wav", "script.exe", "ok.wav"];
-    await fs.writeFile(file, version1({ sounds: names.map((storedName) => ({ storedName, mediaPath: "/etc/passwd" })) },
-      Object.fromEntries(names.map((name) => [name, data]))));
-
-    const { board, missing } = await archive.importBoard(file, mediaRoot);
-    expect(missing).toBe(4);
-    expect(board.sounds).toHaveLength(1);
-    expect(await fs.readdir(mediaRoot)).toEqual([board.sounds[0].storedName]);
-    expect(board.sounds[0].storedName).toMatch(/^[0-9a-f-]{36}\.wav$/);
-    expect((await fs.readdir(root)).sort()).toEqual(["board.sdboard", "media", "source"]);
-  });
-
-  it("rejects truncated, corrupt, newer and unrelated files without leaving audio behind", async () => {
-    const sounds = [await addSound("a.wav", randomBytes(5000)), await addSound("b.wav", randomBytes(5000))];
-    await archive.exportBoard({ sounds }, file);
-    const valid = await fs.readFile(file);
-    const flipped = (offset) => {
-      const bytes = Buffer.from(valid);
-      bytes[offset] ^= 1;
-      return bytes;
-    };
-    const newer = Buffer.from(valid);
-    newer.writeUInt32LE(3, 8);
-
-    for (const [bytes, reason] of [
-      [valid.subarray(0, 10), "damaged-file"],
-      [valid.subarray(0, 100), "damaged-file"],
-      [valid.subarray(0, -1), "damaged-file"],
-      [Buffer.concat([valid, Buffer.from("x")]), "damaged-file"],
-      [flipped(12), "damaged-file"], // Manifest length
-      [flipped(40), "damaged-file"], // Manifest
-      [flipped(valid.length - 100), "damaged-file"], // Last clip, after the first was written
-      [newer, "newer-version"],
-      ["", "unreadable-file"],
-      ["not json", "unreadable-file"],
-      ['{"format":"other"}', "not-a-board-backup"]
-    ]) {
-      await fs.writeFile(file, bytes);
-      await expectRejected(reason);
-    }
   });
 
   it("reports sounds whose source audio is gone", async () => {
     const kept = await addSound("kept.wav", randomBytes(10));
     const gone = await addSound("gone.wav", randomBytes(10));
     await fs.rm(gone.mediaPath);
+    const archive = createArchive(version1MaxBytes);
 
     expect(await archive.exportBoard({ sounds: [gone, kept] }, file)).toMatchObject({ ok: true, missing: 1 });
-    const result = await archive.importBoard(file, mediaRoot);
+    const result = await archive.importBoard(file);
     expect(result).toMatchObject({ ok: true, missing: 1 });
     expect(result.board.sounds.map((sound) => sound.title)).toEqual(["Title kept.wav"]);
   });
@@ -162,34 +120,126 @@ describe("board files", () => {
       ? Promise.reject(Object.assign(new Error("I/O error"), { code: "EIO" }))
       : open(target, ...args));
 
-    expect(await archive.exportBoard({ sounds }, file)).toEqual({ ok: false, reason: "failed" });
+    expect(await createArchive(version1MaxBytes).exportBoard({ sounds }, file)).toEqual({ ok: false, reason: "failed" });
     expect(await fs.readFile(file, "utf8")).toBe("previous backup");
-    expect((await fs.readdir(root)).sort()).toEqual(["board.sdboard", "media", "source"]);
+    await expectNoLeftovers();
   });
 
-  it.each(["export", "import"])("removes partial files when the app quits during an %s", async (kind) => {
-    const sounds = [await addSound("a.wav", randomBytes(10)), await addSound("b.wav", randomBytes(10))];
-    await archive.exportBoard({ sounds }, file);
-    const before = await fs.readFile(file);
-    const partialRoot = kind === "export" ? root : mediaRoot;
-    const listed = await fs.readdir(partialRoot);
-    const open = fs.open;
-    let opened = 0;
-    let synchronouslyLeft;
-    vi.spyOn(fs, "open").mockImplementation(async (...args) => {
-      const handle = await open(...args);
-      // The third open is the second clip, after partial output exists.
-      if (++opened === 3) {
-        archive.cancel();
-        synchronouslyLeft = (await fs.readdir(partialRoot)).sort();
-      }
-      return handle;
-    });
+  it("rejects truncated and corrupt files without leaving audio behind", async () => {
+    const sounds = [await addSound("a.wav", randomBytes(5000)), await addSound("b.wav", randomBytes(5000))];
+    await createArchive(version1MaxBytes).exportBoard({ sounds }, file);
+    const valid = await fs.readFile(file);
+    for (const length of [10, 100, valid.length - 3000, valid.length - 1]) {
+      await expectRejected(valid.subarray(0, length), length === 10 && format === "version 1" ? "unreadable-file" : "damaged-file");
+    }
+    // In the last clip, after the first was written.
+    const corrupt = Buffer.from(valid);
+    corrupt[valid.length - 100] = 0;
+    await expectRejected(corrupt, "damaged-file");
+  });
 
-    const result = kind === "export" ? archive.exportBoard({ sounds }, file) : archive.importBoard(file, mediaRoot);
-    expect(await result).toEqual({ ok: false, canceled: true });
-    expect(synchronouslyLeft).toEqual(listed.sort());
-    expect((await fs.readdir(partialRoot)).sort()).toEqual(listed);
+  it.each(["export", "import"])("removes partial files when the app quits or crashes during an %s", async (kind) => {
+    const sounds = [await addSound("a.wav", randomBytes(10)), await addSound("b.wav", randomBytes(10))];
+    await createArchive(version1MaxBytes).exportBoard({ sounds }, file);
+    const before = await fs.readFile(file);
+    const open = fs.open;
+    for (const ending of ["quit", "crash"]) {
+      const archive = createArchive(version1MaxBytes);
+      const paused = Promise.withResolvers();
+      const resume = Promise.withResolvers();
+      let opened = 0;
+      const spy = vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+        const handle = await open(...args);
+        // The third open is the second clip, after partial output exists.
+        if (++opened === 3) {
+          paused.resolve();
+          await resume.promise;
+        }
+        return handle;
+      });
+      const result = kind === "export" ? archive.exportBoard({ sounds }, file) : archive.importBoard(file);
+      await paused.promise;
+      expect([...await fs.readdir(mediaRoot), ...await fs.readdir(exportRoot)].length).toBeGreaterThan(1);
+
+      if (ending === "quit") archive.cancel();
+      else await createArchive().removeLeftovers();
+      expect(await fs.readdir(mediaRoot)).toEqual([]);
+      expect(await fs.readdir(exportRoot)).toEqual(["board.sdboard"]);
+
+      archive.cancel();
+      resume.resolve();
+      expect(await result).toEqual({ ok: false, canceled: true });
+      spy.mockRestore();
+      await expectNoLeftovers();
+    }
     expect((await fs.readFile(file)).equals(before)).toBe(true);
   });
+});
+
+describe("board file compatibility", () => {
+  it("uses version 1 up to the size limit and version 2 above it", async () => {
+    const board = { sounds: [await addSound("a.wav", randomBytes(3000))] };
+    await createArchive().exportBoard(board, file);
+    const { size } = await fs.stat(file);
+    for (const [limit, start] of [[size + 1, "{"], [size - 1, "S"]]) {
+      await createArchive(limit).exportBoard(board, file);
+      expect((await fs.readFile(file, "utf8"))[0]).toBe(start);
+    }
+  });
+
+  it("imports reformatted version 1 files", async () => {
+    const bytes = randomBytes(1000);
+    const sounds = [{ storedName: "a.wav" }, { storedName: "missing.wav" }, null];
+    await fs.writeFile(file, JSON.stringify(JSON.parse(version1({ name: "Old", sounds }, { "a.wav": bytes.toString("base64") })), null, 2));
+    const result = await createArchive().importBoard(file);
+    expect(result).toMatchObject({ ok: true, missing: 2, board: { name: "Old" } });
+    expect((await restoredBytes(result))[0].equals(bytes)).toBe(true);
+  });
+
+  it("writes only app-named audio files inside the media folder", async () => {
+    const data = Buffer.from("x").toString("base64");
+    const names = ["../escape.wav", "..\\escape.wav", "/tmp/escape.wav", "script.exe", "ok.wav"];
+    await fs.writeFile(file, version1({ sounds: names.map((storedName) => ({ storedName, mediaPath: "/etc/passwd" })) },
+      Object.fromEntries(names.map((name) => [name, data]))));
+
+    const { board, missing } = await createArchive().importBoard(file);
+    expect(missing).toBe(4);
+    expect(board.sounds).toHaveLength(1);
+    expect(await fs.readdir(mediaRoot)).toEqual([board.sounds[0].storedName]);
+    expect(board.sounds[0].storedName).toMatch(/^[0-9a-f-]{36}\.wav$/);
+    expect((await fs.readdir(root)).sort()).toEqual(["exports", "library.json", "media", "source"]);
+  });
+
+  it("rejects newer, damaged, unrelated and oversized files", async () => {
+    await createArchive(0).exportBoard({ sounds: [await addSound("a.wav", randomBytes(10))] }, file);
+    const valid = await fs.readFile(file);
+    const newer = Buffer.from(valid);
+    newer.writeUInt32LE(3, 8);
+    const badManifest = Buffer.from(valid);
+    badManifest[40] ^= 1;
+    await expectRejected(newer, "newer-version");
+    await expectRejected(badManifest, "damaged-file");
+    await expectRejected(Buffer.concat([valid, Buffer.from("x")]), "damaged-file");
+    await expectRejected("", "unreadable-file");
+    await expectRejected("not json", "unreadable-file");
+    await expectRejected('{"format":"other"}', "not-a-board-backup");
+
+    vi.spyOn(fs, "readFile").mockRejectedValue(new RangeError("Invalid string length"));
+    await expectRejected("{ }", "file-too-large");
+  });
+});
+
+it("never removes audio the library uses, or files it didn't create", async () => {
+  const name = (extension) => `${randomUUID()}.${extension}`;
+  const used = path.join(mediaRoot, name("wav"));
+  const unused = path.join(mediaRoot, name("wav"));
+  const unrelated = [path.join(mediaRoot, "keep.wav"), path.join(exportRoot, "notes.tmp"), path.join(exportRoot, name("wav"))];
+  await Promise.all([used, unused, ...unrelated].map((target) => fs.writeFile(target, "x")));
+  await fs.writeFile(path.join(root, "library.json"), JSON.stringify({ boards: [{ sounds: [{ mediaPath: used }] }] }));
+  await fs.writeFile(path.join(root, `board-transfer-${randomUUID()}.json`), JSON.stringify([used, unused, ...unrelated]));
+
+  await createArchive().removeLeftovers();
+  expect((await fs.readdir(mediaRoot)).sort()).toEqual(["keep.wav", path.basename(used)].sort());
+  expect(await fs.readdir(exportRoot)).toHaveLength(2);
+  expect((await fs.readdir(root)).sort()).toEqual(["exports", "library.json", "media", "source"]);
 });

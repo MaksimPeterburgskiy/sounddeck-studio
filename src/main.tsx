@@ -47,6 +47,7 @@ import {
 import { NOISE_SUPPRESSION_LIMIT_STOPS, NOISE_SUPPRESSION_MODELS, NOISE_SUPPRESSION_UNLIMITED_DB, formatNoiseSuppressionLimit, noiseSuppressionSummary } from "./lib/noiseSuppressionModels";
 import { createAudioControlQueue, persistControlLibrary } from "./lib/audioControlQueue";
 import { AudioEngine, disabledMicrophoneProcessingStatus } from "./lib/audioEngine";
+import { boardImportError, boardImportedMessage } from "./lib/boardFiles";
 import { CONTROL_DEFAULT_PORT } from "./lib/controlProtocol";
 import { beginAudioConfiguration, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
 import { createControlCancellation } from "./lib/controlCancellation";
@@ -1142,30 +1143,16 @@ function App() {
     });
   }
 
-  async function exportBoard(board: SoundBoard) {
-    const result: Awaited<ReturnType<typeof window.sounddeck.exportBoard>> =
-      await window.sounddeck.exportBoard(board).catch(() => ({ ok: false }));
-    if (result.canceled) return;
-    if (!result.ok) {
-      setMessage(result.reason === "disk-full" ? `Not enough disk space to export ${board.name}` : `Couldn't export ${board.name}`);
-      return;
-    }
-    setMessage(`Exported ${board.name}${missingAudioNotice(result.missing)}`);
-  }
-
   async function restoreBoard() {
     // A large import takes a while, so the user can edit or switch boards before it finishes.
     const boardId = libraryRef.current?.activeBoardId;
-    const result: Awaited<ReturnType<typeof window.sounddeck.importBoard>> =
-      await window.sounddeck.importBoard().catch(() => ({ ok: false }));
-    if (result.canceled) return;
-    const restored = result.board;
-    if (!result.ok || !restored) {
-      setMessage(boardImportError(result.reason));
+    const result = await window.sounddeck.importBoard();
+    if (!result.ok || !result.board) {
+      if (!result.canceled) setMessage(boardImportError(result.reason));
       return;
     }
     const library = libraryRef.current!;
-    const imported = normalizeLibrary({ ...library, boards: [restored], activeBoardId: restored.id }).boards[0];
+    const imported = normalizeLibrary({ ...library, boards: [result.board], activeBoardId: result.board.id }).boards[0];
     const replaced = library.boards.find((board) => board.id === boardId);
     if (!replaced) {
       deleteMediaFiles(imported.sounds, library.boards);
@@ -1178,7 +1165,7 @@ function App() {
     updateLibrary((current) => ({ ...current, boards }));
     setSelectedSoundId("");
     setEditingClipId("");
-    setMessage(`${replaced.name === imported.name ? "Restored" : "Replaced board with"} ${imported.name}${missingAudioNotice(result.missing)}`);
+    setMessage(boardImportedMessage(replaced.name, imported.name, result.missing));
   }
 
   function changeSettings(patch: Partial<SoundLibrary["settings"]>) {
@@ -1484,7 +1471,7 @@ function App() {
             <div className="topActions">
               <button title="Open the library folder" onClick={() => void window.sounddeck.revealLibrary()}><FolderOpen size={16} /> Library</button>
               <button onClick={() => setUrlImportOpen(true)}><Link size={16} /> Import from URL</button>
-              <button title={`Save ${activeBoard.name} and its sounds to a .sdboard file`} onClick={() => void exportBoard(activeBoard)}><Upload size={16} /> Export board</button>
+              <button title={`Save ${activeBoard.name} and its sounds to a .sdboard file`} onClick={() => void window.sounddeck.exportBoard(activeBoard)}><Upload size={16} /> Export board</button>
               <button title={`Import a .sdboard file to replace ${activeBoard.name} and its sounds`} onClick={() => void restoreBoard()}><Download size={16} /> Import board</button>
             </div>
           )}
@@ -1625,18 +1612,6 @@ function App() {
       )}
     </main>
   );
-}
-
-function missingAudioNotice(count = 0) {
-  return count ? `. ${count} sound${count === 1 ? " has" : "s have"} no audio file` : "";
-}
-
-function boardImportError(reason?: string) {
-  if (reason === "damaged-file") return "The board file is damaged or incomplete";
-  if (reason === "newer-version") return "Update SoundDeck to open this board file";
-  if (reason === "file-too-large") return "The board file is too large to import. Export it again from this version of SoundDeck.";
-  if (reason === "disk-full") return "Not enough disk space to import the board";
-  return "Couldn't read the board file";
 }
 
 function UrlImportModal({ onClose, onImport }: { onClose: () => void; onImport: (urls: string[]) => Promise<MediaImportResult[]> }) {

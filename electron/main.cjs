@@ -183,7 +183,7 @@ const externalControl = createExternalControlBridge({
   }
 });
 
-const boardArchive = createBoardArchive();
+const boardArchive = createBoardArchive({ root: appRoot(), mediaRoot: mediaRoot(), libraryFile: libraryFile() });
 let micRestoration;
 const shutdownLifecycle = createShutdownLifecycle({
   onShutdown: (reason) => {
@@ -1173,6 +1173,7 @@ app.whenReady().then(async () => {
   createTray();
   if (shutdownLifecycle.isShuttingDown()) return;
   corsair.start();
+  void boardArchive.removeLeftovers();
   setupAutoUpdates();
 });
 
@@ -1236,6 +1237,26 @@ handleTrustedIpc("library:reveal", async () => {
   return { ok: true };
 });
 
+// Shown as a dialog so nobody relies on a backup that failed or is incomplete.
+function exportNotice(name, { ok, canceled, reason, missing }) {
+  if (canceled) return null;
+  if (!ok) {
+    return {
+      type: "error",
+      message: `Couldn't export “${name}”`,
+      detail: reason === "disk-full"
+        ? "There isn't enough disk space. If you were replacing a file, it hasn't changed."
+        : "Check that you can save files in that folder, then try again. If you were replacing a file, it hasn't changed."
+    };
+  }
+  if (!missing) return null;
+  return {
+    type: "warning",
+    message: missing === 1 ? "1 sound wasn't exported" : `${missing} sounds weren't exported`,
+    detail: missing === 1 ? `Its audio file is missing from “${name}”.` : `Their audio files are missing from “${name}”.`
+  };
+}
+
 handleTrustedIpc("board:export", async (_event, board) => {
   const target = await dialog.showSaveDialog(mainWindow, {
     title: board?.name ? `Export “${board.name}”` : "Export board",
@@ -1244,7 +1265,10 @@ handleTrustedIpc("board:export", async (_event, board) => {
   });
   if (target.canceled || !target.filePath) return { ok: false, canceled: true };
   // Audio bytes are embedded so the backup stays valid after the originals are deleted.
-  return boardArchive.exportBoard(board, target.filePath);
+  const result = await boardArchive.exportBoard(board, target.filePath);
+  const notice = exportNotice(sanitizeName(board?.name), result);
+  if (notice && mainWindow) void dialog.showMessageBox(mainWindow, notice);
+  return result;
 });
 
 handleTrustedIpc("board:import", async () => {
@@ -1257,7 +1281,7 @@ handleTrustedIpc("board:import", async () => {
   });
   if (picked.canceled || !picked.filePaths[0]) return { ok: false, canceled: true };
   await ensureLibrary();
-  return boardArchive.importBoard(picked.filePaths[0], mediaRoot());
+  return boardArchive.importBoard(picked.filePaths[0]);
 });
 
 handleTrustedIpc("media:import", async (_event, filePaths) => {
