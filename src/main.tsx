@@ -64,6 +64,7 @@ import type { MicParamField } from "./lib/micFilters";
 import { installDevBridge } from "./lib/devBridge";
 import { dismissPluginUpdate, isPluginUpdateDismissed, pluginInstallError } from "./lib/streamdeckPrompts";
 import { TitleBar } from "./titleBar";
+import { replaceMedia } from "./lib/replaceMedia";
 import { cancelTopLevelDrag } from "./lib/drop";
 import type { AppCapabilities, AudioSettings, CorsairState, HotkeyBinding, HotkeyResult, MediaImportResult, MicChainEntry, MicEqBand, MicFilter, RetriggerMode, SoundBoard, SoundDeckPlatform, SoundEffects, SoundLibrary, SoundSlot, StartupSettings, StreamDeckStatus, UpdateChannel, UpdateChannelState, UpdateStatus, VirtualBackend } from "./types";
 import { SettingsCard, SettingsNotice, SettingsRow, SettingsRowList, Switch } from "./settingsControls";
@@ -820,6 +821,18 @@ function App() {
     }));
   }
 
+  function replaceSoundMedia(sound: SoundSlot, patch: Partial<SoundSlot>) {
+    replaceMedia(sound.mediaPath, {
+      update: () => updateSound(sound.id, patch),
+      save: () => persistControlLibrary(libraryRef.current!, controlSavedLibrariesRef.current, window.sounddeck.saveLibrary),
+      getLibrary: () => libraryRef.current,
+      deleteMedia: (mediaPath) => {
+        engineRef.current?.invalidate(mediaPath);
+        return window.sounddeck.deleteMedia(mediaPath);
+      }
+    }).catch(() => setMessage("Couldn't save the library"));
+  }
+
   function addImportedSounds(results: MediaImportResult[]) {
     if (!activeBoard) return;
     const successful = results.filter((result) => result.ok);
@@ -1534,8 +1547,8 @@ function App() {
                 sound={editingClipSound}
                 engine={engineRef.current}
                 onChange={(patch) => updateSound(editingClipSound.id, patch)}
+                onReplaceMedia={(patch) => replaceSoundMedia(editingClipSound, patch)}
                 onClose={() => setEditingClipId("")}
-                mediaUsedElsewhere={(mediaPath) => library.boards.some((board) => board.sounds.some((candidate) => candidate.id !== editingClipSound.id && candidate.mediaPath === mediaPath))}
               />
             )}
           </div>
@@ -2483,12 +2496,12 @@ function clipCutError(reason?: string) {
   }
 }
 
-function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
+function ClipEditor({ sound, engine, onChange, onReplaceMedia, onClose }: {
   sound: SoundSlot;
   engine: AudioEngine | null;
   onChange: (patch: Partial<SoundSlot>) => void;
+  onReplaceMedia: (patch: Partial<SoundSlot>) => void;
   onClose: () => void;
-  mediaUsedElsewhere: (mediaPath: string) => boolean;
 }) {
   const [buffer, setBuffer] = useState<AudioBuffer | null>(null);
   const [resetting, spinReset] = useIconSpin();
@@ -2683,7 +2696,6 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
     if (!engine || cropping) return;
     setCropping(true);
     setCropError("");
-    const oldPath = sound.mediaPath;
     try {
       const result = await window.sounddeck.cropMedia({ mediaPath: sound.mediaPath, ext: sound.ext, startSec: start, endSec: end, rate, sampleRate: buffer?.sampleRate });
       if (!result.ok || !result.mediaPath) {
@@ -2702,7 +2714,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
         setCropping(false);
         return;
       }
-      onChange({
+      onReplaceMedia({
         mediaPath: result.mediaPath,
         storedName: result.storedName,
         size: result.size,
@@ -2714,11 +2726,6 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
         duration: decoded.duration,
         waveform: makeWaveform(decoded)
       });
-      // Only remove the old file if no other slot still points at it (e.g. imported duplicates).
-      if (oldPath && oldPath !== result.mediaPath && !mediaUsedElsewhere(oldPath)) {
-        engine.invalidate(oldPath);
-        await window.sounddeck.deleteMedia(oldPath).catch(() => undefined);
-      }
       onClose();
     } catch (error) {
       console.error("Clip cut failed", error);
