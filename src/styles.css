@@ -602,6 +602,18 @@ small { color: var(--text-dim); font-size: 12px; }
   transition: transform 0.15s ease, border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
+/* Keep the finished fade in place (fill both). Without a held transform animation
+   on each pad, Chromium spends about twice as long painting while a fully mounted
+   board scrolls. will-change doesn't have the same effect. */
+.pad.fadeIn { animation: padIn 0.4s cubic-bezier(0.2, 0.9, 0.3, 1) both; }
+.pad.fadeIn:nth-child(2) { animation-delay: 0.04s; }
+.pad.fadeIn:nth-child(3) { animation-delay: 0.08s; }
+.pad.fadeIn:nth-child(4) { animation-delay: 0.12s; }
+.pad.fadeIn:nth-child(5) { animation-delay: 0.16s; }
+.pad.fadeIn:nth-child(6) { animation-delay: 0.2s; }
+.pad.fadeIn:nth-child(n + 7) { animation-delay: 0.24s; }
+@keyframes padIn { from { opacity: 0; transform: translateY(14px) scale(0.97); } }
+
 .pad::before {
   content: "";
   position: absolute;
@@ -623,6 +635,7 @@ small { color: var(--text-dim); font-size: 12px; }
   border-color: var(--pad);
   animation: padGlow 1.2s ease-in-out infinite;
 }
+.pad.fadeIn.playing { animation: padIn 0.4s cubic-bezier(0.2, 0.9, 0.3, 1) both, padGlow 1.2s ease-in-out infinite; }
 @keyframes padGlow {
   0%, 100% { box-shadow: 0 0 0 1px var(--pad), 0 0 22px color-mix(in srgb, var(--pad) 35%, transparent), var(--pad-shadow); }
   50% { box-shadow: 0 0 0 1px var(--pad), 0 0 8px color-mix(in srgb, var(--pad) 20%, transparent), var(--pad-shadow); }

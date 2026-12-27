@@ -1877,8 +1877,9 @@ function PadGrid({ gridRef, layoutRef, sounds, outputLabels, engine, selectedId,
     };
   }, [windowed, updateRows]);
 
-  // Fade in pads that are new to the board, and slide the others to their new
-  // slots whenever the order changes. Pads that only scroll into view do neither.
+  // Fade in pads that are new to a windowed board (CSS does it on others), and
+  // slide the rest to their new slots whenever the order changes. Pads that only
+  // scroll into view do neither.
   // Slides start from the previous slot rather than the on-screen position, so
   // rapid reorders don't compound into jumpy deltas.
   useLayoutEffect(() => {
@@ -1892,7 +1893,7 @@ function PadGrid({ gridRef, layoutRef, sounds, outputLabels, engine, selectedId,
       const to = indexes.get(pad.dataset.soundId!)!;
       if (from === to) return;
       if (from === undefined) {
-        pad.animate(
+        if (windowed) pad.animate(
           { opacity: [0, 1], transform: ["translateY(14px) scale(0.97)", "none"] },
           { duration: 400, delay: Math.min(order, 6) * 40, easing: "cubic-bezier(0.2, 0.9, 0.3, 1)", fill: "backwards" }
         );
@@ -2000,6 +2001,8 @@ const SoundPad = React.memo(function SoundPad(props: PadActions & {
   dragging: boolean;
 }) {
   const { sound } = props;
+  // Decided on mount, so crossing FULL_GRID_PADS doesn't fade the whole board again.
+  const [fadeIn] = useState(!props.position);
   const heldPointers = useRef(new Map<number, string>());
   const heldKeys = useRef(new Map<string, string>());
   const onReleaseRef = useRef(props.onRelease);
@@ -2036,7 +2039,7 @@ const SoundPad = React.memo(function SoundPad(props: PadActions & {
     : sound.duration;
   return (
     <article
-      className={`pad${props.selected ? " selected" : ""}${props.playing ? " playing" : ""}${props.dragging ? " dragging" : ""}`}
+      className={`pad${fadeIn ? " fadeIn" : ""}${props.selected ? " selected" : ""}${props.playing ? " playing" : ""}${props.dragging ? " dragging" : ""}`}
       data-sound-id={sound.id}
       aria-label={props.position ? sound.title : undefined}
       aria-posinset={props.position}
