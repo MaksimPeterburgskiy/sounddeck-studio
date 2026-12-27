@@ -37,7 +37,6 @@ interface Run {
  */
 export class ClipStreamNode {
   onended: (() => void) | null = null;
-  fallbackBuffer?: AudioBuffer;
   private readonly output: GainNode;
   private readonly chunks: ScheduledChunk[] = [];
   private run?: Run;
@@ -235,7 +234,7 @@ export class ClipStreamNode {
       if (this.stopped || this.recovering) throw error;
       this.recovering = true;
       void this.decoding.return().catch(() => undefined);
-      const buffer = this.fallbackBuffer ?? await this.recover(error);
+      const buffer = await this.recover(error);
       this.decoding = restOf(buffer, this.region, this.context.sampleRate, this.decodedTo);
       return this.decoding.next();
     }
@@ -264,10 +263,11 @@ function withDeadline<T>(work: Promise<T>, ms: number) {
 export class ClipStream {
   /** Called once the clip has finished on every output. */
   onended: (() => void) | null = null;
+  onDispose?: () => void;
   private readonly playing: Set<ClipStreamNode>;
   private clockCheck?: ReturnType<typeof setTimeout>;
 
-  constructor(readonly duration: number, private readonly nodes: Map<AudioContext, ClipStreamNode>, readonly mediaPath: string) {
+  constructor(readonly duration: number, private readonly nodes: Map<AudioContext, ClipStreamNode>) {
     this.playing = new Set(nodes.values());
     for (const node of this.playing) {
       node.onended = () => {
@@ -282,14 +282,12 @@ export class ClipStream {
     return this.nodes.get(context)!;
   }
 
-  keepFallback(buffer: AudioBuffer) {
-    for (const node of this.playing) node.fallbackBuffer = buffer;
-  }
-
   dispose() {
     clearTimeout(this.clockCheck);
     this.onended = null;
     for (const node of this.nodes.values()) node.stop();
+    this.onDispose?.();
+    this.onDispose = undefined;
   }
 
   private finish() {
@@ -329,13 +327,19 @@ export class ClipStreams {
     opened.forEach((result, index) => {
       if (result.status === "fulfilled") nodes.set(contexts[index], result.value);
     });
-    const stream = new ClipStream(duration, nodes, mediaPath);
+    const stream = new ClipStream(duration, nodes);
     const failed = opened.find((result) => result.status === "rejected");
     if (failed) {
       stream.dispose();
       throw failed.reason;
     }
     return stream;
+  }
+
+  async waveform(mediaPath: string, duration: number, rate: number, buckets: number, signal: AbortSignal) {
+    const decoder = await this.decoder(mediaPath, duration);
+    signal.throwIfAborted();
+    return decoder.waveform(rate, buckets, signal);
   }
 
   forget(mediaPath: string) {

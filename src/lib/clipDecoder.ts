@@ -2,6 +2,7 @@ import { ADTS, AudioSampleSink, CustomSource, EncodedPacketSink, FLAC, Input, ty
 import { countAacFrames } from "./rawAac";
 import { RecordedOpus } from "./recordedOpus";
 import { ClipResampler } from "./clipResampler";
+import { barHeight } from "./waveform";
 
 /** A run of `frames` frames of the clip, starting `offsetSec` into the buffer. */
 export interface ClipChunk {
@@ -100,6 +101,25 @@ export class ClipDecoder {
     // to output frames and can drop the last input sample needed by the resampler.
     const sourceDuration = counted !== null || format === WAVE || format === FLAC ? stated : duration;
     return new ClipDecoder(track, config.numberOfChannels, config.sampleRate, Math.round(sourceDuration * config.sampleRate), firstPacket, recording, rawAac);
+  }
+
+  /** The bars makeWaveform draws for the clip decoded at `rate`, holding only a few seconds of audio at a time. */
+  async waveform(rate: number, buckets: number, signal?: AbortSignal) {
+    // Converting to a higher rate wouldn't change the average level.
+    const ownRate = Math.min(this.sourceRate, rate);
+    const endSec = this.length / this.sourceRate;
+    const block = Math.max(1, Math.floor(Math.round(endSec * ownRate) / buckets));
+    const sums = new Array<number>(buckets).fill(0);
+    let position = 0;
+    for await (const { buffer, frames } of this.chunks({ startSec: 0, endSec, loop: false }, ownRate)) {
+      signal?.throwIfAborted();
+      const data = buffer.getChannelData(0);
+      for (let frame = 0; frame < frames; frame += 1, position += 1) {
+        const bucket = Math.floor(position / block);
+        if (bucket < buckets) sums[bucket] += Math.abs(data[frame]);
+      }
+    }
+    return sums.map((sum) => barHeight(sum / block));
   }
 
   /** Decode a region of the clip at `rate`, piece by piece. */

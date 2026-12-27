@@ -2,6 +2,7 @@ import { BufferTarget, EncodedAudioPacketSource, EncodedPacket, Output, WebMOutp
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ClipDecoder, type ClipRegion } from "./clipDecoder";
 import { FakeAudioBuffer } from "./testing/webAudioFakes";
+import { makeWaveform } from "./waveform";
 
 const RATE = 8000;
 
@@ -85,6 +86,33 @@ describe("ClipDecoder", () => {
     const frames = await framesOf(3, { startSec: 0.5, endSec: 2, loop: false }, Infinity, 48000);
     expect(frames).toHaveLength(72000);
     expect(Math.abs(frames[36000] - 10000)).toBeLessThan(20);
+  });
+
+  it("draws the same bars as the completely decoded clip", async () => {
+    const seconds = 130.01;
+    const file = countingWav(Math.round(RATE * seconds));
+    serve(file);
+    const decoded = new FakeAudioBuffer(1, Math.round(RATE * seconds), RATE);
+    decoded.getChannelData(0).forEach((_, frame, data) => { data[frame] = (frame % 30000) / 32768; });
+    const decoder = await ClipDecoder.open("clip.wav", seconds);
+    const expected = makeWaveform(decoded as unknown as AudioBuffer, 120);
+    for (const rate of [RATE, RATE * 6]) {
+      const bars = await decoder.waveform(rate, 120);
+      expect(bars).toHaveLength(120);
+      bars.forEach((bar, index) => expect(bar).toBeCloseTo(expected[index], 9));
+    }
+  });
+
+  it("stops reading when the bars aren't needed any more", async () => {
+    const readMediaRange = serve(countingWav(RATE * 400));
+    const decoder = await ClipDecoder.open("clip.wav", 400);
+    const closed = new AbortController();
+    const bars = decoder.waveform(RATE, 120, closed.signal);
+    closed.abort();
+    await expect(bars).rejects.toThrow();
+    const reads = readMediaRange.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(readMediaRange.mock.calls.length).toBe(reads);
   });
 
   it("keeps the last input sample when the imported duration was rounded down to an output frame", async () => {

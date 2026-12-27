@@ -1932,27 +1932,119 @@ describe("AudioEngine long clips", () => {
     await engine.dispose();
   });
 
-  it("finishes an active stream from the editor's buffer after a permanent cut removes the file", async () => {
-    const removed = deferred<void>();
-    openDecoder.mockImplementation(async () => ({
-      async *chunks(_region: ClipRegion, rate: number) {
-        yield { buffer: {} as AudioBuffer, frames: rate };
-        await removed.promise;
-        throw new Error("file removed");
-      }
-    }) as unknown as ClipDecoder);
-    const engine = new AudioEngine(playbackSettings, vi.fn());
-    const sound = long({ trimEndSec: 2 });
-    await engine.play(sound);
-    const original = await engine.preload(sound);
-    engine.invalidate(sound.mediaPath);
-    vi.mocked(window.sounddeck.readMedia).mockRejectedValue(new Error("file removed"));
-    removed.resolve();
+  describe("in the clip editor", () => {
+    let regions: ClipRegion[];
 
-    await vi.waitFor(() => expect(monitorContext().bufferSources).toHaveLength(2));
-    expect(monitorContext().bufferSources[1].buffer).toBe(original);
-    expect(window.sounddeck.readMedia).toHaveBeenCalledTimes(1);
+    beforeEach(() => {
+      regions = [];
+      openDecoder.mockImplementation(async () => ({
+        async *chunks(region: ClipRegion, rate: number) {
+          regions.push(region);
+          try {
+            for (let at = region.startSec; at < region.endSec; at += 1) yield { buffer: {} as AudioBuffer, frames: Math.round(Math.min(1, region.endSec - at) * rate) };
+          } finally {
+            closed();
+          }
+        },
+        waveform: async (_rate: number, buckets: number) => Array(buckets).fill(0.5)
+      }) as unknown as ClipDecoder);
+    });
+
+    it("previews the trimmed clip from the playhead, once, without reading the whole file", async () => {
+      const engine = new AudioEngine(playbackSettings, vi.fn());
+      const sound = long({ trimStartSec: 30, trimEndSec: 45, loop: true });
+      const starting = engine.previewPlay(sound, 40, 1);
+      // Pausable from the start: the editor would otherwise show it as stopped.
+      expect(engine.isPreviewing()).toBe(true);
+      await starting;
+      expect(regions).toEqual([{ startSec: 40, endSec: 45, loop: false }]);
+      expect(engine.isPreviewing()).toBe(true);
+      expect(engine.getPreviewPosition()).toBeCloseTo(40, 1);
+      engine.previewPause();
+      expect(engine.isPreviewing()).toBe(false);
+      await vi.waitFor(() => expect(closed).toHaveBeenCalledTimes(1));
+
+      // Dropping the playhead on the end plays the last moment, like a decoded clip.
+      await engine.previewPlay(sound, 45, 1);
+      expect(regions[1]).toEqual({ startSec: 44.99, endSec: 45, loop: false });
+      expect(window.sounddeck.readMedia).not.toHaveBeenCalled();
+      await engine.dispose();
+    });
+
+    it("stops at the end of the clip and lets the output sleep", async () => {
+      const engine = new AudioEngine(playbackSettings, vi.fn());
+      await engine.previewPlay(long({ trimEndSec: 1 }), 0, 1);
+      await new Promise((resolve) => setTimeout(resolve));
+      monitorContext().bufferSources.forEach((source) => source.onended?.());
+      await vi.waitFor(() => expect(engine.isPreviewing()).toBe(false));
+      expect(engine.getPreviewPosition()).toBe(1);
+      expect(monitorContext().state).toBe("suspended");
+      await engine.dispose();
+    });
+
+    it("closes a preview that is paused while it opens, without a sound", async () => {
+      const engine = new AudioEngine(playbackSettings, vi.fn());
+      const starting = engine.previewPlay(long(), 40, 1);
+      engine.previewPause();
+      await starting;
+      expect(engine.isPreviewing()).toBe(false);
+      expect(engine.getPreviewPosition()).toBe(40);
+      expect(monitorContext().bufferSources).toHaveLength(0);
+      await vi.waitFor(() => expect(closed).toHaveBeenCalledTimes(1));
+      await engine.dispose();
+    });
+
+    it("draws the clip without reading the whole file", async () => {
+      const engine = new AudioEngine(playbackSettings, vi.fn());
+      expect(await engine.waveform(long(), 120, new AbortController().signal)).toEqual({ duration: 600, peaks: Array(120).fill(0.5) });
+      expect(window.sounddeck.readMedia).not.toHaveBeenCalled();
+      await engine.dispose();
+    });
+
+    it("draws and previews the completely decoded clip when it can't be streamed", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      openDecoder.mockRejectedValue(new Error("unsupported"));
+      const engine = new AudioEngine(playbackSettings, vi.fn());
+      const { duration, peaks } = await engine.waveform(long(), 120, new AbortController().signal);
+      expect([duration, peaks.length]).toEqual([2, 120]);
+      await engine.previewPlay(long(), 0.5, 1);
+      expect(monitorContext().bufferSources[0].start).toHaveBeenCalledWith(0, 0.5, 1.5);
+      expect(window.sounddeck.readMedia).toHaveBeenCalledTimes(1);
+      await engine.dispose();
+    });
+
+    it("doesn't fall back to a complete decode when the editor closes", async () => {
+      const engine = new AudioEngine(playbackSettings, vi.fn());
+      const editor = new AbortController();
+      const drawing = engine.waveform(long(), 120, editor.signal);
+      editor.abort();
+      await expect(drawing).rejects.toThrow();
+      expect(window.sounddeck.readMedia).not.toHaveBeenCalled();
+      await engine.play(long());
+      expect(openDecoder).toHaveBeenCalledTimes(1);
+      await engine.dispose();
+    });
+  });
+
+  it("keeps the original file after a permanent cut until the last streaming pad stops", async () => {
+    const remove = vi.fn(async () => ({ ok: true }));
+    window.sounddeck.deleteMedia = remove;
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const sound = long();
+    await engine.play(sound);
+    const first = monitorContext().bufferSources[0];
+    const second = engine.play({ ...sound, id: "other" });
+    engine.deleteAfterCut(sound.mediaPath);
+    await second;
+    expect(remove).not.toHaveBeenCalled();
+    engine.stop(sound.id);
+    await vi.waitFor(() => expect(first.stop).toHaveBeenCalled());
+    expect(remove).not.toHaveBeenCalled();
+    engine.stop("other");
+    await vi.waitFor(() => expect(remove).toHaveBeenCalledWith(sound.mediaPath));
+    expect(window.sounddeck.readMedia).not.toHaveBeenCalled();
     await engine.dispose();
+    expect(remove).toHaveBeenCalledOnce();
   });
 
   it("closes the clip without a sound when the press is cancelled while it opens", async () => {

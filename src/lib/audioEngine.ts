@@ -10,6 +10,7 @@ import { activeMicChainCount } from "./micFilters";
 import { DirectMicBridge, directMicConfig } from "./directMic";
 import { analyzePcmWav } from "./pcmWav";
 import { isDirectMic } from "./windowsAudio";
+import { makeWaveform } from "./waveform";
 
 interface ReverbTap {
   destination: GainNode;
@@ -78,7 +79,8 @@ interface ActiveVoice {
 }
 
 interface PreviewVoice {
-  sources: AudioBufferSourceNode[];
+  sources: ClipSource[];
+  stream?: ClipStream;
   gains: GainNode[];
   effects: ActiveEffectChain[];
   soundId: string;
@@ -190,8 +192,11 @@ export class AudioEngine {
   });
   private hotkeyPreloader: HotkeyPreloader;
   private streams = new ClipStreams();
+  private streamFiles = new Map<string, { readers: number; pendingDelete: boolean }>();
   /** Media paths that failed to stream, so they decode completely instead. */
   private unstreamable = new Set<string>();
+  /** Bars of streamed clips, so opening the editor again doesn't decode them again. */
+  private waveforms = new Map<string, number[]>();
   private active = new Map<string, ActiveVoice[]>();
   private tails = new Map<string, ActiveVoice[]>();
   private previewVoice: PreviewVoice | null = null;
@@ -359,12 +364,34 @@ export class AudioEngine {
     return this.cache.load(sound.mediaPath, signal);
   }
 
+  /** The rate clips are decoded at. */
+  get sampleRate() {
+    return this.decodeContext.sampleRate;
+  }
+
+  /** The clip's length and `buckets` bars to draw, without keeping all of a long clip in memory. */
+  async waveform(sound: SoundSlot, buckets: number, signal: AbortSignal): Promise<{ duration: number; peaks: number[] }> {
+    const { mediaPath, duration } = sound;
+    if (duration && this.streamable(sound)) {
+      try {
+        const peaks = this.waveforms.get(mediaPath) ?? await this.streams.waveform(mediaPath, duration, this.decodeContext.sampleRate, buckets, signal);
+        this.waveforms.set(mediaPath, peaks);
+        return { duration, peaks };
+      } catch (error) {
+        signal.throwIfAborted();
+        this.stopStreaming(mediaPath, error);
+      }
+    }
+    const buffer = await this.preload(sound);
+    return { duration: buffer.duration, peaks: makeWaveform(buffer, buckets) };
+  }
+
   async play(sound: SoundSlot, signal?: AbortSignal, options: { fresh?: boolean; waitForRouting?: () => Promise<void> } | (() => Promise<void>) = {}): Promise<string | false> {
     const { fresh, waitForRouting } = typeof options === "function" ? { waitForRouting: options } : options;
     if (signal?.aborted || !this.hasLiveRoute(sound.outputTarget)) return false;
     const routes = this.contextsForTarget(sound.outputTarget);
     const outputs = routes.map(({ context }) => context);
-    const clip = await this.openClip(sound, outputs, signal);
+    const clip = await this.openClip(sound, outputs, undefined, signal);
     let retained = false;
     const buffer = clip instanceof ClipStream ? undefined : clip;
     const release = () => { if (buffer) this.cache.release(buffer); };
@@ -395,24 +422,34 @@ export class AudioEngine {
     }
   }
 
-  private async openClip(sound: SoundSlot, contexts: AudioContext[], signal?: AbortSignal): Promise<AudioBuffer | ClipStream> {
+  private streamable({ mediaPath, duration = 0 }: SoundSlot) {
+    return duration >= STREAM_FROM_SEC && !this.cache.get(mediaPath) && !this.unstreamable.has(mediaPath);
+  }
+
+  private stopStreaming(mediaPath: string, error: unknown) {
+    console.warn("Could not stream a long clip; decoding it completely from now on", error);
+    this.unstreamable.add(mediaPath);
+    this.streams.forget(mediaPath);
+  }
+
+  private async openClip(sound: SoundSlot, contexts: AudioContext[], preview?: { fromSec: number }, signal?: AbortSignal): Promise<AudioBuffer | ClipStream> {
     const { mediaPath, duration } = sound;
-    if (duration && duration >= STREAM_FROM_SEC && !this.cache.get(mediaPath) && !this.unstreamable.has(mediaPath)) {
+    if (duration && this.streamable(sound)) {
       const { trimStart, trimEnd } = this.trimWindow(sound, duration);
-      const failed = (error: unknown) => {
-        console.warn("Could not stream a long clip; decoding it completely from now on", error);
-        this.unstreamable.add(mediaPath);
-        this.streams.forget(mediaPath);
-      };
+      // A preview of the very end still needs something to play.
+      const startSec = preview ? Math.min(Math.max(trimStart, preview.fromSec), trimEnd - 0.01) : trimStart;
       let decoded: Promise<AudioBuffer> | undefined;
       const recover = (error: unknown) => {
-        if (!decoded) failed(error);
+        if (!decoded) this.stopStreaming(mediaPath, error);
         return decoded ??= this.preload(sound);
       };
+      const release = this.retainStreamFile(mediaPath);
       try {
-        return await this.streams.open(mediaPath, duration, { startSec: trimStart, endSec: trimEnd, loop: sound.loop }, contexts, recover);
+        const stream = await this.streams.open(mediaPath, duration, { startSec, endSec: trimEnd, loop: sound.loop && !preview }, contexts, recover);
+        stream.onDispose = release;
+        return stream;
       } catch (error) {
-        failed(error);
+        return recover(error).finally(release);
       }
     }
     return this.preload(sound, signal);
@@ -634,19 +671,22 @@ export class AudioEngine {
     const pending = { ...sound };
     this.pendingPreview = pending;
     this.previewOffset = fromSec;
+    let clip: AudioBuffer | ClipStream | undefined;
     let retained: AudioBuffer | undefined;
     let releaseOnExit = false;
     try {
-      const buffer = await this.preload(sound);
+      clip = await this.openClip(sound, [this.monitorContext], { fromSec });
       if (generation !== this.previewGeneration || this.disposed) return;
-      this.cache.retain(buffer);
-      retained = buffer;
+      if (!(clip instanceof ClipStream)) {
+        this.cache.retain(clip);
+        retained = clip;
+      }
       releaseOnExit = true;
       await this.retainOutput(this.monitorContext);
       if (generation !== this.previewGeneration || this.disposed) return;
-      this.startPreview(pending, buffer, fromSec, rate);
-      releaseOnExit = false; // The voice now owns the output.
-      return buffer;
+      this.startPreview(pending, clip, fromSec, rate);
+      releaseOnExit = false; // The voice now owns the output and the stream.
+      return retained;
     } catch (error) {
       // A cancelled start must not report a failure for its replacement.
       if (generation === this.previewGeneration) throw error;
@@ -654,26 +694,29 @@ export class AudioEngine {
       if (generation === this.previewGeneration) this.pendingPreview = null;
       if (retained) this.cache.release(retained);
       if (releaseOnExit) this.releaseOutput(this.monitorContext);
+      if (clip instanceof ClipStream && this.previewVoice?.stream !== clip) clip.dispose();
     }
   }
 
-  private startPreview(sound: SoundSlot, buffer: AudioBuffer, fromSec: number, rate: number) {
-    const trimStart = Math.min(Math.max(0, sound.trimStartSec ?? 0), buffer.duration);
-    const trimEnd = Math.min(Math.max(trimStart + 0.01, sound.trimEndSec ?? buffer.duration), buffer.duration);
+  private startPreview(sound: SoundSlot, clip: AudioBuffer | ClipStream, fromSec: number, rate: number) {
+    const { trimStart, trimEnd } = this.trimWindow(sound, clip.duration);
     const safeRate = Math.max(0.0625, rate || 1);
     const offset = Math.min(Math.max(trimStart, fromSec), trimEnd);
     const remaining = Math.max(0.01, trimEnd - offset);
-    const source = this.monitorContext.createBufferSource();
+    const source = clip instanceof ClipStream ? clip.nodeFor(this.monitorContext) : this.monitorContext.createBufferSource();
     const gain = this.monitorContext.createGain();
     const effects = normalizeSoundEffects(sound.effects);
-    source.buffer = buffer;
-    source.playbackRate.value = safeRate;
-    if (source.detune) source.detune.value = effects.pitchEnabled ? effects.pitchSemitones * 100 : 0;
+    if (!(source instanceof ClipStreamNode)) {
+      source.buffer = clip as AudioBuffer;
+      source.playbackRate.value = safeRate;
+      if (source.detune) source.detune.value = effects.pitchEnabled ? effects.pitchSemitones * 100 : 0;
+    }
     const chain = this.connectEffectChain(source, gain, effects, safeRate);
     gain.connect(this.previewBus);
     gain.gain.setValueAtTime(sound.volume, this.monitorContext.currentTime);
     const voice: PreviewVoice = {
       sources: [source],
+      stream: clip instanceof ClipStream ? clip : undefined,
       gains: [gain],
       effects: [chain],
       soundId: sound.id,
@@ -684,14 +727,20 @@ export class AudioEngine {
       baseOffset: offset,
       startedAt: performance.now()
     };
-    source.onended = () => {
+    const onended = () => {
       if (this.previewVoice === voice) {
         this.previewOffset = trimEnd;
         this.finishPreviewVoice(voice);
       }
     };
-    source.start(0, offset, remaining);
-    this.cache.retain(buffer);
+    if (clip instanceof ClipStream) clip.onended = onended;
+    else source.onended = onended;
+    // A stream begins a moment from now. The playhead waits for it.
+    if (source instanceof ClipStreamNode) voice.startedAt += (source.start() - this.monitorContext.currentTime) * 1000;
+    else {
+      source.start(0, offset, remaining);
+      this.cache.retain(clip as AudioBuffer);
+    }
     this.previewVoice = voice;
     this.previewOffset = offset;
   }
@@ -725,7 +774,7 @@ export class AudioEngine {
   getPreviewPosition(): number | null {
     const voice = this.previewVoice;
     if (!voice) return this.previewOffset;
-    const elapsed = ((performance.now() - voice.startedAt) / 1000) * voice.rate;
+    const elapsed = Math.max(0, (performance.now() - voice.startedAt) / 1000) * voice.rate;
     return Math.min(voice.baseOffset + elapsed, voice.trimEnd);
   }
 
@@ -744,25 +793,47 @@ export class AudioEngine {
 
   /** Drop the cached decoded buffer for a media path (e.g. after that file is removed). */
   invalidate(mediaPath: string) {
-    // A permanent cut deletes the original file. Let voices already playing it
-    // finish from the editor's decoded copy when their range reads fail.
-    const buffer = this.cache.get(mediaPath);
-    if (buffer) {
-      for (const voices of this.active.values()) {
-        for (const { stream } of voices) {
-          if (stream?.mediaPath === mediaPath) stream.keepFallback(buffer);
-        }
-      }
-    }
     this.cache.delete(mediaPath);
     this.streams.forget(mediaPath);
     this.unstreamable.delete(mediaPath);
+    this.waveforms.delete(mediaPath);
+  }
+
+  private retainStreamFile(mediaPath: string) {
+    // Count opens too: a cut can finish while a pad is still starting.
+    const file = this.streamFiles.get(mediaPath) ?? { readers: 0, pendingDelete: false };
+    this.streamFiles.set(mediaPath, file);
+    file.readers++;
+    return () => {
+      file.readers--;
+      if (file.readers > 0) return;
+      this.streamFiles.delete(mediaPath);
+      if (file.pendingDelete) this.deleteAfterCut(mediaPath);
+    };
+  }
+
+  /** Keep the original readable by playing pads until the last one stops. */
+  deleteAfterCut(mediaPath: string) {
+    const file = this.streamFiles.get(mediaPath);
+    if (file && !this.disposed) {
+      file.pendingDelete = true;
+      return;
+    }
+    this.invalidate(mediaPath);
+    void window.sounddeck.deleteMedia(mediaPath).catch(() => undefined);
   }
 
   async dispose() {
     this.disposed = true;
     for (const timer of this.outputDrains.values()) clearTimeout(timer);
     this.outputDrains.clear();
+    // On unload there may be no more timers to finish the voices' fades.
+    for (const [path, file] of this.streamFiles) {
+      if (file.pendingDelete) {
+        file.pendingDelete = false;
+        this.deleteAfterCut(path);
+      }
+    }
     this.configureGeneration += 1;
     this.direct?.dispose();
     this.direct = undefined;
@@ -2139,6 +2210,7 @@ export class AudioEngine {
       }
       this.releaseSource(source);
     }
+    voice.stream?.dispose();
     for (const gain of voice.gains) gain.disconnect();
     for (const chain of voice.effects) this.disconnectEffects(chain);
   }
