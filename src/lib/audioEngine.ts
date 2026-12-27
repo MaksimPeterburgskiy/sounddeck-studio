@@ -621,6 +621,10 @@ export class AudioEngine {
     return this.deviceStatus;
   }
 
+  hasPreferredOutputs() {
+    return this.deviceStatus.monitor.state === "selected" && (!this.virtualSinkId || this.virtualSinkReady);
+  }
+
   /** Hold-to-bypass: while held, only the headphones hear the unprocessed mic. */
   setMonitorBypass(held: boolean) {
     if (this.monitorBypass === held) return;

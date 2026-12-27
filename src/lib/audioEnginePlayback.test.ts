@@ -56,6 +56,39 @@ afterEach(() => {
 });
 
 describe("AudioEngine output routing", () => {
+  it.each(["monitor", "virtual"] as const)("waits for a retry when a pending %s switch fails despite an unchanged device list", async (target) => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const settings = { ...dualRouteSettings, monitorDeviceId: "preferred-output" };
+    const engine = new AudioEngine(settings, vi.fn());
+    await engine.configure(settings, "cable-device");
+    const sink = deferred<void>();
+    const output = target === "monitor" ? monitorContext() : virtualContext();
+    output.setSinkId.mockReturnValueOnce(sink.promise);
+    const configuration = { current: engine.configure(settings, "cable-device") };
+    const devices = new EventTarget() as MediaDevices;
+    vi.useFakeTimers();
+    const cleanup = watchAudioDeviceChanges(devices, configuration, () => engine.configure(settings, "cable-device"), {
+      outputsReady: () => engine.hasPreferredOutputs(),
+      outputsUnchanged: async () => true
+    });
+    try {
+      devices.dispatchEvent(new Event("devicechange"));
+      const triggers = new SoundTriggers(() => engine, () => configuration.current);
+      const play = triggers.trigger(makeSound({ outputTarget: target }), undefined, true);
+      await vi.advanceTimersByTimeAsync(10);
+      sink.reject(new DOMException("temporarily unavailable", "NotFoundError"));
+      await vi.advanceTimersByTimeAsync(589);
+      expect(output.bufferSources).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await play).toEqual(expect.any(String));
+      expect(output.sinkId).toBe(target === "monitor" ? "preferred-output" : "cable-device");
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+      await engine.dispose();
+    }
+  });
+
   it.each([["decode", false], ["resume", false], ["decode", true], ["resume", true]])("waits for routing requested during %s before starting an external voice (cancelled: %s)", async (stage, cancelled) => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     const configuration = { current: engine.configure(playbackSettings, "") };
