@@ -1270,6 +1270,63 @@ describe("AudioEngine lifecycle and cache", () => {
     await engine.dispose();
   });
 
+  it("waits for the last rendered frame and cancels a pending suspend on replay", async () => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const context = monitorContext();
+    let played = 0.02;
+    Object.assign(context, { getOutputTimestamp: () => ({ contextTime: played }) });
+    const sound = makeSound({ outputTarget: "monitor" });
+    try {
+      await engine.play(sound);
+      context.currentTime = 0.06;
+      context.bufferSources[0].onended!();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(engine.isPlaying(sound.id)).toBe(false);
+      expect(context.state).toBe("running");
+
+      await engine.play(sound);
+      played = 0.06;
+      await vi.advanceTimersByTimeAsync(300);
+      expect(context.state).toBe("running");
+
+      context.currentTime = 0.12;
+      context.bufferSources[1].onended!();
+      await vi.advanceTimersByTimeAsync(25);
+      expect(context.state).toBe("running");
+      context.currentTime = 0.16;
+      played = 0.12;
+      await vi.advanceTimersByTimeAsync(50);
+      expect(context.state).toBe("suspended");
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds the wait for an output whose playback timestamp stops advancing", async () => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const context = monitorContext();
+    Object.assign(context, { getOutputTimestamp: () => ({ contextTime: 0 }) });
+    try {
+      await engine.play(makeSound({ outputTarget: "monitor" }));
+      context.currentTime = 0.06;
+      context.bufferSources[0].onended!();
+      await vi.advanceTimersByTimeAsync(30);
+      expect(context.state).toBe("running");
+      await vi.advanceTimersByTimeAsync(300);
+      expect(context.state).toBe("suspended");
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it("dispose closes all contexts and makes configure a no-op", async () => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     const monitor = monitorContext();

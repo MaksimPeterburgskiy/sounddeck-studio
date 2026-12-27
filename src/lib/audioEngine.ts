@@ -111,6 +111,7 @@ export class AudioEngine {
   private virtualContext: AudioContext;
   private decodeContext: OfflineAudioContext;
   private outputUsers = new Map<AudioContext, number>();
+  private outputDrains = new Map<AudioContext, ReturnType<typeof setTimeout>>();
   private monitorBus: GainNode;
   private previewBus: GainNode;
   private virtualBus: GainNode;
@@ -542,6 +543,8 @@ export class AudioEngine {
 
   async dispose() {
     this.disposed = true;
+    for (const timer of this.outputDrains.values()) clearTimeout(timer);
+    this.outputDrains.clear();
     this.configureGeneration += 1;
     this.direct?.dispose();
     this.direct = undefined;
@@ -786,6 +789,8 @@ export class AudioEngine {
   // Count pending starts as well as connected sources. A fade or reverb tail owns
   // its output until its nodes are cleaned up, even after it leaves the playing list.
   private retainOutput(context: AudioContext) {
+    clearTimeout(this.outputDrains.get(context));
+    this.outputDrains.delete(context);
     this.outputUsers.set(context, (this.outputUsers.get(context) ?? 0) + 1);
     return context.resume();
   }
@@ -798,8 +803,27 @@ export class AudioEngine {
       this.outputUsers.set(context, remaining);
     } else {
       this.outputUsers.delete(context);
-      this.suspendUnusedOutput(context);
+      this.drainOutput(context);
     }
+  }
+
+  private drainOutput(context: AudioContext) {
+    if (this.disposed) return;
+    // Suspending discards queued audio. Capture the render position once,
+    // then wait for the device to play it, even as currentTime advances.
+    const end = context.currentTime;
+    const deadline = performance.now() + 250;
+    const check = () => {
+      const played = context.getOutputTimestamp?.().contextTime;
+      // A disconnected sink can leave the playback clock frozen.
+      if (context.state === "running" && played !== undefined && played < end && performance.now() < deadline) {
+        this.outputDrains.set(context, setTimeout(check, 20));
+        return;
+      }
+      this.outputDrains.delete(context);
+      this.suspendUnusedOutput(context);
+    };
+    check();
   }
 
   private suspendUnusedOutput(context: AudioContext) {
