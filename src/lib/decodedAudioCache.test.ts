@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { DecodedAudioCache } from "./decodedAudioCache";
+import { DecodedAudioCache, LONG_CLIP_IDLE_MS, decodedAudioBudget } from "./decodedAudioCache";
 import { deferred } from "./testing/webAudioFakes";
 
 /** A cache with a 100-byte budget whose clips have the given decoded sizes. */
@@ -54,14 +54,39 @@ describe("DecodedAudioCache", () => {
     expect(await isCached("playing")).toBe(false);
   });
 
-  it("keeps a clip larger than the budget only until another is used, without flushing the rest", async () => {
-    const { cache, isCached } = makeCache({ small: 40, huge: 500 });
-    await cache.load("small");
-    await cache.load("huge");
-    expect(await isCached("huge")).toBe(true);
+  it("keeps the latest clip larger than the budget alongside the others", async () => {
+    const { cache, isCached } = makeCache({ a: 60, b: 40, long: 500, longer: 600 });
+    await cache.load("a");
+    await cache.load("long");
+    await cache.load("b");
+    expect(await isCached("long")).toBe(true);
+    expect(await isCached("a")).toBe(true);
+    expect(await isCached("b")).toBe(true);
 
-    expect(await isCached("small")).toBe(true);
-    expect(await isCached("huge")).toBe(false);
+    await cache.load("longer");
+    expect(await isCached("a")).toBe(true);
+    expect(await isCached("longer")).toBe(true);
+    expect(await isCached("long")).toBe(false);
+  });
+
+  it("drops a clip larger than the budget once it has been idle, counting from the end of playback", async () => {
+    vi.useFakeTimers();
+    try {
+      const { cache, isCached } = makeCache({ small: 40, long: 500 });
+      await cache.load("small");
+      const buffer = await cache.load("long");
+      cache.retain(buffer);
+      vi.advanceTimersByTime(LONG_CLIP_IDLE_MS * 2);
+      cache.release(buffer);
+      vi.advanceTimersByTime(LONG_CLIP_IDLE_MS - 1);
+      expect(await isCached("long")).toBe(true);
+
+      vi.advanceTimersByTime(LONG_CLIP_IDLE_MS);
+      expect(await isCached("small")).toBe(true);
+      expect(await isCached("long")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("shares one decode between concurrent loads and retries after a failure", async () => {
@@ -110,5 +135,11 @@ describe("DecodedAudioCache", () => {
     await cache.load("a");
     cache.delete("a");
     expect(await isCached("a")).toBe(false);
+  });
+});
+
+describe("decodedAudioBudget", () => {
+  it.each([[2, 256], [4, 256], [8, 512], [16, 1024], [32, 2048], [64, 2048], [undefined, 512]])("gives a %s GB machine %i MiB", (deviceMemory, mebibytes) => {
+    expect(decodedAudioBudget(deviceMemory)).toBe(mebibytes * 1024 * 1024);
   });
 });

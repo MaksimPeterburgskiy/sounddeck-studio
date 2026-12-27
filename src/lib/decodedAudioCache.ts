@@ -1,9 +1,16 @@
+const MIB = 1024 * 1024;
+
+/** How long an unused clip larger than the whole budget stays decoded. */
+export const LONG_CLIP_IDLE_MS = 10 * 60 * 1000;
+
 /**
- * Decoded clips are 48 kHz float PCM, about 22 MiB per stereo minute. 512 MiB keeps roughly 23
- * minutes ready to play, enough for a few hundred typical clips, without growing for as long as
- * new ones are played.
+ * A sixteenth of the machine's memory. Decoded clips are 48 kHz float PCM, about 22 MiB per stereo
+ * minute, so 8 GB keeps roughly 23 minutes ready to play and 16 GB keeps 46. Chromium reports
+ * memory in GiB, rounded to a power of two.
  */
-export const DECODED_AUDIO_BUDGET_BYTES = 512 * 1024 * 1024;
+export function decodedAudioBudget(deviceMemory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8) {
+  return Math.min(2048, Math.max(256, deviceMemory * 64)) * MIB;
+}
 
 interface CacheEntry {
   buffer: AudioBuffer;
@@ -16,16 +23,20 @@ interface Load {
   joinable: boolean;
 }
 
-/** Decoded audio by media path. Evicts the least recently used clips once they exceed a byte budget. */
+/**
+ * Decoded audio by media path. Evicts the least recently used clips once they exceed a byte budget.
+ * One clip larger than the whole budget is kept beside it, because decoding it again takes seconds.
+ */
 export class DecodedAudioCache {
   /** Least recently used first. */
   private entries = new Map<string, CacheEntry>();
   private loads = new Set<Load>();
   private playing = new Map<AudioBuffer, number>();
+  private longClipTimer?: ReturnType<typeof setTimeout>;
 
   constructor(
     private decode: (mediaPath: string) => Promise<AudioBuffer>,
-    private budgetBytes = DECODED_AUDIO_BUDGET_BYTES
+    private budgetBytes = decodedAudioBudget()
   ) {}
 
   /**
@@ -37,7 +48,7 @@ export class DecodedAudioCache {
     if (entry) {
       this.entries.delete(mediaPath);
       this.entries.set(mediaPath, entry);
-      this.trim();
+      this.used(entry);
       return entry.buffer;
     }
     const load = [...this.loads].find((candidate) => candidate.joinable && candidate.mediaPath === mediaPath) ?? this.startLoad(mediaPath);
@@ -70,7 +81,13 @@ export class DecodedAudioCache {
       return;
     }
     this.playing.delete(buffer);
-    this.trim();
+    this.used([...this.entries.values()].find((entry) => entry.buffer === buffer));
+  }
+
+  clear() {
+    this.entries.clear();
+    this.loads.clear();
+    clearTimeout(this.longClipTimer);
   }
 
   private startLoad(mediaPath: string) {
@@ -81,28 +98,42 @@ export class DecodedAudioCache {
       if (!this.loads.has(load)) return buffer;
       const existing = this.entries.get(mediaPath);
       if (existing) return existing.buffer;
-      this.entries.set(mediaPath, { buffer, bytes: buffer.length * buffer.numberOfChannels * 4 });
-      this.trim();
+      const entry = { buffer, bytes: buffer.length * buffer.numberOfChannels * 4 };
+      this.entries.set(mediaPath, entry);
+      this.used(entry);
       return buffer;
     }).finally(() => this.loads.delete(load));
     return load;
   }
 
-  private trim() {
-    // A clip larger than the whole budget doesn't count towards it. Otherwise one long recording
-    // would flush every other clip.
-    const counted = (entry: CacheEntry) => entry.bytes <= this.budgetBytes ? entry.bytes : 0;
+  private isLong(entry: CacheEntry) {
+    return entry.bytes > this.budgetBytes;
+  }
+
+  private used(entry?: CacheEntry) {
+    this.trim();
+    if (!entry || !this.isLong(entry)) return;
+    clearTimeout(this.longClipTimer);
+    this.longClipTimer = setTimeout(() => this.trim(false), LONG_CLIP_IDLE_MS);
+  }
+
+  private trim(keepLongClip = true) {
     let total = 0;
-    for (const entry of this.entries.values()) total += counted(entry);
-    // The latest clip always stays, whatever its size, so stopping and replaying it is instant.
-    let remaining = this.entries.size;
+    let latest: CacheEntry | undefined;
+    let latestLong: CacheEntry | undefined;
+    for (const entry of this.entries.values()) {
+      latest = entry;
+      if (this.isLong(entry)) latestLong = entry;
+      else total += entry.bytes;
+    }
     for (const [mediaPath, entry] of this.entries) {
-      remaining -= 1;
-      if (remaining === 0) return;
       if (this.playing.has(entry.buffer)) continue;
-      if (total <= this.budgetBytes && entry.bytes <= this.budgetBytes) continue;
-      this.entries.delete(mediaPath);
-      total -= counted(entry);
+      if (this.isLong(entry)) {
+        if (!keepLongClip || entry !== latestLong) this.entries.delete(mediaPath);
+      } else if (total > this.budgetBytes && entry !== latest) {
+        this.entries.delete(mediaPath);
+        total -= entry.bytes;
+      }
     }
   }
 }

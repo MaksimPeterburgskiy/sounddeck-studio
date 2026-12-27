@@ -552,6 +552,7 @@ export class AudioEngine {
     this.stopMeters();
     this.stopMic();
     this.disposeMicChain();
+    this.cache.clear();
     await Promise.allSettled([this.monitorContext.close(), this.virtualContext.close()]);
   }
 
