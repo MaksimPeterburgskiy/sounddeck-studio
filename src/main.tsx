@@ -58,6 +58,7 @@ import type { VirtualAudioCandidate } from "./lib/devices";
 import { acceleratorLooksReserved, formatBytes, formatDuration, getDefaultSoundEffects, makeBoard, nextBoard, normalizeLibrary, normalizeSoundEffects, now, RETRIGGER_MODES, retriggerModeLabel, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./lib/model";
 import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, normalizeAccelerator, orderTokens } from "./lib/hotkeys";
 import { fitPeaks, makeWaveform } from "./lib/waveform";
+import { playheadKeyframes } from "./lib/playhead";
 import { compressorCurveDb, eqResponseDb, expanderCurveDb, highPassResponseDb, limiterCurveDb } from "./lib/micCurves";
 import { activeMicChainCount, addMicFilter, EQ_BAND_FIELDS, EQ_BAND_KINDS, EQ_BAND_LABELS, formatDb, formatParamValue, MIC_FILTER_TYPES, micChainEntryEnabled, micFilterDefinition, micFilterSummary, moveMicChainEntry, removeMicFilter, updateMicFilter } from "./lib/micFilters";
 import type { MicParamField } from "./lib/micFilters";
@@ -2033,11 +2034,11 @@ function Playhead({ engine, soundId, duration, active }: { engine: AudioEngine |
       line.style.opacity = playhead ? "1" : "0";
       if (!playhead) return;
       const { position, start, end, rate, loop } = playhead;
-      const at = (sec: number) => `translateX(${Math.min(100, (sec / duration) * 100)}%)`;
-      animation = line.animate({ transform: [at(start), at(end)] }, {
+      animation = line.animate(playheadKeyframes(start, end, duration), {
         duration: ((end - start) / rate) * 1000,
         iterations: loop ? Infinity : 1,
-        fill: "forwards"
+        // A retrigger can start just after this frame's timestamp. Hold the trim start until then.
+        fill: "both"
       });
       animation.startTime = performance.now() - ((position - start) / rate) * 1000;
     };
