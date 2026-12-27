@@ -57,7 +57,7 @@ import { findVirtualAudioCandidates, getDefaultDeviceLabel, isSelectableMediaDev
 import type { VirtualAudioCandidate } from "./lib/devices";
 import { acceleratorLooksReserved, formatBytes, formatDuration, getDefaultSoundEffects, makeBoard, nextBoard, normalizeLibrary, normalizeSoundEffects, now, RETRIGGER_MODES, retriggerModeLabel, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./lib/model";
 import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, getHotkeyBindings, orderTokens, sameHotkeyBindings } from "./lib/hotkeys";
-import { FULL_GRID_PADS, mountedPads, padAnchorAt, padAnchorTop, padIndexAt, padPosition, padRowCount, samePadLayout, visiblePadRows } from "./lib/padGrid";
+import { addSparePadRow, FULL_GRID_PADS, keepPadRows, mountedPads, padAnchorAt, padAnchorTop, padIndexAt, padPosition, padRowCount, samePadLayout, sparePadRows, visiblePadRows } from "./lib/padGrid";
 import type { PadLayout, PadRows } from "./lib/padGrid";
 import { fitPeaks, makeWaveform } from "./lib/waveform";
 import { compressorCurveDb, eqResponseDb, expanderCurveDb, highPassResponseDb, limiterCurveDb } from "./lib/micCurves";
@@ -1474,6 +1474,7 @@ function App() {
             <PadGrid
               gridRef={gridRef}
               layoutRef={padLayoutRef}
+              boardId={activeBoard.id}
               sounds={activeBoard.sounds}
               outputLabels={soundOutputs}
               engine={engineRef.current}
@@ -1772,9 +1773,10 @@ function measurePadLayout(ruler: HTMLElement, grid: HTMLElement): PadLayout | nu
 // are windowed: only the rows near the viewport are mounted. A windowed grid keeps
 // a track for every row, so mounted pads sit in their real cells and the page
 // keeps its full height.
-function PadGrid({ gridRef, layoutRef, sounds, outputLabels, engine, selectedId, playingIds, failedHotkeys, draggingId, onPlay, onRelease, ...actions }: PadActions & {
+function PadGrid({ gridRef, layoutRef, boardId, sounds, outputLabels, engine, selectedId, playingIds, failedHotkeys, draggingId, onPlay, onRelease, ...actions }: PadActions & {
   gridRef: React.RefObject<HTMLDivElement | null>;
   layoutRef: React.RefObject<PadLayout | null>;
+  boardId: string;
   sounds: SoundSlot[];
   outputLabels: Record<SoundSlot["outputTarget"], string>;
   engine: AudioEngine | null;
@@ -1792,16 +1794,55 @@ function PadGrid({ gridRef, layoutRef, sounds, outputLabels, engine, selectedId,
   const anchoredScrollRef = useRef(-1);
   const pendingTopRef = useRef<number | null>(null);
   const lastTopRef = useRef(0);
+  const neededRowsRef = useRef<PadRows>({ first: 0, last: 0 });
+  const scrollingDownRef = useRef(true);
+  const spareTimerRef = useRef(0);
+  const spareIdleRef = useRef(0);
   const orderRef = useRef<SoundSlot[]>([]);
   const slidesRef = useRef(new WeakMap<Element, Animation>());
 
   const windowed = sounds.length > FULL_GRID_PADS;
 
+  // Another board's pads are all new, so mount only the rows it needs.
+  const [shownBoardId, setShownBoardId] = useState(boardId);
+  if (boardId !== shownBoardId) {
+    setShownBoardId(boardId);
+    if (view) setView({ layout: view.layout, rows: neededRowsRef.current });
+  }
+
   const showRows = (layout: PadLayout, top: number) => {
-    const rows = visiblePadRows(layout, sounds.length, top, window.innerHeight, top - lastTopRef.current);
+    const travel = top - lastTopRef.current;
+    const needed = visiblePadRows(layout, sounds.length, top, window.innerHeight, travel);
     lastTopRef.current = top;
-    setView((current) => current?.layout === layout && current.rows.first === rows.first && current.rows.last === rows.last ? current : { layout, rows });
+    neededRowsRef.current = needed;
+    if (travel) scrollingDownRef.current = travel > 0;
+    setView((current) => {
+      if (current?.layout !== layout) return { layout, rows: needed };
+      const rows = keepPadRows(current.rows, needed, sparePadRows(layout, needed, window.innerHeight));
+      return current.rows.first === rows.first && current.rows.last === rows.last ? current : { layout, rows };
+    });
+    queueSpareRows();
   };
+
+  // Once scrolling pauses, mount spare rows one at a time while the app is idle.
+  // The next short scroll then has nothing to mount.
+  const queueSpareRows = () => {
+    window.clearTimeout(spareTimerRef.current);
+    window.cancelIdleCallback(spareIdleRef.current);
+    if (windowed) spareTimerRef.current = window.setTimeout(() => { spareIdleRef.current = window.requestIdleCallback(addSpareRow); }, 120);
+  };
+  const addSpareRow = useEventCallback(() => {
+    if (!windowed || !view) return;
+    const needed = neededRowsRef.current;
+    const rows = addSparePadRow(view.rows, needed, sparePadRows(view.layout, needed, window.innerHeight), padRowCount(view.layout, sounds.length), scrollingDownRef.current);
+    if (!rows) return;
+    flushSync(() => setView({ layout: view.layout, rows }));
+    spareIdleRef.current = window.requestIdleCallback(addSpareRow);
+  });
+  useEffect(() => () => {
+    window.clearTimeout(spareTimerRef.current);
+    window.cancelIdleCallback(spareIdleRef.current);
+  }, []);
 
   const updateRows = useEventCallback(() => {
     const grid = gridRef.current;
@@ -1830,7 +1871,7 @@ function PadGrid({ gridRef, layoutRef, sounds, outputLabels, engine, selectedId,
     else if (!samePadLayout(previous, layout)) flushSync(() => changeLayout(previous, layout));
   });
 
-  useLayoutEffect(updateRows, [sounds.length, updateRows]);
+  useLayoutEffect(updateRows, [sounds.length, boardId, updateRows]);
 
   const layout = view?.layout;
   useLayoutEffect(() => {

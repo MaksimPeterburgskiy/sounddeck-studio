@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mountedPads, padAnchorAt, padAnchorTop, padIndexAt, padPosition, padRowCount, visiblePadRows } from "./padGrid";
+import { addSparePadRow, keepPadRows, mountedPads, padAnchorAt, padAnchorTop, padIndexAt, padPosition, padRowCount, sparePadRows, visiblePadRows } from "./padGrid";
 
 // Four 200 x 240 pads per row, 10px apart: columns every 210px, rows every 250px.
 const layout = { columns: 4, columnWidth: 200, columnGap: 10, rowHeight: 240, rowGap: 10 };
@@ -21,6 +21,37 @@ describe("visiblePadRows", () => {
     expect(visiblePadRows(layout, 1000, -300, 900)).toEqual({ first: 0, last: 4 });
     expect(visiblePadRows(layout, 1000, 62000, 900)).toEqual({ first: 246, last: 249 });
     expect(visiblePadRows(layout, 6, -300, 900)).toEqual({ first: 0, last: 1 });
+  });
+});
+
+describe("spare rows", () => {
+  it("allows a screen on each side, within what a fully mounted board can hold", () => {
+    expect(sparePadRows(layout, { first: 8, last: 15 }, 900)).toBe(4);
+    // 45 rows needed of the 50 that hold 200 pads.
+    expect(sparePadRows(layout, { first: 0, last: 44 }, 10000)).toBe(1);
+    expect(sparePadRows({ ...layout, columns: 16 }, { first: 0, last: 14 }, 2160)).toBe(0);
+  });
+
+  it("keeps rows after scrolling past them until they are far away", () => {
+    const mounted = { first: 4, last: 19 };
+    expect(keepPadRows(mounted, { first: 10, last: 17 }, 4)).toEqual(mounted);
+    expect(keepPadRows(mounted, { first: 16, last: 23 }, 4)).toEqual({ first: 8, last: 23 });
+    expect(keepPadRows(mounted, { first: 2, last: 9 }, 4)).toEqual({ first: 2, last: 17 });
+  });
+
+  it("starts over after a jump", () => {
+    expect(keepPadRows({ first: 4, last: 19 }, { first: 60, last: 67 }, 4)).toEqual({ first: 60, last: 67 });
+  });
+
+  it("adds one row at a time, in the scroll direction first", () => {
+    const needed = { first: 2, last: 7 };
+    const steps = (down: boolean) => {
+      const last: string[] = [];
+      for (let rows: typeof needed | null = needed; rows; rows = addSparePadRow(rows, needed, 4, 11, down)) last.push(`${rows.first}-${rows.last}`);
+      return last;
+    };
+    expect(steps(true)).toEqual(["2-7", "2-8", "2-9", "2-10", "1-10", "0-10"]);
+    expect(steps(false)).toEqual(["2-7", "1-7", "0-7", "0-8", "0-9", "0-10"]);
   });
 });
 

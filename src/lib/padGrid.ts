@@ -54,6 +54,36 @@ export function visiblePadRows(layout: PadLayout, count: number, top: number, vi
   return { first: clamp(first, 0, lastRow), last: clamp(last, 0, lastRow) };
 }
 
+/**
+ * How many rows beyond the needed ones to mount on each side while scrolling is
+ * paused: up to a screen. The total, including rows that were scrolled past and
+ * not dropped yet, stays within what a fully mounted board can hold.
+ */
+export function sparePadRows(layout: PadLayout, needed: PadRows, viewportHeight: number) {
+  const screen = Math.ceil(viewportHeight / rowStride(layout));
+  const room = Math.floor(FULL_GRID_PADS / layout.columns) - (needed.last - needed.first + 1);
+  return clamp(Math.floor(room / 4), 0, screen);
+}
+
+/**
+ * Rows to have mounted after a scroll. Mounted rows stay until they are twice the
+ * spare distance away, so scrolling back and forth doesn't mount them again.
+ */
+export function keepPadRows(mounted: PadRows, needed: PadRows, spare: number): PadRows {
+  if (needed.first > mounted.last + 1 || needed.last < mounted.first - 1) return needed;
+  return {
+    first: Math.min(needed.first, Math.max(mounted.first, needed.first - 2 * spare)),
+    last: Math.max(needed.last, Math.min(mounted.last, needed.last + 2 * spare))
+  };
+}
+
+/** The mounted rows plus the next spare one, or null once all are mounted. */
+export function addSparePadRow(mounted: PadRows, needed: PadRows, spare: number, rowCount: number, down: boolean): PadRows | null {
+  const above = mounted.first > Math.max(0, needed.first - spare) ? { ...mounted, first: mounted.first - 1 } : null;
+  const below = mounted.last < Math.min(rowCount - 1, needed.last + spare) ? { ...mounted, last: mounted.last + 1 } : null;
+  return down ? below ?? above : above ?? below;
+}
+
 /** Pad indexes to mount, in board order: the given rows plus any pinned pads. */
 export function mountedPads(layout: PadLayout, count: number, rows: PadRows, pinned: Iterable<number>) {
   // Switching to a shorter board can leave the rows past its end until the
