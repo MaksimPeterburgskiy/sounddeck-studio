@@ -1161,7 +1161,12 @@ describe("AudioEngine reverb overlap", () => {
       engine.stopVoice("tap", third as string);
       expect(firstVolume.gain.exponentialRampToValueAtTime).toHaveBeenLastCalledWith(0.0001, 0.5);
       expect(secondVolume.gain.value).toBe(1);
-      await vi.advanceTimersByTimeAsync(521);
+      // Halfway through the exponential fade, the first copy is at -40 dB.
+      // The survivor should be near solo level already, before disconnection.
+      firstVolume.gain.value = 0.01;
+      await vi.advanceTimersByTimeAsync(250);
+      expect(balance.gain.value * 1.01).toBeCloseTo(Math.hypot(1, 0.01));
+      await vi.advanceTimersByTimeAsync(271);
       expect(balance.connections).toEqual([right]);
       expect(balance.gain.value).toBe(1);
       expect(input.connections).toEqual([shared]);

@@ -13,6 +13,7 @@ interface ReverbTap {
   duration: number;
   rate: number;
   volume: number;
+  fadeInSec: number;
 }
 
 interface ReverbBus {
@@ -23,6 +24,7 @@ interface ReverbBus {
   convolver: ConvolverNode;
   gain: GainNode;
   users: Set<ActiveEffectChain>;
+  balanceTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface ActiveEffectChain {
@@ -368,15 +370,15 @@ export class AudioEngine {
       // copy keeps its own dry source, mix and final volume envelope.
       const canShare = !fresh && sound.triggerMode === "tap" && sound.retriggerMode === "overlap" && !sound.loop && !sound.soloPlay;
       const tap = canShare && effects.reverb.enabled && effects.reverb.mix > 0 && hasPlainInput(effects)
-        ? { destination: route.bus, trimStart, duration: clipDuration, rate, volume: totalGain }
+        ? { destination: route.bus, trimStart, duration: clipDuration, rate, volume: totalGain, fadeInSec: sound.fadeInMs / 1000 }
         : undefined;
+      // A stop can cancel automation before the scheduled start. Give the
+      // gain its initial value immediately so it never fades from unity.
+      gain.gain.value = sound.fadeInMs > 0 ? 0.0001 : totalGain;
       const chain = this.connectEffectChain(source, gain, effects, rate, tap);
       gain.connect(route.bus);
       const startTime = chain.reverb?.bus?.startTime ?? (tap ? reverbStartTime(context) : undefined);
       const now = startTime ?? context.currentTime;
-      // A stop can cancel automation before the scheduled start. Give the
-      // gain its initial value immediately so it never fades from unity.
-      gain.gain.value = sound.fadeInMs > 0 ? 0.0001 : totalGain;
       if (sound.fadeInMs > 0) {
         gain.gain.setValueAtTime(0.0001, now);
         gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, totalGain), now + sound.fadeInMs / 1000);
@@ -451,7 +453,10 @@ export class AudioEngine {
     for (const voice of this.active.get(soundId) || []) {
       for (const chain of voice.effects) {
         this.setGainVolume(chain.output, volume);
-        if (chain.tap) chain.tap.volume = volume;
+        if (chain.tap) {
+          chain.tap.volume = volume;
+          chain.tap.fadeInSec = 0;
+        }
         if (chain.reverb?.bus) this.balanceReverb(chain.reverb.bus, true);
       }
     }
@@ -768,18 +773,31 @@ export class AudioEngine {
   // Independent random impulses add in power. Copies of one impulse add
   // in amplitude. Match the expected wet power, including unequal levels.
   private balanceReverb(bus: ReverbBus, smooth: boolean) {
+    const now = bus.gain.context.currentTime;
     let sum = 0;
     let power = 0;
+    let fading = false;
     for (const user of bus.users) {
-      const level = user.tap!.volume * user.reverb!.mix;
+      const tap = user.tap!;
+      const fadingIn = tap.fadeInSec > 0 && now < bus.startTime + tap.fadeInSec;
+      const volume = fadingIn || user.fadeEndsAt !== undefined ? user.output.gain.value : tap.volume;
+      if (fadingIn || (user.fadeEndsAt ?? 0) > now) fading = true;
+      const level = volume * user.reverb!.mix;
       sum += level;
       power += level * level;
     }
     const scale = sum ? Math.sqrt(power) / sum : 1;
-    const now = bus.gain.context.currentTime;
     bus.gain.gain.cancelScheduledValues(now);
     if (smooth) bus.gain.gain.setTargetAtTime(scale, now, 0.02);
     else bus.gain.gain.setValueAtTime(scale, now);
+    // Follow the actual envelopes so a quiet copy doesn't hold down its
+    // siblings. Update at most once per smoothing time while fading.
+    if (fading && bus.users.size > 1 && bus.balanceTimer === undefined) {
+      bus.balanceTimer = setTimeout(() => {
+        bus.balanceTimer = undefined;
+        this.balanceReverb(bus, true);
+      }, 20);
+    }
   }
 
   private releaseReverbBus(chain: ActiveEffectChain) {
@@ -793,6 +811,7 @@ export class AudioEngine {
       this.balanceReverb(bus, true);
     } else {
       this.joinableReverbs.delete(bus);
+      if (bus.balanceTimer !== undefined) clearTimeout(bus.balanceTimer);
       bus.input.stop();
       bus.input.disconnect();
       bus.input.buffer = null;
@@ -1722,6 +1741,7 @@ export class AudioEngine {
       if (chain.reverb?.bus) {
         chain.fadeEndsAt = chain.source.context.currentTime + fadeSeconds;
         this.joinableReverbs.delete(chain.reverb.bus);
+        if (fadeSeconds > 0.03 && chain.reverb.bus.users.size > 1) this.balanceReverb(chain.reverb.bus, true);
       }
     }
     voice.gains.forEach((gain) => {
