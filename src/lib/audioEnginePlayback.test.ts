@@ -1306,6 +1306,46 @@ describe("AudioEngine lifecycle and cache", () => {
     }
   });
 
+  it.each(["finished", "stalled"])("lets the slower output render its own ending before draining (%s)", async (result) => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(dualRouteSettings, vi.fn());
+    try {
+      await engine.configure(dualRouteSettings, "cable-device");
+      const monitor = monitorContext();
+      const cable = virtualContext();
+      let played = 0.03;
+      Object.assign(cable, { getOutputTimestamp: () => ({ contextTime: played }) });
+      const sound = makeSound({ outputTarget: "both" });
+      await engine.play(sound);
+      monitor.currentTime = 0.064;
+      cable.currentTime = 0.053;
+      monitor.bufferSources[0].onended!();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(engine.isPlaying(sound.id)).toBe(false);
+      expect(cable.bufferSources[0].stop).not.toHaveBeenCalled();
+
+      if (result === "finished") {
+        cable.currentTime = 0.064;
+        cable.bufferSources[0].onended!();
+        played = 0.053;
+        await vi.advanceTimersByTimeAsync(25);
+        expect(cable.state).toBe("running");
+        played = 0.064;
+        await vi.advanceTimersByTimeAsync(20);
+      } else {
+        await vi.advanceTimersByTimeAsync(550);
+      }
+      expect(cable.bufferSources[0].disconnect).toHaveBeenCalledOnce();
+      expect(cable.state).toBe("suspended");
+      expect(monitor.state).toBe("suspended");
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it("bounds the wait for an output whose playback timestamp stops advancing", async () => {
     vi.useFakeTimers();
     window.setTimeout = setTimeout;

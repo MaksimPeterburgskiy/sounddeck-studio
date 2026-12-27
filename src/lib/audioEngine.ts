@@ -105,6 +105,7 @@ export const disabledMicrophoneProcessingStatus: MicrophoneProcessingStatus = {
 };
 
 const METER_INTERVAL_MS = 33;
+const OUTPUT_TIMEOUT_MS = 250;
 
 export class AudioEngine {
   private monitorContext: AudioContext;
@@ -330,7 +331,7 @@ export class AudioEngine {
       const now = context.currentTime;
       gain.gain.setValueAtTime(sound.fadeInMs > 0 ? 0.0001 : totalGain, now);
       if (sound.fadeInMs > 0) gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, totalGain), now + sound.fadeInMs / 1000);
-      source.onended = () => this.finishVoice(sound.id, voice);
+      source.onended = () => this.finishVoice(sound.id, voice, source);
       if (sound.loop) source.start(0, trimStart);
       else source.start(0, trimStart, clipDuration);
       voice.sources.push(source);
@@ -812,7 +813,7 @@ export class AudioEngine {
     // Suspending discards queued audio. Capture the render position once,
     // then wait for the device to play it, even as currentTime advances.
     const end = context.currentTime;
-    const deadline = performance.now() + 250;
+    const deadline = performance.now() + OUTPUT_TIMEOUT_MS;
     const check = () => {
       const played = context.getOutputTimestamp?.().contextTime;
       // A disconnected sink can leave the playback clock frozen.
@@ -1565,14 +1566,27 @@ export class AudioEngine {
     }, fadeSeconds * 1000 + 20);
   }
 
-  private finishVoice(soundId: string, voice: ActiveVoice) {
+  private finishVoice(soundId: string, voice: ActiveVoice, ended: AudioBufferSourceNode) {
     if (voice.cleanupHandle !== undefined || voice.cleanedUp) return;
     this.removeVoice(soundId, voice.id);
     this.addTail(soundId, voice);
-    voice.cleanupHandle = window.setTimeout(() => {
+    const cleanup = () => {
       this.cleanupVoice(voice);
       this.removeTail(soundId, voice.id);
-    }, this.effectTailMs(voice.effects));
+    };
+    const tailMs = this.effectTailMs(voice.effects);
+    const other = voice.sources.find((source) => source !== ended);
+    if (other && !tailMs) {
+      // The two devices render independently. Without a reverb tail keeping
+      // the graph alive, the first ending can cut off the other source.
+      const fallback = window.setTimeout(cleanup, OUTPUT_TIMEOUT_MS);
+      voice.cleanupHandle = fallback;
+      other.onended = () => {
+        if (voice.cleanupHandle === fallback) cleanup();
+      };
+    } else {
+      voice.cleanupHandle = window.setTimeout(cleanup, tailMs);
+    }
   }
 
   private addTail(soundId: string, voice: ActiveVoice) {
