@@ -1788,6 +1788,63 @@ describe("AudioEngine lifecycle and cache", () => {
     await engine.dispose();
   });
 
+  it("reads and decodes a file once when two sounds sharing it start together", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+
+    await Promise.all(["a", "b"].map((id) => engine.play(makeSound({ id, mediaPath: "shared.wav" }))));
+
+    expect(window.sounddeck.readMedia).toHaveBeenCalledTimes(1);
+    expect(decodeContext().decodeAudioData).toHaveBeenCalledTimes(1);
+    expect(monitorContext().bufferSources).toHaveLength(2);
+    await engine.dispose();
+  });
+
+  it("keeps a clip ready for repeat playback when another decode finishes during output startup", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const sound = makeSound({ mediaPath: "a.wav" });
+    const resume = deferred<void>();
+    monitorContext().resume.mockReturnValueOnce(resume.promise);
+    // Simulate two clips that can't fit together without allocating the samples.
+    decodeContext().decodeAudioData.mockImplementation(async () =>
+      ({ duration: 2000, length: 96000000, numberOfChannels: 2 }) as AudioBuffer
+    );
+    const starting = engine.play(sound);
+    await waitForMockCalls(monitorContext().resume, 1);
+    await engine.preload(makeSound({ mediaPath: "b.wav" }));
+    resume.resolve();
+    await starting;
+    await engine.play(sound);
+
+    expect(decodeContext().decodeAudioData).toHaveBeenCalledTimes(2);
+    await engine.dispose();
+  });
+
+  it.each(["voice", "loop", "preview"])("holds decoded audio through a stopped %s's fade, then lets go of it", async (kind) => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    try {
+      const engine = new AudioEngine(playbackSettings, vi.fn());
+      const sound = makeSound({ loop: kind === "loop", fadeOutMs: 200 });
+      if (kind === "preview") await engine.previewPlay(sound, 0, 1);
+      else await engine.play(sound);
+      const source = monitorContext().bufferSources[0];
+      expect(source.buffer).not.toBeNull();
+
+      if (kind === "preview") engine.previewStop();
+      else {
+        engine.stop(sound.id);
+        vi.advanceTimersByTime(200);
+        expect(source.buffer).not.toBeNull();
+        vi.advanceTimersByTime(20);
+      }
+      expect(source.buffer).toBeNull();
+      await engine.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reports every overlapping voice with an epoch timestamp and effective trimmed duration", async () => {
     const status = vi.fn();
     const engine = new AudioEngine(playbackSettings, status);

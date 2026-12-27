@@ -1,6 +1,7 @@
 import type { ControlPlaybackVoice } from "./controlProtocol";
 import type { AudioSettings, OutputTarget, SoundEffects, SoundSlot } from "../types";
 import { makeMicrophoneConstraints, normalizeSelectableDeviceId } from "./devices";
+import { DecodedAudioCache } from "./decodedAudioCache";
 import { normalizeSoundEffects } from "./model";
 import { MicChain, analyserPeakDb, type MicMeterReading } from "./micChain";
 import { activeMicChainCount } from "./micFilters";
@@ -166,7 +167,11 @@ export class AudioEngine {
   private direct?: DirectMicBridge;
   private directClipsRunning = false;
   private disarming?: "required" | Promise<void>;
-  private cache = new Map<string, AudioBuffer>();
+  // Keyed by media path (not sound id) so a late decode of an old path can't overwrite
+  // the buffer for a path the slot has since been re-pointed at (e.g. after a permanent cut).
+  private cache = new DecodedAudioCache(async (mediaPath) =>
+    this.decodeContext.decodeAudioData(await window.sounddeck.readMedia(mediaPath))
+  );
   private active = new Map<string, ActiveVoice[]>();
   private tails = new Map<string, ActiveVoice[]>();
   private previewVoice: PreviewVoice | null = null;
@@ -312,20 +317,10 @@ export class AudioEngine {
     else await new Promise<void>((resolve) => this.waitingImports.push(resolve));
     try {
       if (this.disposed) return;
-      // Playback may have finished decoding while we waited for a slot.
-      const cached = this.cache.get(sound.mediaPath);
-      if (cached) return cached;
-      // Divide the cache allowance evenly across large batches. Chunked
-      // WAVs also have a limit in small batches.
       const maxBytes = batchSize <= 8 ? Infinity : BULK_IMPORT_CACHE_BYTES / batchSize;
       const wavBudget = Math.min(maxBytes, WAV_IMPORT_CACHE_BYTES / batchSize);
-      const wav = await analyzePcmWav(sound, this.decodeContext, wavBudget).catch(() => undefined);
-      if (this.disposed) return;
-      if (wav) {
-        if (!("waveform" in wav)) this.cache.set(sound.mediaPath, wav);
-        return wav;
-      }
-      return await this.preload(sound, maxBytes);
+      return await this.cache.loadImport(sound.mediaPath, maxBytes, () =>
+        analyzePcmWav(sound, this.decodeContext, wavBudget).catch(() => undefined));
     } finally {
       const next = this.waitingImports.shift();
       if (next) next();
@@ -333,28 +328,27 @@ export class AudioEngine {
     }
   }
 
-  async preload(sound: SoundSlot, maxCacheBytes = Infinity) {
-    // Keyed by media path (not sound id) so a late decode of an old path can't overwrite
-    // the buffer for a path the slot has since been re-pointed at (e.g. after a permanent cut).
-    if (this.cache.has(sound.mediaPath)) return this.cache.get(sound.mediaPath)!;
-    const bytes = await window.sounddeck.readMedia(sound.mediaPath);
-    const buffer = await this.decodeContext.decodeAudioData(bytes.slice(0));
-    const decodedBytes = buffer.length * buffer.numberOfChannels * Float32Array.BYTES_PER_ELEMENT;
-    if (decodedBytes <= maxCacheBytes) this.cache.set(sound.mediaPath, buffer);
-    return buffer;
+  async preload(sound: SoundSlot, signal?: AbortSignal) {
+    return this.cache.load(sound.mediaPath, signal);
   }
 
   async play(sound: SoundSlot, signal?: AbortSignal, options: { fresh?: boolean; waitForRouting?: () => Promise<void> } | (() => Promise<void>) = {}): Promise<string | false> {
     const { fresh, waitForRouting } = typeof options === "function" ? { waitForRouting: options } : options;
     if (signal?.aborted || !this.hasLiveRoute(sound.outputTarget)) return false;
-    const buffer = await this.preload(sound);
-    if (waitForRouting) await waitForRouting();
-    // Settings may have changed while decoding; re-check before any side effects.
-    if (signal?.aborted || this.disposed || !this.hasLiveRoute(sound.outputTarget)) return false;
-    const routes = this.contextsForTarget(sound.outputTarget);
-    const outputs = routes.map(({ context }) => context);
+    const buffer = await this.preload(sound, signal);
+    if (signal?.aborted || this.disposed) return false;
+    // Keep the clip available to other triggers until the sources take their own references.
+    this.cache.retain(buffer);
+    const release = () => this.cache.release(buffer);
+    signal?.addEventListener("abort", release, { once: true });
+    let outputs: AudioContext[] = [];
     let started = false;
     try {
+      if (waitForRouting) await waitForRouting();
+      // Settings may have changed while decoding; re-check before any side effects.
+      if (signal?.aborted || this.disposed || !this.hasLiveRoute(sound.outputTarget)) return false;
+      const routes = this.contextsForTarget(sound.outputTarget);
+      outputs = routes.map(({ context }) => context);
       await Promise.all(outputs.map((context) => this.retainOutput(context)));
       if (waitForRouting) await waitForRouting();
       if (signal?.aborted || this.disposed || !this.hasLiveRoute(sound.outputTarget)) return false;
@@ -362,6 +356,8 @@ export class AudioEngine {
       started = true;
       return id;
     } finally {
+      signal?.removeEventListener("abort", release);
+      if (!signal?.aborted) release();
       if (!started) outputs.forEach((context) => this.releaseOutput(context));
     }
   }
@@ -426,6 +422,7 @@ export class AudioEngine {
       if (sound.loop) source.start(0, trimStart);
       else if (startTime !== undefined) source.start(startTime, trimStart, clipDuration);
       else source.start(0, trimStart, clipDuration);
+      this.cache.retain(buffer);
       voice.sources.push(source);
       voice.gains.push(gain);
       voice.effects.push(chain);
@@ -553,10 +550,13 @@ export class AudioEngine {
     const pending = { ...sound };
     this.pendingPreview = pending;
     this.previewOffset = fromSec;
+    let retained: AudioBuffer | undefined;
     let releaseOnExit = false;
     try {
       const buffer = await this.preload(sound);
       if (generation !== this.previewGeneration || this.disposed) return;
+      this.cache.retain(buffer);
+      retained = buffer;
       releaseOnExit = true;
       await this.retainOutput(this.monitorContext);
       if (generation !== this.previewGeneration || this.disposed) return;
@@ -568,6 +568,7 @@ export class AudioEngine {
       if (generation === this.previewGeneration) throw error;
     } finally {
       if (generation === this.previewGeneration) this.pendingPreview = null;
+      if (retained) this.cache.release(retained);
       if (releaseOnExit) this.releaseOutput(this.monitorContext);
     }
   }
@@ -606,6 +607,7 @@ export class AudioEngine {
       }
     };
     source.start(0, offset, remaining);
+    this.cache.retain(buffer);
     this.previewVoice = voice;
     this.previewOffset = offset;
   }
@@ -672,6 +674,7 @@ export class AudioEngine {
     this.stopMeters();
     this.stopMic();
     this.disposeMicChain();
+    this.cache.clear();
     await Promise.allSettled([this.monitorContext.close(), this.virtualContext.close()]);
   }
 
@@ -1950,11 +1953,19 @@ export class AudioEngine {
       voice.cleanupHandle = undefined;
     }
     for (const source of voice.sources) {
-      source.disconnect();
-      this.releaseOutput(source.context as AudioContext);
+      this.releaseSource(source);
     }
     for (const gain of voice.gains) gain.disconnect();
     for (const chain of voice.effects) this.disconnectEffects(chain);
+  }
+
+  private releaseSource(source: AudioBufferSourceNode) {
+    source.disconnect();
+    // A suspended context keeps its last sources alive, and their decoded audio with them.
+    const buffer = source.buffer;
+    source.buffer = null;
+    if (buffer) this.cache.release(buffer);
+    this.releaseOutput(source.context as AudioContext);
   }
 
   private finishPreviewVoice(voice: PreviewVoice) {
@@ -1981,8 +1992,7 @@ export class AudioEngine {
           // Already stopped.
         }
       }
-      source.disconnect();
-      this.releaseOutput(source.context as AudioContext);
+      this.releaseSource(source);
     }
     for (const gain of voice.gains) gain.disconnect();
     for (const chain of voice.effects) this.disconnectEffects(chain);
