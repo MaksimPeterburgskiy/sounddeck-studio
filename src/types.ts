@@ -131,6 +131,7 @@ export interface SoundSlot {
   effects?: SoundEffects;
   color: string;
   icon: string;
+  /** A file URL in the library's images folder, or a data URL. */
   image?: string;
   volume: number;
   fadeInMs: number;
@@ -393,6 +394,7 @@ declare global {
       exportBoard: (board: SoundBoard) => Promise<{ ok: boolean; canceled?: boolean; filePath?: string }>;
       importBoard: () => Promise<{ ok: boolean; canceled?: boolean; reason?: string; board?: SoundBoard }>;
       revealLibrary: () => Promise<{ ok: boolean }>;
+      storeImage: (image: string) => Promise<string>;
       importMedia: (paths: string[]) => Promise<MediaImportResult[]>;
       downloadMedia: (urls: string[]) => Promise<MediaImportResult[]>;
       readMedia: (mediaPath: string) => Promise<ArrayBuffer>;

@@ -110,6 +110,7 @@ function createExternalControlBridge({
   userData, appVersion, appPath,
   onCommand = () => ({ ok: false, code: "unavailable" }),
   onStateChange = () => {},
+  readImage = (image) => image,
   createServer = http.createServer,
   createWebSocketServer = (options) => new WebSocketServer(options),
   fileSystem = fs,
@@ -262,7 +263,7 @@ function createExternalControlBridge({
           color: typeof sound.color === "string" ? sound.color.slice(0, MAX_SUMMARY_COLOR_LENGTH) : "", hasImage: Boolean(sound.image) };
         if (!fits(entry)) break summarize;
         sounds.push(entry);
-        if (typeof sound.image === "string" && /^data:image\/[a-zA-Z0-9.+-]+;base64,/.test(sound.image)) images.set(sound.id, sound.image);
+        if (typeof sound.image === "string" && /^(?:data:image\/[a-zA-Z0-9.+-]+;base64,|file:)/.test(sound.image)) images.set(sound.id, sound.image);
       }
     }
     const changed = (library.incomplete === true) !== incomplete || JSON.stringify(library.boards) !== JSON.stringify(boards);
@@ -341,7 +342,8 @@ function createExternalControlBridge({
       }
       if (!sound) return { ok: false, code: "not-found" };
       if (command === "sound.image") {
-        const data = { image: images.get(sound.id) || null };
+        const image = images.get(sound.id);
+        const data = { image: image ? await readImage(image) : null };
         if (Buffer.byteLength(JSON.stringify(data)) > MAX_IMAGE_DATA_BYTES) return { ok: false, code: "payload-too-large" };
         return { ok: true, data };
       }

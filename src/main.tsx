@@ -1978,9 +1978,10 @@ function PadHotkey({ value, problem, onChange }: { value: string; problem: boole
 }
 
 function PadIcon({ sound }: { sound: SoundSlot }) {
+  const [failedImage, setFailedImage] = useState("");
   return (
     <span className="padIcon" style={{ background: sound.color }}>
-      {sound.image ? <img src={sound.image} alt="" draggable={false} /> : sound.title.slice(0, 1).toUpperCase()}
+      {sound.image && sound.image !== failedImage ? <img src={sound.image} alt="" draggable={false} onError={() => setFailedImage(sound.image!)} /> : sound.title.slice(0, 1).toUpperCase()}
     </span>
   );
 }
@@ -2095,7 +2096,7 @@ function SoundEditor({ sound, outputLabels, hotkeyTapFallback, onChange, onClose
   async function pickImage(file: File | undefined) {
     if (!file) return;
     try {
-      onChange({ image: await fileToIconDataUrl(file) });
+      onChange({ image: await window.sounddeck.storeImage(await fileToIconDataUrl(file)) });
     } catch (error) {
       console.error("Could not load icon image", error);
     }

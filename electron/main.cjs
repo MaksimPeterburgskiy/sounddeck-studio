@@ -14,6 +14,7 @@ const { createExternalControlBridge, launcherPath } = require("./externalControl
 const { createStreamDeckInstaller } = require("./streamdeckInstall.cjs");
 const { createControlRenderer } = require("./controlRenderer.cjs");
 const { createLibrarySaveQueue, createAtomicLibrarySave } = require("./librarySaveQueue.cjs");
+const { createSoundImages } = require("./soundImages.cjs");
 const { createHotkeyEngine, isSameHotkeyTarget } = require("./hotkeys.cjs");
 const { buildCropArgs } = require("./ffmpegArgs.cjs");
 const {
@@ -166,6 +167,7 @@ const externalControl = createExternalControlBridge({
   appVersion: app.getVersion(),
   appPath: launcherPath(process.execPath, process.platform, app.isPackaged, process.env),
   onStateChange: (state) => sendToMainWindow("control-status", state),
+  readImage: (image) => soundImages.read(image),
   onCommand: ({ command, args }, signal, deadlineSignal) => {
     if (hotkeyCaptureActive && command !== "sound.release") return { ok: false, code: "busy" };
     if (!controlRendererReady || !mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return { ok: false, code: "unavailable" };
@@ -264,6 +266,8 @@ function appSettingsFile() {
 function mediaRoot() {
   return path.join(appRoot(), "media");
 }
+
+const soundImages = createSoundImages(path.join(appRoot(), "images"));
 
 function bundledYtDlpCandidates() {
   if (app.isPackaged) {
@@ -1213,10 +1217,25 @@ const librarySaveQueue = createLibrarySaveQueue({
   save: createAtomicLibrarySave(libraryFile(), { fileSystem: fs, replace: renameSync })
 });
 
+// Pages from the dev server can't load file URLs, so they get data URLs instead.
+function canShowImageFiles() {
+  return Boolean(trustedRendererPolicy?.isPackaged);
+}
+
+let removedUnusedImages = false;
+
+async function prepareImages(library) {
+  if (!canShowImageFiles()) return soundImages.inlineLibrary(library);
+  const prepared = await soundImages.migrate(library, libraryFile());
+  if (!removedUnusedImages) void soundImages.removeUnused(prepared);
+  removedUnusedImages = true;
+  return prepared;
+}
+
 handleTrustedIpc("library:load", (_event, token) => {
   const owner = token && externalControl.beginUpdate(token);
   if (!owner) throw new Error("Obsolete library document");
-  return librarySaveQueue.load().then((library) => {
+  return librarySaveQueue.load().then(prepareImages).then((library) => {
     externalControl.updateLibrary(library, owner);
     return library;
   });
@@ -1234,6 +1253,8 @@ handleTrustedIpc("library:reveal", async () => {
   return { ok: true };
 });
 
+handleTrustedIpc("image:store", (_event, image) => canShowImageFiles() ? soundImages.store(image) : image);
+
 handleTrustedIpc("board:export", async (_event, board) => {
   const target = await dialog.showSaveDialog(mainWindow, {
     title: board?.name ? `Export “${board.name}”` : "Export board",
@@ -1241,7 +1262,8 @@ handleTrustedIpc("board:export", async (_event, board) => {
     filters: [{ name: "SoundDeck Board", extensions: ["sdboard"] }]
   });
   if (target.canceled || !target.filePath) return { ok: false, canceled: true };
-  // Audio bytes are embedded so the backup stays valid after the originals are deleted.
+  // Images and audio are embedded so the backup stays valid after the originals are deleted.
+  if (Array.isArray(board?.sounds)) board = { ...board, sounds: await soundImages.inlineAll(board.sounds) };
   const media = {};
   for (const sound of board?.sounds || []) {
     if (!sound.storedName || media[sound.storedName]) continue;
@@ -1293,7 +1315,7 @@ handleTrustedIpc("board:import", async () => {
     }
     sounds.push({ ...sound, id: crypto.randomUUID(), mediaPath, storedName: path.basename(mediaPath) });
   }
-  return { ok: true, board: { ...payload.board, sounds } };
+  return { ok: true, board: { ...payload.board, sounds: canShowImageFiles() ? await soundImages.storeAll(sounds) : sounds } };
 });
 
 handleTrustedIpc("media:import", async (_event, filePaths) => {

@@ -65,6 +65,9 @@ export function installDevBridge() {
     async revealLibrary() {
       return { ok: true };
     },
+    async storeImage(image: string) {
+      return image;
+    },
     async importMedia(paths: string[]) {
       return paths.map((sourcePath): MediaImportResult => ({ ok: false, sourcePath, reason: "Run in Electron to import media" }));
     },
