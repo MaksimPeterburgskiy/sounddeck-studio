@@ -48,16 +48,34 @@ describe("library persistence", () => {
     expect(save).toHaveBeenCalledExactlyOnceWith(migrated);
   });
 
-  it("persists keyboard changes after the last input without a pointer release", async () => {
+  it("checkpoints an uninterrupted slider drag and saves the final keyboard input without release", async () => {
     vi.useFakeTimers();
     const { edit, current, save } = setup();
     for (let step = 1; step <= 30; step++) {
       edit(step / 100);
       await vi.advanceTimersByTimeAsync(33);
     }
-    expect(save).not.toHaveBeenCalled();
+    expect(save.mock.calls.map(([snapshot]) => snapshot.settings.micVirtualVolume)).toEqual([0.08, 0.16, 0.24]);
     await vi.runAllTimersAsync();
-    expect(save).toHaveBeenCalledExactlyOnceWith(current());
+    expect(save).toHaveBeenCalledTimes(4);
+    expect(save).toHaveBeenLastCalledWith(current());
+  });
+
+  it("coalesces checkpoints behind a slow disk but submits the final value on release", async () => {
+    vi.useFakeTimers();
+    const { edit, persistence, save, current } = setup();
+    const disk = deferred<{ ok: boolean }>();
+    save.mockReturnValueOnce(disk.promise);
+    for (let step = 1; step <= 10; step++) {
+      edit(step / 100);
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(save).toHaveBeenCalledOnce();
+    persistence.release();
+    expect(save).toHaveBeenLastCalledWith(current());
+    disk.resolve({ ok: true });
+    await vi.runAllTimersAsync();
+    expect(save).toHaveBeenCalledTimes(2);
   });
 
   it("schedules toggles, reset and destructive trims promptly while sliders wait for release", () => {

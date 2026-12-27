@@ -38,6 +38,7 @@ export function createLibraryPersistence(
   let submitted: SoundLibrary | null = null;
   let writing = Promise.resolve({ ok: true });
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let checkpoint: ReturnType<typeof setTimeout> | undefined;
   let frame: number | undefined;
   let gesture = false;
 
@@ -52,6 +53,8 @@ export function createLibraryPersistence(
   // never retry an older snapshot over a newer edit or its pending timer.
   function flush() {
     cancelSchedule();
+    clearTimeout(checkpoint);
+    checkpoint = undefined;
     const snapshot = current();
     if (snapshot && snapshot !== submitted) {
       submitted = snapshot;
@@ -82,6 +85,18 @@ export function createLibraryPersistence(
       cancelSchedule();
       retry = false;
       gesture = kind === "continuous";
+      // Windows can stop the renderer before it receives the sign-out
+      // request. Keep a deadline that subsequent slider inputs cannot defer.
+      if (gesture && checkpoint === undefined) {
+        const deadline = setTimeout(() => {
+          // Don't queue more intermediate snapshots behind a slow write.
+          // Release, idle and shutdown still flush immediately.
+          void writing.then(() => {
+            if (checkpoint === deadline) void flush();
+          });
+        }, 250);
+        checkpoint = deadline;
+      }
       // Persist additions even if analysis stalls. Fast imports commit as
       // soon as the batch of waveforms is ready.
       if (kind === "import") {
