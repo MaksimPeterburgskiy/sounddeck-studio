@@ -57,6 +57,15 @@ describe("Microphone dynamics audio worklets", () => {
   beforeEach(() => vi.resetModules());
   afterEach(() => vi.unstubAllGlobals());
 
+  it.each(["compressor", "expander", "deesser", "limiter"])("stops the %s after disposal", async (name) => {
+    const create = await loadProcessors();
+    const processor = create(name);
+    const output = new Float32Array(128);
+    expect(processor.process([[]], [[output]])).toBe(true);
+    message(processor, { type: "dispose" });
+    expect(processor.process([[]], [[output]])).toBe(false);
+  });
+
   it("registers all four processors and handles missing input and invalid params", async () => {
     const create = await loadProcessors();
     expect(create.names).toEqual([
@@ -134,6 +143,16 @@ describe("Microphone dynamics audio worklets", () => {
     expect(20 * Math.log10(output[output.length - 1] / amplitude(-50))).toBeCloseTo(-20, 2);
   });
 
+  it("respects the expander detector floor when a ratio edit puts the range out of reach", async () => {
+    const create = await loadProcessors();
+    const processor = create("expander", { thresholdDb: -60, rangeDb: -80, releaseMs: 10 });
+    render(processor, 4800, () => 0);
+    message(processor, { type: "params", params: { ratio: 1.1 } });
+    const output = render(processor, 4800, () => 1e-14);
+    // The -240 dB detector floor is 180 dB below threshold, giving 18 dB of reduction.
+    expect(output[4799] / 1e-14).toBeCloseTo(amplitude(-18), 6);
+  });
+
   it("holds the expander open across hysteresis and brief pauses before closing", async () => {
     const create = await loadProcessors();
     const processor = create("expander", { thresholdDb: -30, hysteresisDb: 6, holdMs: 60, releaseMs: 10 });
@@ -167,6 +186,18 @@ describe("Microphone dynamics audio worklets", () => {
     expect(transition[0]).toBeGreaterThan(0.1);
     expect(transition[0]).toBeLessThan(0.101);
     expect(transition[transition.length - 1]).toBeCloseTo(0.1 * amplitude(12), 4);
+  });
+
+  it("meters the limiter's strongest reduction even if lookahead changes mid-interval", async () => {
+    const create = await loadProcessors();
+    const processor = create("limiter", { ceilingDb: -6 });
+    message(processor, { type: "meter", enabled: true });
+    render(processor, 2000, (index) => index === 0 ? 2 : 0);
+    message(processor, { type: "params", params: { lookaheadMs: 5 } });
+    render(processor, 400, () => 0);
+    expect(processor.port.postMessage).toHaveBeenLastCalledWith({ type: "gr", db: -12 });
+    render(processor, 2400, () => 0);
+    expect(processor.port.postMessage).toHaveBeenLastCalledWith({ type: "gr", db: 0 });
   });
 
   it("meters each processor only when enabled, at 50 ms intervals with rounded negative reduction", async () => {
