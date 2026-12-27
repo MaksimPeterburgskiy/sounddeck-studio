@@ -3393,7 +3393,7 @@ function SettingsPanel({ windowsRoute, settings, soundCount, startupSettings, st
       : undefined;
   return (
     <div className="settingsPanel">
-      <SettingsCard title="New sounds">
+      <SettingsCard title="Defaults for new sounds">
         <SettingsRow
           icon={<Repeat size={16} />}
           title="On second press"
