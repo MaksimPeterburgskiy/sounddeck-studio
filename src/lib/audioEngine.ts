@@ -750,12 +750,21 @@ export class AudioEngine {
     // toggle back on reuses the same nodes and cancels the pending bypass.
     if (chain.bypassTimer !== undefined) clearTimeout(chain.bypassTimer);
     if ((chain.eq && !effects.eq.enabled) || (chain.reverb && !mix)) {
-      chain.bypassTimer = setTimeout(() => {
+      // Device switches can pause audio rendering without pausing JS timers.
+      // Only bypass after the fade has actually run on this output.
+      const bypassAt = now + 0.2;
+      const bypass = () => {
+        const remainingMs = (bypassAt - context.currentTime) * 1000;
+        if (remainingMs > 0) {
+          chain.bypassTimer = setTimeout(bypass, Math.max(20, remainingMs));
+          return;
+        }
         chain.bypassTimer = undefined;
         if (!effects.eq.enabled) chain.eq = undefined;
         if (!mix) chain.reverb = undefined;
         this.wireEffects(chain);
-      }, 200);
+      };
+      chain.bypassTimer = setTimeout(bypass, 200);
     }
   }
 

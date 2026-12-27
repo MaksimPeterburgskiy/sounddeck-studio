@@ -1593,10 +1593,49 @@ describe("AudioEngine live effects", () => {
       expect(high.connections).toEqual([context.compressors[1]]);
 
       engine.setSoundEffects("sound-1", off);
+      // A sink switch may stall the audio clock while wall time keeps advancing.
+      await engine.configure({ ...playbackSettings, monitorDeviceId: "other-output" }, "");
       await vi.advanceTimersByTimeAsync(250);
+      expect(source.connections.includes(low)).toBe(true);
+      context.currentTime = 0.2;
+      await vi.advanceTimersByTimeAsync(200);
       expect(source.connections).toEqual([gain]);
       expect(context.convolvers[0].connections).toHaveLength(0);
       expect(source.start).toHaveBeenCalledOnce();
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["stop", "hold", "preview"] as const)("drops a pending bypass on %s cleanup without reconnecting the old source", async (action) => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    try {
+      const effects = getDefaultSoundEffects();
+      effects.eq.enabled = true;
+      effects.reverb = { enabled: true, mix: 0.5, decaySec: 0.5 };
+      const sound = makeSound({ effects, fadeOutMs: 30, triggerMode: action === "hold" ? "hold" : "tap" });
+      const context = FakeAudioContext.instances[0];
+      const id = action === "preview" ? await engine.previewPlay(sound, 0, 1) : await engine.play(sound);
+      const off = getDefaultSoundEffects();
+      engine.setSoundEffects(sound.id, off);
+      if (action === "preview") engine.previewPause();
+      else if (action === "hold") engine.stopVoice(sound.id, id as string);
+      else engine.stop(sound.id);
+      const next = { ...sound, effects: off };
+      if (action === "preview") await engine.previewPlay(next, 0, 1);
+      else await engine.play(next);
+
+      context.currentTime = 0.5;
+      await vi.advanceTimersByTimeAsync(500);
+      const [old, current] = context.bufferSources;
+      expect(old.connections).toHaveLength(0);
+      expect(context.convolvers[0].connections).toHaveLength(0);
+      expect(current.connections).toHaveLength(1);
+      expect(current.connections[0]).toBeInstanceOf(FakeGainNode);
     } finally {
       await engine.dispose();
       vi.useRealTimers();
