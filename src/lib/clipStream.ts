@@ -116,6 +116,8 @@ export class ClipStreamNode {
     old.gain.gain.linearRampToValueAtTime(0, faded);
     for (const source of old.sources) source.stop(faded);
     this.run = this.createRun(time, position);
+    // The source can start one frame before its scheduled gain change.
+    this.run.gain.gain.value = 0;
     this.run.gain.gain.setValueAtTime(0, time);
     this.run.gain.gain.linearRampToValueAtTime(1, faded);
     while (this.chunks.length && this.chunks[0].position + this.chunks[0].frames <= position) this.chunks.shift();
@@ -201,7 +203,10 @@ export class ClipStreamNode {
     if (this.filling || this.complete || !this.run) return;
     this.filling = true;
     try {
-      for (let count = 0; count < FILL_CHUNKS && this.timeOf(this.decodedTo, this.run) < this.context.currentTime + AHEAD_SEC; count += 1) {
+      for (let count = 0; count < FILL_CHUNKS; count += 1) {
+        // We refill on ended. Even when one slow chunk or recovered loop exceeds the
+        // lookahead, its successor must already be scheduled when that event fires.
+        if (this.chunks.length >= 2 && this.timeOf(this.decodedTo, this.run) >= this.context.currentTime + AHEAD_SEC) break;
         const { value, done } = await this.nextChunk();
         if (this.stopped) return;
         if (done) {
@@ -229,7 +234,8 @@ export class ClipStreamNode {
       if (this.stopped || this.recovering) throw error;
       this.recovering = true;
       void this.decoding.return().catch(() => undefined);
-      this.decoding = restOf(await this.recover(error), this.region, this.context.sampleRate, this.decodedTo);
+      const buffer = await this.recover(error);
+      this.decoding = restOf(buffer, this.region, this.context.sampleRate, this.decodedTo);
       return this.decoding.next();
     }
   }
@@ -257,6 +263,7 @@ function withDeadline<T>(work: Promise<T>, ms: number) {
 export class ClipStream {
   /** Called once the clip has finished on every output. */
   onended: (() => void) | null = null;
+  onDispose?: () => void;
   private readonly playing: Set<ClipStreamNode>;
   private clockCheck?: ReturnType<typeof setTimeout>;
 
@@ -279,6 +286,8 @@ export class ClipStream {
     clearTimeout(this.clockCheck);
     this.onended = null;
     for (const node of this.nodes.values()) node.stop();
+    this.onDispose?.();
+    this.onDispose = undefined;
   }
 
   private finish() {

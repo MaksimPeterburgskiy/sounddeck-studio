@@ -131,6 +131,7 @@ export class AudioEngine {
   private disarming?: "required" | Promise<void>;
   private cache = new Map<string, AudioBuffer>();
   private streams = new ClipStreams();
+  private streamFiles = new Map<string, { readers: number; pendingDelete: boolean }>();
   /** Media paths that failed to stream, so they decode completely instead. */
   private unstreamable = new Set<string>();
   /** Bars of streamed clips, so opening the editor again doesn't decode them again. */
@@ -366,10 +367,13 @@ export class AudioEngine {
         if (!decoded) this.stopStreaming(mediaPath, error);
         return decoded ??= this.preload(sound);
       };
+      const release = this.retainStreamFile(mediaPath);
       try {
-        return await this.streams.open(mediaPath, duration, { startSec, endSec: trimEnd, loop: sound.loop && !preview }, contexts, recover);
+        const stream = await this.streams.open(mediaPath, duration, { startSec, endSec: trimEnd, loop: sound.loop && !preview }, contexts, recover);
+        stream.onDispose = release;
+        return stream;
       } catch (error) {
-        this.stopStreaming(mediaPath, error);
+        return recover(error).finally(release);
       }
     }
     return this.preload(sound);
@@ -417,10 +421,15 @@ export class AudioEngine {
         if (source.detune) source.detune.value = effects.pitchEnabled ? effects.pitchSemitones * 100 : 0;
       }
       const chain = this.connectEffectChain(context, source, gain, effects, rate);
+      // A scheduled start can precede its gain automation by a frame. A quick
+      // release also reads the current gain before that automation begins.
+      gain.gain.value = sound.fadeInMs > 0 ? 0.0001 : totalGain;
       gain.connect(route.bus);
       const now = source instanceof ClipStreamNode ? source.start() : context.currentTime;
-      gain.gain.setValueAtTime(sound.fadeInMs > 0 ? 0.0001 : totalGain, now);
-      if (sound.fadeInMs > 0) gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, totalGain), now + sound.fadeInMs / 1000);
+      if (sound.fadeInMs > 0) {
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, totalGain), now + sound.fadeInMs / 1000);
+      }
       if (!(source instanceof ClipStreamNode)) {
         source.onended = () => this.finishVoice(sound.id, voice);
         source.buffer = clip as AudioBuffer;
@@ -662,8 +671,39 @@ export class AudioEngine {
     this.waveforms.delete(mediaPath);
   }
 
+  private retainStreamFile(mediaPath: string) {
+    // Count opens too: a cut can finish while a pad is still starting.
+    const file = this.streamFiles.get(mediaPath) ?? { readers: 0, pendingDelete: false };
+    this.streamFiles.set(mediaPath, file);
+    file.readers++;
+    return () => {
+      file.readers--;
+      if (file.readers > 0) return;
+      this.streamFiles.delete(mediaPath);
+      if (file.pendingDelete) this.deleteAfterCut(mediaPath);
+    };
+  }
+
+  /** Keep the original readable by playing pads until the last one stops. */
+  deleteAfterCut(mediaPath: string) {
+    const file = this.streamFiles.get(mediaPath);
+    if (file && !this.disposed) {
+      file.pendingDelete = true;
+      return;
+    }
+    this.invalidate(mediaPath);
+    void window.sounddeck.deleteMedia(mediaPath).catch(() => undefined);
+  }
+
   async dispose() {
     this.disposed = true;
+    // On unload there may be no more timers to finish the voices' fades.
+    for (const [path, file] of this.streamFiles) {
+      if (file.pendingDelete) {
+        file.pendingDelete = false;
+        this.deleteAfterCut(path);
+      }
+    }
     this.configureGeneration += 1;
     this.direct?.dispose();
     this.direct = undefined;

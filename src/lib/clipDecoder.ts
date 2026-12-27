@@ -92,7 +92,10 @@ export class ClipDecoder {
     }
     const first = format === WEBM ? await packets.getFirstPacket() : null;
     const firstPacket = first && Math.round(first.timestamp * config.sampleRate);
-    return new ClipDecoder(track, config.numberOfChannels, config.sampleRate, Math.round(duration * config.sampleRate), firstPacket);
+    // WAV and FLAC report exact sample counts. The imported duration was rounded to
+    // output frames and can drop the last input sample needed by the resampler.
+    const sourceDuration = format === WAVE || format === FLAC ? stated : duration;
+    return new ClipDecoder(track, config.numberOfChannels, config.sampleRate, Math.round(sourceDuration * config.sampleRate), firstPacket);
   }
 
   /** The clip's length when it is decoded completely at `rate`, which rounds down to whole frames. */

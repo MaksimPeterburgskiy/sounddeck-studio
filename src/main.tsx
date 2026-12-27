@@ -2589,8 +2589,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
       });
       // Only remove the old file if no other slot still points at it (e.g. imported duplicates).
       if (oldPath && oldPath !== result.mediaPath && !mediaUsedElsewhere(oldPath)) {
-        engine.invalidate(oldPath);
-        await window.sounddeck.deleteMedia(oldPath).catch(() => undefined);
+        engine.deleteAfterCut(oldPath);
       }
       onClose();
     } catch (error) {

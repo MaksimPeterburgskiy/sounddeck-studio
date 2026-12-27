@@ -1503,6 +1503,27 @@ describe("AudioEngine long clips", () => {
     });
   });
 
+  it("keeps the original file after a permanent cut until the last streaming pad stops", async () => {
+    const remove = vi.fn(async () => ({ ok: true }));
+    window.sounddeck.deleteMedia = remove;
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const sound = long();
+    await engine.play(sound);
+    const first = monitorContext().bufferSources[0];
+    const second = engine.play({ ...sound, id: "other" });
+    engine.deleteAfterCut(sound.mediaPath);
+    await second;
+    expect(remove).not.toHaveBeenCalled();
+    engine.stop(sound.id);
+    await vi.waitFor(() => expect(first.stop).toHaveBeenCalled());
+    expect(remove).not.toHaveBeenCalled();
+    engine.stop("other");
+    await vi.waitFor(() => expect(remove).toHaveBeenCalledWith(sound.mediaPath));
+    expect(window.sounddeck.readMedia).not.toHaveBeenCalled();
+    await engine.dispose();
+    expect(remove).toHaveBeenCalledOnce();
+  });
+
   it("closes the clip without a sound when the press is cancelled while it opens", async () => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     await engine.configure(playbackSettings, "");
