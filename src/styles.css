@@ -1554,6 +1554,8 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
   transition: opacity 0.15s ease;
 }
 .settingsRow.disabled { opacity: 0.55; }
+/* Row dividers for the part of a long list that has no rows yet. */
+.settingsRowsPending { background: repeating-linear-gradient(var(--line) 0 1px, transparent 1px var(--row-height)); }
 .settingsRowIcon {
   display: grid;
   flex: none;

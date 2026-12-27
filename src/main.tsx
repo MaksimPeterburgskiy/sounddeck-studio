@@ -66,7 +66,7 @@ import { dismissPluginUpdate, isPluginUpdateDismissed, pluginInstallError } from
 import { TitleBar } from "./titleBar";
 import { cancelTopLevelDrag } from "./lib/drop";
 import type { AppCapabilities, AudioSettings, CorsairState, HotkeyBinding, HotkeyResult, MediaImportResult, MicChainEntry, MicEqBand, MicFilter, RetriggerMode, SoundBoard, SoundDeckPlatform, SoundEffects, SoundLibrary, SoundSlot, StartupSettings, StreamDeckStatus, UpdateChannel, UpdateChannelState, UpdateStatus, VirtualBackend } from "./types";
-import { SettingsCard, SettingsNotice, SettingsRow, Switch } from "./settingsControls";
+import { SettingsCard, SettingsNotice, SettingsRow, SettingsRowList, Switch } from "./settingsControls";
 import { DirectMicPicker, WindowsAudioSettings, EchoReference, openMicSettings, type WindowsRoute } from "./windowsAudioSettings";
 import { applyWindowsAudioState, isDirectMic, managedBackendForPlatform, windowsCableCandidate } from "./lib/windowsAudio";
 import type { WindowsAudioState, WindowsAudioAction, DirectMicStatus } from "./types";
@@ -3957,6 +3957,7 @@ function HotkeyPanel({ library, results, corsairState, capabilities, onChangeSet
   onChangeBoard: (id: string, patch: Partial<SoundBoard>) => void;
 }) {
   const allSounds = library.boards.flatMap((board) => board.sounds.map((sound) => ({ board, sound })));
+  const soundResults = useMemo(() => new Map(results.map((result) => [result.soundId, result])), [results]);
   const hasMacPermissionIssue = capabilities?.platform === "darwin" && results.some((result) => result.reason === "macos-input-monitoring-permission");
   const stopResult = results.find((candidate) => candidate.type === "stop-all");
   const cycleResult = results.find((candidate) => candidate.type === "cycle-board");
@@ -4017,21 +4018,24 @@ function HotkeyPanel({ library, results, corsairState, capabilities, onChangeSet
       </SettingsCard>
 
       <SettingsCard title="Play sounds" description={library.boards.length > 1 && allSounds.length > 0 && "You can reuse keys across boards. Only the active board responds."}>
-        {allSounds.map(({ board, sound }) => {
-          const result = results.find((candidate) => candidate.soundId === sound.id);
-          const issue = hotkeyIssue(result) || (acceleratorLooksReserved(sound.hotkey) && "Your system may reserve this hotkey.");
-          return (
-            <SettingsRow
-              key={sound.id}
-              icon={<span className="dot" style={{ background: board.color }} />}
-              title={sound.title}
-              description={library.boards.length > 1 && board.name}
-              issue={issue}
-            >
-              <HotkeyCapture action={sound.title} value={sound.hotkey} onChange={(hotkey) => onChangeSound(sound.id, { hotkey })} />
-            </SettingsRow>
-          );
-        })}
+        <SettingsRowList
+          items={allSounds}
+          renderRow={({ board, sound }, position) => {
+            const issue = hotkeyIssue(soundResults.get(sound.id)) || (acceleratorLooksReserved(sound.hotkey) && "Your system may reserve this hotkey.");
+            return (
+              <SettingsRow
+                key={sound.id}
+                icon={<span className="dot" style={{ background: board.color }} />}
+                title={sound.title}
+                description={library.boards.length > 1 && board.name}
+                issue={issue}
+                position={position}
+              >
+                <HotkeyCapture action={sound.title} value={sound.hotkey} onChange={(hotkey) => onChangeSound(sound.id, { hotkey })} />
+              </SettingsRow>
+            );
+          }}
+        />
         {!allSounds.length && <div className="settingsEmpty">Add a sound to a board to assign it a hotkey.</div>}
       </SettingsCard>
       </div>
