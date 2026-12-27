@@ -55,6 +55,27 @@ async function fill(input, target, position) {
   return target;
 }
 
+// Collects small pieces into whole chunks, since a board can have hundreds of tiny clips.
+function createChunkWriter(output) {
+  const buffer = Buffer.allocUnsafe(CHUNK_BYTES);
+  let used = 0;
+  async function flush() {
+    if (used) await output.writeFile(buffer.subarray(0, used));
+    used = 0;
+  }
+  return {
+    flush,
+    async writeFile(bytes) {
+      for (let copied = 0; copied < bytes.length;) {
+        const count = bytes.copy(buffer, used, copied);
+        copied += count;
+        used += count;
+        if (used === buffer.length) await flush();
+      }
+    }
+  };
+}
+
 async function copyBytes({ input, position, size, output, buffer, signal }) {
   let checksum = 0;
   for (let copied = 0; copied < size;) {
@@ -104,7 +125,6 @@ function version1Bytes(board, sources) {
 async function writeVersion1(output, board, sources, signal) {
   await output.writeFile(Buffer.concat([VERSION_1_START, board, VERSION_1_MEDIA]));
   const buffer = Buffer.allocUnsafe(BASE64_SOURCE_BYTES);
-  const encoded = Buffer.allocUnsafe(CHUNK_BYTES);
   let separator = "";
   await eachSource(sources, async (input, size, name) => {
     await output.writeFile(Buffer.from(`${separator}${JSON.stringify(name)}:"`));
@@ -112,8 +132,7 @@ async function writeVersion1(output, board, sources, signal) {
       signal.throwIfAborted();
       // Whole chunks are divisible by three, so only a clip's last one is padded.
       const chunk = await fill(input, buffer.subarray(0, Math.min(buffer.length, size - copied)), copied);
-      const length = encoded.write(chunk.toString("base64"), "latin1");
-      await output.writeFile(encoded.subarray(0, length));
+      await output.writeFile(Buffer.from(chunk.toString("base64"), "latin1"));
       copied += chunk.length;
     }
     await output.writeFile(Buffer.from('"'));
@@ -148,7 +167,9 @@ async function writeBoardFile(output, board, { signal, version1MaxBytes = VERSIO
   }
   const boardJson = Buffer.from(JSON.stringify(board ?? null));
   const write = version1Bytes(boardJson, sources) <= version1MaxBytes ? writeVersion1 : writeVersion2;
-  await write(output, boardJson, sources, signal);
+  const writer = createChunkWriter(output);
+  await write(writer, boardJson, sources, signal);
+  await writer.flush();
   return missing;
 }
 
