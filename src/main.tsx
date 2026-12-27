@@ -2440,6 +2440,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
   trimRef.current = { start, end };
   const trimmed = start > 0.005 || end < duration - 0.005;
   const edited = trimmed || Math.abs(rate - 1) > 0.001;
+  const endThreshold = end - 0.01;
 
   // Keep frame updates local to the marker and clock, outside React's render loop.
   const setPlayhead = useCallback((seconds: number, updateTime = true) => {
@@ -2463,7 +2464,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
     const current = previewState === "playing" && engine?.isPreviewing() ? engine.getPreviewPosition() : null;
     setPlayhead(current ?? playheadSec.current);
     if (previewState !== "playing" || !engine) return;
-    if (playheadSec.current >= end - 0.01) setPlayhead(start);
+    if (playheadSec.current >= endThreshold) setPlayhead(start);
     setPreviewError(false);
     engine.previewPlay(sound, playheadSec.current, rate).catch(onPreviewFailed);
     let frame = 0;
@@ -2487,7 +2488,7 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [previewState, engine, start, end, duration, rate, setPlayhead]);
+  }, [previewState, engine, start, endThreshold, duration, rate, setPlayhead]);
 
   function pausePreview() {
     if (!engine) return;
@@ -2554,7 +2555,8 @@ function ClipEditor({ sound, engine, onChange, onClose, mediaUsedElsewhere }: {
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", up);
       if (upEvent.type === "pointerup") move(upEvent);
-      if (resume) setPreviewState("playing");
+      // Finish at the trim boundary instead of replaying the selection on release.
+      if (resume) setPreviewState(playheadSec.current >= endThreshold ? "stopped" : "playing");
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
