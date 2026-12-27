@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AudioEngine } from "./audioEngine";
+import { getDefaultSoundEffects } from "./model";
 import type { AudioSettings, MicFilter } from "../types";
 import { FakeAudioContext, FakeOfflineAudioContext, FakeAudioWorkletNode, FakeGainNode, FakeWorker, deferred, fakeStream, makeAudioSettings, makeSound, waitForMockCalls } from "./testing/webAudioFakes";
 
@@ -1538,55 +1539,68 @@ describe("AudioEngine live effects", () => {
     await engine.dispose();
   });
 
-  it("keeps disabled compressor and limiter out of the signal path", async () => {
+  it("plays directly through the voice gain with effects off or a zero reverb mix", async () => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
+    const effects = getDefaultSoundEffects();
+    await engine.play(makeSound({ effects }));
+    await engine.play(makeSound({ id: "zero", effects: { ...effects, reverb: { enabled: true, mix: 0, decaySec: 2 } } }));
 
-    await engine.play(makeSound({
-      effects: {
-        pitchEnabled: false,
-        pitchSemitones: 0,
-        eq: { enabled: false, lowGainDb: 0, midGainDb: 0, highGainDb: 0 },
-        compressor: { enabled: false, thresholdDb: -24, ratio: 3, attackMs: 3, releaseMs: 250 },
-        limiter: { enabled: false, ceilingDb: -1 },
-        reverb: { enabled: false, mix: 0.18, decaySec: 1.4 }
-      }
-    }));
-
-    const monitorContext = FakeAudioContext.instances[0];
-    expect(monitorContext.compressors[0].connections).toHaveLength(0);
-    expect(monitorContext.compressors[1].connections).toHaveLength(0);
-    expect(monitorContext.biquads[2].connections).toContain(monitorContext.convolvers[0]);
+    const context = FakeAudioContext.instances[0];
+    for (const source of context.bufferSources) {
+      expect(source.connections).toHaveLength(1);
+      const gain = source.connections[0] as FakeGainNode;
+      expect(gain).toBeInstanceOf(FakeGainNode);
+      expect(gain.connections).toEqual([context.gains[0]]);
+    }
+    expect(context.biquads).toHaveLength(0);
+    expect(context.compressors).toHaveLength(0);
+    expect(context.convolvers).toHaveLength(0);
 
     await engine.dispose();
   });
 
-  it("rewires dynamics into and out of the path on live effect updates", async () => {
+  it("smooths live effects back to bypass and cancels bypass if re-enabled", async () => {
+    vi.useFakeTimers();
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
     const engine = new AudioEngine(playbackSettings, vi.fn());
-    const disabledEffects = {
-      pitchEnabled: false,
-      pitchSemitones: 0,
-      eq: { enabled: false, lowGainDb: 0, midGainDb: 0, highGainDb: 0 },
-      compressor: { enabled: false, thresholdDb: -24, ratio: 3, attackMs: 3, releaseMs: 250 },
-      limiter: { enabled: false, ceilingDb: -1 },
-      reverb: { enabled: false, mix: 0.18, decaySec: 1.4 }
-    };
-    await engine.play(makeSound({ effects: disabledEffects }));
+    try {
+      const off = getDefaultSoundEffects();
+      const on = getDefaultSoundEffects();
+      on.eq = { enabled: true, lowGainDb: 6, midGainDb: -4, highGainDb: 2 };
+      on.limiter.enabled = true;
+      on.reverb = { enabled: true, mix: 0.5, decaySec: 0.5 };
+      await engine.play(makeSound({ effects: off }));
+      const context = FakeAudioContext.instances[0];
+      const source = context.bufferSources[0];
+      const gain = source.connections[0];
 
-    const monitorContext = FakeAudioContext.instances[0];
-    const high = monitorContext.biquads[2];
-    const limiter = monitorContext.compressors[1];
+      engine.setSoundEffects("sound-1", on);
+      const [low, mid, high] = context.biquads;
+      expect(source.connections).toEqual([low]);
+      expect(low.connections).toEqual([mid]);
+      expect(mid.connections).toEqual([high]);
+      expect(high.connections).toEqual([context.compressors[0]]);
+      expect(context.compressors[0].connections).toContain(context.convolvers[0]);
 
-    engine.setSoundEffects("sound-1", { ...disabledEffects, limiter: { enabled: true, ceilingDb: -3 } });
-    expect(high.disconnect).toHaveBeenCalled();
-    expect(high.connections).toContain(limiter);
-    expect(limiter.connections).toContain(monitorContext.convolvers[0]);
-    expect(limiter.threshold.value).toBe(-3);
+      engine.setSoundEffects("sound-1", off);
+      expect(low.gain.setTargetAtTime).toHaveBeenLastCalledWith(0, 0, 0.02);
+      expect(high.connections).not.toContain(context.compressors[0]);
+      await vi.advanceTimersByTimeAsync(50);
+      engine.setSoundEffects("sound-1", on);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(source.connections).toEqual([low]);
+      expect(high.connections).toEqual([context.compressors[1]]);
 
-    engine.setSoundEffects("sound-1", disabledEffects);
-    expect(limiter.disconnect).toHaveBeenCalled();
-    expect(high.connections.at(-1)).toBe(monitorContext.convolvers[0]);
-
-    await engine.dispose();
+      engine.setSoundEffects("sound-1", off);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(source.connections).toEqual([gain]);
+      expect(context.convolvers[0].connections).toHaveLength(0);
+      expect(source.start).toHaveBeenCalledOnce();
+    } finally {
+      await engine.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it("updates active effect params without restarting playback", async () => {
@@ -1619,7 +1633,7 @@ describe("AudioEngine live effects", () => {
     expect(monitorContext.biquads[0].gain.value).toBe(-3);
     expect(monitorContext.biquads[1].gain.value).toBe(2);
     expect(monitorContext.biquads[2].gain.value).toBe(4);
-    expect(monitorContext.convolvers[0].buffer).toBeNull();
+    expect(source.connections).toEqual([monitorContext.biquads[0]]);
 
     await engine.dispose();
   });
@@ -1639,7 +1653,7 @@ describe("AudioEngine live effects", () => {
 
     const monitorContext = FakeAudioContext.instances[0];
     expect(monitorContext.bufferSources[0].detune.value).toBe(1200);
-    expect(monitorContext.biquads).toHaveLength(3);
+    expect(monitorContext.biquads).toHaveLength(0);
 
     await engine.dispose();
   });
