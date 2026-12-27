@@ -120,6 +120,24 @@ describe("library persistence", () => {
     expect(save).toHaveBeenCalledTimes(2);
   });
 
+  it("publishes a board switch immediately and checkpoints sustained volume commands", async () => {
+    vi.useFakeTimers();
+    const { persistence, queue, current, replace, save } = setup();
+    persistence.initialize(current());
+    const board = makeBoard(2);
+    replace({ ...current(), boards: [...current().boards, board], activeBoardId: board.id });
+    persistence.changed("board");
+    expect(save).toHaveBeenCalledExactlyOnceWith(current());
+    for (let i = 1; i <= 20; i++) {
+      await queue.enqueue({ command: "volume.set", args: { bus: "micVirtual", value: i / 100 } });
+      await vi.advanceTimersByTimeAsync(125);
+    }
+    expect(save).toHaveBeenCalledTimes(2);
+    await vi.runAllTimersAsync();
+    expect(save).toHaveBeenCalledTimes(3);
+    expect(save).toHaveBeenLastCalledWith(current());
+  });
+
   it("saves 40 imports together and preserves concurrent edits and replacements during analysis", async () => {
     vi.useFakeTimers();
     const { persistence, save, current, replace } = setup();

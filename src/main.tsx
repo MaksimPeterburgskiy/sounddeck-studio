@@ -803,7 +803,9 @@ function App() {
       void window.sounddeck.pushControlAudio(next.settings).catch(() => undefined);
     }
     setLibrary(next);
-    if (next !== current && save !== "reorder") persistence.changed(save);
+    if (next !== current && save !== "reorder") {
+      persistence.changed(next.activeBoardId !== current.activeBoardId ? "board" : save);
+    }
   }
 
   function updateBoard(boardId: string, patch: Partial<SoundBoard>) {

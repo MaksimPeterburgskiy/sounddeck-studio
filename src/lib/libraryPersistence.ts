@@ -1,7 +1,7 @@
 import type { SoundEffects, SoundLibrary, SoundSlot } from "../types";
 import { soundEffectsAreDefault } from "./model";
 
-export type LibraryEdit = "continuous" | "burst" | "prompt" | "import";
+export type LibraryEdit = "continuous" | "burst" | "prompt" | "import" | "board";
 
 // A crop also sets trim points, so only isolated slider fields qualify.
 export function soundEditMode(patch: Partial<SoundSlot>, previous?: SoundEffects) {
@@ -38,7 +38,7 @@ export function createLibraryPersistence(
   let submitted: SoundLibrary | null = null;
   let writing = Promise.resolve({ ok: true });
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let checkpoint: ReturnType<typeof setTimeout> | undefined;
+  let checkpoint: { timer: ReturnType<typeof setTimeout>; interval: number } | undefined;
   let frame: number | undefined;
   let gesture = false;
 
@@ -53,7 +53,7 @@ export function createLibraryPersistence(
   // never retry an older snapshot over a newer edit or its pending timer.
   function flush() {
     cancelSchedule();
-    clearTimeout(checkpoint);
+    clearTimeout(checkpoint?.timer);
     checkpoint = undefined;
     const snapshot = current();
     if (snapshot && snapshot !== submitted) {
@@ -82,27 +82,28 @@ export function createLibraryPersistence(
       else void flush();
     },
     changed(kind: LibraryEdit = "prompt") {
-      cancelSchedule();
       retry = false;
+      // Stream Deck keys follow the active board in the published snapshot.
+      // Send its metadata and selection together, even when hidden in the tray.
+      if (kind === "board") return void flush();
+      cancelSchedule();
       gesture = kind === "continuous";
-      // Windows can stop the renderer before it receives the sign-out
-      // request. Keep a deadline that subsequent slider inputs cannot defer.
-      if (gesture && checkpoint === undefined) {
+      // A stream of commands must not postpone unrelated edits indefinitely.
+      // Checkpoint sliders sooner in case Windows freezes input at sign-out.
+      const interval = gesture ? 250 : 2000;
+      if (!checkpoint || interval < checkpoint.interval) {
+        clearTimeout(checkpoint?.timer);
         const deadline = setTimeout(() => {
           // Don't queue more intermediate snapshots behind a slow write.
           // Release, idle and shutdown still flush immediately.
           void writing.then(() => {
-            if (checkpoint === deadline) void flush();
+            if (checkpoint?.timer === deadline) void flush();
           });
-        }, 250);
-        checkpoint = deadline;
+        }, interval);
+        checkpoint = { timer: deadline, interval };
       }
-      // Persist additions even if analysis stalls. Fast imports commit as
-      // soon as the batch of waveforms is ready.
-      if (kind === "import") {
-        timer = setTimeout(flush, 2000);
-        return;
-      }
+      // Analysis flushes the batch itself. The checkpoint covers stalled imports.
+      if (kind === "import") return;
       const delay = kind === "prompt" ? 48 : 150;
       if (gesture || typeof requestAnimationFrame !== "function" || document.hidden) {
         timer = setTimeout(flush, delay);
