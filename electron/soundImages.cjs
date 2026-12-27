@@ -136,11 +136,14 @@ function createSoundImages(root, { budgetMs = 2000 } = {}) {
   async function mapLibrary(library, convert) {
     if (!Array.isArray(library?.boards)) return library;
     const lists = library.boards.map((board) => Array.isArray(board?.sounds) ? board.sounds : []);
-    const converted = await convert(lists.flat());
+    const sounds = lists.flat();
+    const converted = await convert(sounds);
+    // The same object means nothing changed, so there is nothing to save.
+    if (converted.every((sound, index) => sound === sounds[index])) return library;
     let start = 0;
     return { ...library, boards: library.boards.map((board, index) => {
-      const sounds = converted.slice(start, start += lists[index].length);
-      return lists[index].length ? { ...board, sounds } : board;
+      const own = converted.slice(start, start += lists[index].length);
+      return own.length ? { ...board, sounds: own } : board;
     }) };
   }
 
@@ -157,6 +160,7 @@ function createSoundImages(root, { budgetMs = 2000 } = {}) {
     await fs.rename(`${backup}.tmp`, backup);
   }
 
+  // Resolves to the same object if no reference changed.
   async function migrate(library, libraryFile) {
     if (!Array.isArray(library?.boards)) return library;
     const changes = (image) => image && !fileName(image) && (!isInline(image) || decode(image));

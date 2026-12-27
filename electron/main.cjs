@@ -1226,18 +1226,23 @@ let removedUnusedImages = false;
 
 async function prepareImages(library) {
   await soundImages.restoreUsed(library);
-  if (!canShowImageFiles()) return soundImages.inlineLibrary(library);
+  if (!canShowImageFiles()) return { library: await soundImages.inlineLibrary(library), changed: false };
   const prepared = await soundImages.migrate(library, libraryFile());
   if (!removedUnusedImages) void soundImages.removeUnused(prepared);
   removedUnusedImages = true;
-  return prepared;
+  return { library: prepared, changed: prepared !== library };
 }
 
 handleTrustedIpc("library:load", (_event, token) => {
   const owner = token && externalControl.beginUpdate(token);
   if (!owner) throw new Error("Obsolete library document");
-  return librarySaveQueue.load().then(prepareImages).then((library) => {
-    externalControl.updateLibrary(library, owner);
+  return librarySaveQueue.load().then(prepareImages).then(({ library, changed }) => {
+    // The page can't tell that its images moved, so it may see nothing to save.
+    // Queue the new references here, ahead of the page's first save, unless a
+    // newer page or save has taken over. If this fails, the next start repeats it.
+    if (externalControl.updateLibrary(library, owner) && changed) {
+      librarySaveQueue.save(library).catch((error) => console.warn("Could not save the moved sound images:", error));
+    }
     return library;
   });
 });

@@ -46,6 +46,8 @@ describe("sound image files", () => {
     expect(await images.read(second)).toBe(png("b"));
     expect(JSON.parse(await fs.readFile(path.join(folder, "library.before-image-files.json"), "utf8"))).toEqual(library);
     expect(await images.inlineLibrary(migrated)).toEqual(library);
+    // The caller saves only if it gets a different library back.
+    expect(await images.migrate(migrated, libraryFile)).toBe(migrated);
   });
 
   it("finishes a migration that was interrupted at any point", async () => {
