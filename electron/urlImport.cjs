@@ -23,7 +23,14 @@ const DRAIN_TIMEOUT_MS = 3000;
 // indexer or an exiting process still has it open. That usually clears soon.
 const FILE_LOCK_CODES = ["EBUSY", "EPERM", "EACCES"];
 const FILE_LOCK_RETRY_MS = 1000;
-const REMOVE_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 200 };
+// Removal happens after the import has reported its result. If something still
+// holds a file, try again soon, later in this session, on quit and at next
+// launch. Quitting waits only for the short delays.
+const REMOVE_AGAIN_MS = [100, 200, 400, 800, 5000, 30000, 2 * 60 * 1000, 10 * 60 * 1000];
+const QUIT_RETRY_MS = 1000;
+// Marks a folder whose job is over, so the next launch need not wait for it
+// to look abandoned.
+const FINISHED_MARKER = ".finished";
 // Every live job either writes to its folder or is stopped as stalled well
 // within this time, including jobs owned by another running copy of the app.
 const ABANDONED_AFTER_MS = 60 * 60 * 1000;
@@ -85,20 +92,23 @@ function createUrlImporter({
   isUrl,
   stallLimits,
   terminateGraceMs = TERMINATE_GRACE_MS,
+  removeAgainMs = REMOVE_AGAIN_MS,
   platform = process.platform,
   uid = process.getuid?.()
 }) {
   const controllers = new Map();
   const active = new Set();
+  const cleanups = new Set();
+  let stopWaiting;
+  const quitting = new Promise((resolve) => { stopWaiting = resolve; });
 
   function throwIfStopped(signal) {
     if (isShuttingDown()) throw new Error("Download canceled because SoundDeck Studio is shutting down.");
     signal.throwIfAborted();
   }
 
-  // Settles once yt-dlp has exited, so the caller can remove the files it was
-  // writing. A terminated process that won't close is given up on after a grace
-  // period.
+  // Settles once yt-dlp has exited. A terminated process that won't exit is
+  // given up on after a grace period.
   function runYtDlp(args, { cwd, scratchDir, signal }) {
     const commands = candidates(args);
     return new Promise((resolve, reject) => {
@@ -160,6 +170,10 @@ function createUrlImporter({
           if (stopError || candidateFinished) return;
           stopError = error;
           terminate(child);
+          if (child.exitCode != null || child.signalCode != null) {
+            finish();
+            return;
+          }
           graceTimer = setTimeout(() => {
             // The tree kill had no effect, so at least end yt-dlp itself.
             try {
@@ -180,6 +194,7 @@ function createUrlImporter({
         for (const name of ["stdout", "stderr"]) {
           let partial = "";
           child[name]?.on("data", (chunk) => {
+            if (candidateFinished) return;
             const lines = (partial + chunk).split(/\r\n|\r|\n/);
             partial = lines.pop();
             for (const line of lines) {
@@ -195,6 +210,9 @@ function createUrlImporter({
           if (["ENOENT", "ENOTDIR", "EACCES"].includes(error.code)) tryNext();
           else reject(new Error(`${candidate.command} could not be started: ${error.message}`));
         }));
+        // Once stopped there is no output left to wait for, and another
+        // process can keep the pipes open after yt-dlp itself is gone.
+        child.on("exit", () => { if (stopError || isShuttingDown()) finish(); });
         child.on("close", (code) => finish(() => {
           if (code === 0) {
             resolve();
@@ -224,13 +242,42 @@ function createUrlImporter({
     return files;
   }
 
-  async function removeDir(dir) {
-    if (!dir) return;
-    try {
-      await fs.rm(dir, REMOVE_OPTIONS);
-    } catch (error) {
-      console.warn(`Could not remove temporary download folder ${dir}:`, error);
+  async function removeWithRetries(target) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fs.rm(target, { recursive: true, force: true });
+        return;
+      } catch (error) {
+        await fs.writeFile(path.join(target, FINISHED_MARKER), "").catch(() => undefined);
+        const delay = removeAgainMs[attempt];
+        const short = delay <= QUIT_RETRY_MS;
+        if (delay === undefined || (isShuttingDown() && !short)) {
+          console.warn(`Could not remove temporary download files at ${target}:`, error);
+          return;
+        }
+        let timer;
+        const waited = new Promise((resolve) => { timer = setTimeout(resolve, delay); });
+        await (short ? waited : Promise.race([waited, quitting]));
+        clearTimeout(timer);
+      }
     }
+  }
+
+  // Neither the job's result nor the next import waits for this.
+  function removeInBackground(getTargets, after = Promise.resolve()) {
+    const cleanup = after.catch(() => undefined)
+      .then(() => Promise.all(getTargets().filter(Boolean).map(removeWithRetries)))
+      .finally(() => cleanups.delete(cleanup));
+    cleanups.add(cleanup);
+  }
+
+  // Rejects as soon as the job is canceled, even if the work can't be stopped.
+  function untilCanceled(work, signal) {
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+      work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    });
   }
 
   async function renameWhenUnlocked(source, dest, signal) {
@@ -259,7 +306,7 @@ function createUrlImporter({
       try {
         await fs.copyFile(source, dest, constants.COPYFILE_EXCL);
       } catch (error) {
-        if (error.code !== "EEXIST") await fs.rm(dest, REMOVE_OPTIONS).catch(() => undefined);
+        if (error.code !== "EEXIST") removeInBackground(() => [dest]);
         throw error;
       }
     }
@@ -270,6 +317,8 @@ function createUrlImporter({
     if (!isUrl(url)) return failed("Enter an HTTP or HTTPS URL.");
 
     const published = [];
+    let publishing;
+    let succeeded = false;
     let scratchDir = "";
     let downloadDir = "";
     try {
@@ -290,19 +339,20 @@ function createUrlImporter({
       ], { cwd: downloadDir, scratchDir, signal });
       const downloaded = (await listFilesRecursive(downloadDir)).filter(isAudioFile);
       if (!downloaded.length) return failed("No supported audio found at this URL.");
-      const imported = await importFiles(downloaded, async (source, dest) => {
+      publishing = importFiles(downloaded, async (source, dest) => {
         throwIfStopped(signal);
         await publishFile(source, dest, signal);
         published.push(dest);
       });
+      const imported = await untilCanceled(publishing, signal);
       throwIfStopped(signal);
+      succeeded = true;
       return imported.map((result) => ({ ...result, sourceUrl: url }));
     } catch (error) {
-      // A stopped job adds nothing to the library, even if it was publishing.
-      await Promise.all(published.map((file) => fs.rm(file, REMOVE_OPTIONS).catch(() => undefined)));
       return failed(error?.message || "Download failed.", signal.aborted ? { canceled: true } : undefined);
     } finally {
-      await Promise.all([removeDir(downloadDir), removeDir(scratchDir)]);
+      // A stopped job adds nothing to the library, even if it was publishing.
+      removeInBackground(() => [...(succeeded ? [] : published), downloadDir, scratchDir], publishing);
     }
   }
 
@@ -332,17 +382,22 @@ function createUrlImporter({
     return { ok: Boolean(controller) };
   }
 
-  // Lets stopped jobs finish removing their files. Returns null when idle.
+  // For quitting: lets stopped jobs remove their files. Returns null when idle.
   function drain(timeoutMs = DRAIN_TIMEOUT_MS) {
-    if (!active.size) return null;
+    if (!active.size && !cleanups.size) return null;
+    stopWaiting();
+    const settle = async () => {
+      while (active.size || cleanups.size) await Promise.allSettled([...active, ...cleanups]);
+    };
     let timer;
     const timeout = new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs); });
-    return Promise.race([Promise.allSettled([...active]), timeout]).finally(() => clearTimeout(timer));
+    return Promise.race([settle(), timeout]).finally(() => clearTimeout(timer));
   }
 
   async function isAbandoned(dir, now) {
     const stat = await fs.lstat(dir);
     if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid)) return false;
+    if (await fs.lstat(path.join(dir, FINISHED_MARKER)).then(() => true, () => false)) return true;
     const files = await Promise.all((await listFilesRecursive(dir)).map((file) => fs.lstat(file)));
     return [stat, ...files].every((entry) => now - Math.max(entry.mtimeMs, entry.ctimeMs) > ABANDONED_AFTER_MS);
   }
@@ -354,7 +409,7 @@ function createUrlImporter({
         for (const name of await fs.readdir(root)) {
           if (!name.startsWith(prefix)) continue;
           const dir = path.join(root, name);
-          if (await isAbandoned(dir, now).catch(() => false)) await removeDir(dir);
+          if (await isAbandoned(dir, now).catch(() => false)) removeInBackground(() => [dir]);
         }
       } catch {
         // Best effort: the next launch tries again.

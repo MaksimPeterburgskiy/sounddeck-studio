@@ -79,6 +79,7 @@ describe("createUrlImporter", () => {
       { ok: true, mediaPath: expect.any(String), sourceUrl: "https://example.com/a" },
       expect.objectContaining({ ok: false, sourceUrl: "file:///etc/passwd" })
     ]);
+    await importer.drain();
     expect(await fs.readFile(results[0].mediaPath, "utf8")).toBe("audio");
     expect(await fs.readdir(library)).toHaveLength(1);
     expect(await fs.readdir(temp)).toEqual([]);
@@ -97,6 +98,7 @@ describe("createUrlImporter", () => {
       expect.objectContaining({ ok: false, canceled: true, sourceUrl: "https://example.com/stalled" })
     ]);
     expect(terminate).toHaveBeenCalledExactlyOnceWith(children[0]);
+    await importer.drain();
     expect(await fs.readdir(temp)).toEqual([]);
     expect(await fs.readdir(library)).toEqual([]);
 
@@ -121,6 +123,7 @@ describe("createUrlImporter", () => {
     expect(await importer.download(["https://example.com/a"], "job")).toEqual([
       expect.objectContaining({ ok: false, canceled: true })
     ]);
+    await importer.drain();
     expect(await fs.readdir(library)).toEqual([]);
   });
 
@@ -142,6 +145,7 @@ describe("createUrlImporter", () => {
     const rename = vi.fn(async () => { throw Object.assign(new Error("cross-device link"), { code: "EXDEV" }); });
     const { importer } = setup(finishDownload, { fs: { ...fs, rename } });
     const [result] = await importer.download(["https://example.com/a"], "job");
+    await importer.drain();
     expect(await fs.readFile(result.mediaPath, "utf8")).toBe("audio");
     expect(await fs.readdir(library)).toEqual([path.basename(result.mediaPath)]);
 
@@ -174,6 +178,7 @@ describe("createUrlImporter", () => {
     await vi.waitFor(() => expect(rename).toHaveBeenCalled());
     importer.cancel("job");
     expect(await canceled).toEqual([expect.objectContaining({ ok: false, canceled: true })]);
+    await importer.drain();
     expect(await fs.readdir(library)).toEqual([path.basename(result.mediaPath)]);
   });
 
@@ -189,6 +194,7 @@ describe("createUrlImporter", () => {
     expect(await importer.download(["https://example.com/a"], "job")).toEqual([
       expect.objectContaining({ ok: false, reason: "no space left on device" })
     ]);
+    await importer.drain();
     expect(await fs.readdir(library)).toEqual([]);
   });
 
@@ -199,6 +205,7 @@ describe("createUrlImporter", () => {
     expect(result).toMatchObject({ ok: false, reason: "The source stopped sending data." });
     expect(result.canceled).toBeUndefined();
     expect(terminate).toHaveBeenCalledTimes(1);
+    await importer.drain();
     expect(await fs.readdir(temp)).toEqual([]);
   });
 
@@ -211,7 +218,85 @@ describe("createUrlImporter", () => {
     importer.cancel("job");
     expect(await job).toEqual([expect.objectContaining({ ok: false, canceled: true })]);
     expect(children[0].kill).toHaveBeenCalledTimes(1);
+    await importer.drain();
     expect(await fs.readdir(temp)).toEqual([]);
+  });
+
+  it("finishes a cancel when yt-dlp exits, even if its output stays open", async () => {
+    const { importer, children } = setup(partialDownload, {
+      terminate: (child) => queueMicrotask(() => child.emit("exit", null)), terminateGraceMs: 60000
+    });
+    const job = importer.download(["https://example.com/a"], "job");
+    await vi.waitFor(async () => expect(await fs.readdir(children[0].cwd)).toEqual(["clip.wav.part"]));
+    importer.cancel("job");
+    expect(await job).toEqual([expect.objectContaining({ ok: false, canceled: true })]);
+  });
+
+  it("cancels while a copy is still running and removes the copy afterwards", async () => {
+    let finishCopy;
+    const { importer } = setup(finishDownload, { fs: {
+      ...fs,
+      rename: async () => { throw Object.assign(new Error("cross-device link"), { code: "EXDEV" }); },
+      copyFile: async (source, dest) => {
+        await new Promise((resolve) => { finishCopy = resolve; });
+        await fs.copyFile(source, dest);
+      }
+    } });
+    const job = importer.download(["https://example.com/a"], "job");
+    await vi.waitFor(() => expect(finishCopy).toBeTypeOf("function"));
+    importer.cancel("job");
+    expect(await job).toEqual([expect.objectContaining({ ok: false, canceled: true })]);
+
+    finishCopy();
+    await importer.drain();
+    expect(await fs.readdir(library)).toEqual([]);
+  });
+
+  describe("when another program holds a job file", () => {
+    function holdFiles() {
+      const lock = { held: true };
+      const rm = async (target, options) => {
+        if (lock.held) throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+        await fs.rm(target, options);
+      };
+      return { lock, fs: { ...fs, rm } };
+    }
+
+    it("reports the cancel and runs the next import without waiting, then cleans up", async () => {
+      const { lock, fs: lockedFs } = holdFiles();
+      const { importer, children } = setup((child) => (
+        child.url.endsWith("stalled") ? partialDownload(child) : finishDownload(child)
+      ), { fs: lockedFs, removeAgainMs: Array(200).fill(10) });
+      const stalled = importer.download(["https://example.com/stalled"], "stalled");
+      await vi.waitFor(async () => expect(await fs.readdir(children[0].cwd)).toEqual(["clip.wav.part"]));
+      importer.cancel("stalled");
+      expect(await stalled).toEqual([expect.objectContaining({ canceled: true })]);
+      const [next] = await importer.download(["https://example.com/next"], "next");
+      expect(next.ok).toBe(true);
+      expect((await fs.readdir(temp)).length).toBe(2);
+
+      lock.held = false;
+      await vi.waitFor(async () => {
+        expect(await fs.readdir(temp)).toEqual([]);
+        expect(await fs.readdir(library)).toEqual([path.basename(next.mediaPath)]);
+      });
+    });
+
+    it("leaves the folder for the next launch, which removes it at once", async () => {
+      const { fs: lockedFs } = holdFiles();
+      let shuttingDown = false;
+      const { importer } = setup(finishDownload, { fs: lockedFs, isShuttingDown: () => shuttingDown });
+      const [result] = await importer.download(["https://example.com/a"], "job");
+      shuttingDown = true;
+      await importer.drain();
+      expect(await fs.readdir(temp)).toHaveLength(1);
+
+      const { importer: nextLaunch } = setup(() => undefined);
+      await nextLaunch.reclaimAbandoned();
+      await nextLaunch.drain();
+      expect(await fs.readdir(temp)).toEqual([]);
+      expect(await fs.readdir(library)).toEqual([path.basename(result.mediaPath)]);
+    });
   });
 
   it("drains only until interrupted jobs have removed their files", async () => {
@@ -243,10 +328,12 @@ describe("createUrlImporter", () => {
     await fs.writeFile(path.join(temp, "sounddeck-ytdlp-file"), "");
 
     await importer.reclaimAbandoned();
+    await importer.drain();
     expect(await fs.readdir(temp)).toContain("sounddeck-ytdlp-old");
     expect(await fs.readdir(library)).toContain(".download-old");
 
     await importer.reclaimAbandoned(Date.now() + 2 * 60 * 60 * 1000);
+    await importer.drain();
     expect((await fs.readdir(temp)).sort()).toEqual(["sounddeck-ytdlp-file", "unrelated"]);
     expect(await fs.readdir(library)).toEqual(["sound.wav"]);
   });
