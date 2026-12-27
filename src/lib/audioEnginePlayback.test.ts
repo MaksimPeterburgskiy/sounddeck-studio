@@ -1010,6 +1010,9 @@ describe("AudioEngine reverb overlap", () => {
         await vi.advanceTimersByTimeAsync(50);
       }
       expect(shared.connections).toHaveLength(0);
+      // The output may still have frames queued after the return disconnects.
+      if (phase !== "stalled") played = context.currentTime;
+      await vi.advanceTimersByTimeAsync(phase === "stalled" ? 300 : 50);
       expect(context.state).toBe("suspended");
     } finally {
       await engine.dispose();
