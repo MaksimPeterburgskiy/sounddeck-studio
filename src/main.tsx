@@ -50,7 +50,7 @@ import { AudioEngine, disabledMicrophoneProcessingStatus } from "./lib/audioEngi
 import { CONTROL_DEFAULT_PORT } from "./lib/controlProtocol";
 import { beginAudioConfiguration, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
 import { createControlCancellation } from "./lib/controlCancellation";
-import { SoundTriggers } from "./lib/soundTriggers";
+import { createBoardTriggers, SoundTriggers } from "./lib/soundTriggers";
 import type { ControlPlaybackResult, ControlPlaybackVoice, ControlSettingsPatch, ControlStatus } from "./lib/controlProtocol";
 import type { AudioDeviceStatus, MicrophoneProcessingStatus, ProcessedMicLease } from "./lib/audioEngine";
 import { findVirtualAudioCandidates, getDefaultDeviceLabel, isSelectableMediaDevice, normalizeMonitorDeviceId, normalizeSelectableDeviceId, vbCableCaptureName } from "./lib/devices";
@@ -666,7 +666,7 @@ function App() {
     return ids;
   }, [hotkeyResults]);
 
-  const triggerSound = useCallback(async (sound: SoundSlot, pressId?: string, external = false, cancellation?: AbortSignal, deadlineSignal?: AbortSignal): Promise<ControlPlaybackResult> => {
+  const playSound = useCallback(async (sound: SoundSlot, pressId?: string, external = false, cancellation?: AbortSignal, deadlineSignal?: AbortSignal): Promise<ControlPlaybackResult> => {
     try {
       const started = await soundTriggers.trigger(sound, pressId, external, cancellation, deadlineSignal);
       if (cancellation?.aborted) return { ok: false, code: "unavailable" };
@@ -690,6 +690,8 @@ function App() {
       return { ok: false, code: "internal-error" };
     }
   }, [soundTriggers]);
+
+  const { triggerSound, triggerHotkey } = useMemo(() => createBoardTriggers(() => libraryRef.current, playSound), [playSound]);
 
   useEffect(() => window.sounddeck.onHotkeyRelease(({ pressId }) => soundTriggers.release(pressId)), [soundTriggers]);
 
@@ -720,10 +722,9 @@ function App() {
         cycleBoard();
         return;
       }
-      const sound = library?.boards.flatMap((board) => board.sounds).find((candidate) => candidate.id === binding.soundId);
-      if (sound) void triggerSound(sound, binding.pressId);
+      triggerHotkey(binding);
     });
-  }, [library, triggerSound, stopAllSounds]);
+  }, [triggerHotkey, stopAllSounds]);
 
   useEffect(() => window.sounddeck.onControlCommand((request) => {
     if (request.command === "control.cancel") {
@@ -740,7 +741,7 @@ function App() {
       const sound = libraryRef.current?.boards.flatMap((board) => board.sounds).find((candidate) => candidate.id === args.soundId);
       const cancellation = createControlCancellation();
       controlRequests.current.set(request.requestId, cancellation);
-      const result = sound ? triggerSound(sound, command === "sound.press" ? args.pressId : undefined, true, cancellation.signal, cancellation.deadlineSignal) : Promise.resolve<ControlPlaybackResult>({ ok: false, code: "not-found" });
+      const result = sound ? playSound(sound, command === "sound.press" ? args.pressId : undefined, true, cancellation.signal, cancellation.deadlineSignal) : Promise.resolve<ControlPlaybackResult>({ ok: false, code: "not-found" });
       return result.finally(() => controlRequests.current.delete(request.requestId));
     }
     if (command === "sound.release") {
@@ -756,7 +757,7 @@ function App() {
     if (command === "board.cycle") {
       cycleBoard(args.direction);
     }
-  }), [library, triggerSound, stopSound, soundTriggers]);
+  }), [library, playSound, stopSound, soundTriggers]);
 
   // Command subscriptions are installed, but initial audio routing may still
   // be pending when the library first becomes available.
@@ -868,20 +869,24 @@ function App() {
     }
   }
 
+  function closeSoundEditors(soundId: string) {
+    setSelectedSoundId((id) => id === soundId ? "" : id);
+    setEditingClipId((id) => id === soundId ? "" : id);
+  }
+
   function deleteSound(soundId: string) {
-    stopSound(soundId);
-    if (library) {
-      const board = library.boards.find((candidate) => candidate.id === library.activeBoardId);
-      const removed = board?.sounds.filter((sound) => sound.id === soundId) || [];
-      const remaining = library.boards.map((candidate) => ({ ...candidate, sounds: candidate.sounds.filter((sound) => sound.id !== soundId) }));
-      deleteMediaFiles(removed, remaining);
-    }
-    updateLibrary((current) => ({
-      ...current,
-      boards: current.boards.map((board) => board.id === current.activeBoardId ? { ...board, sounds: board.sounds.filter((sound) => sound.id !== soundId), updatedAt: now() } : board)
-    }));
-    if (selectedSoundId === soundId) setSelectedSoundId("");
-    if (editingClipId === soundId) setEditingClipId("");
+    updateLibrary((current) => {
+      const board = current.boards.find((candidate) => candidate.id === current.activeBoardId);
+      const removed = board?.sounds.find((sound) => sound.id === soundId);
+      if (!board || !removed) return current;
+      stopSound(soundId);
+      const boards = current.boards.map((candidate) => candidate === board
+        ? { ...board, sounds: board.sounds.filter((sound) => sound.id !== soundId), updatedAt: now() }
+        : candidate);
+      deleteMediaFiles([removed], boards);
+      closeSoundEditors(soundId);
+      return { ...current, boards };
+    });
   }
 
   function moveSound(soundId: string, targetBoardId: string) {
@@ -891,6 +896,8 @@ function App() {
       const targetBoard = current.boards.find((board) => board.id === targetBoardId);
       if (!sourceBoard || !targetBoard || sourceBoard.id === targetBoard.id) return current;
       const sound = sourceBoard.sounds.find((candidate) => candidate.id === soundId)!;
+      setMessage(`Moved ${sound.title} to ${targetBoard.name}`);
+      closeSoundEditors(soundId);
       return {
         ...current,
         boards: current.boards.map((board) => {
@@ -900,11 +907,6 @@ function App() {
         })
       };
     });
-    const movedSound = library?.boards.flatMap((board) => board.sounds).find((sound) => sound.id === soundId);
-    const targetBoard = library?.boards.find((board) => board.id === targetBoardId);
-    if (movedSound && targetBoard) setMessage(`Moved ${movedSound.title} to ${targetBoard.name}`);
-    if (selectedSoundId === soundId) setSelectedSoundId("");
-    if (editingClipId === soundId) setEditingClipId("");
   }
 
   // Live reorder while dragging: move the grabbed sound to a target slot
