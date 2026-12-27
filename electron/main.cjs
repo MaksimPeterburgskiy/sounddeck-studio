@@ -15,6 +15,7 @@ const { createStreamDeckInstaller } = require("./streamdeckInstall.cjs");
 const { createControlRenderer } = require("./controlRenderer.cjs");
 const { createLibrarySaveQueue, createAtomicLibrarySave } = require("./librarySaveQueue.cjs");
 const { createBoardArchive } = require("./boardArchive.cjs");
+const { createSoundImages } = require("./soundImages.cjs");
 const { createHotkeyEngine, isSameHotkeyTarget } = require("./hotkeys.cjs");
 const { buildCropArgs } = require("./ffmpegArgs.cjs");
 const {
@@ -171,6 +172,7 @@ const externalControl = createExternalControlBridge({
   appVersion: app.getVersion(),
   appPath: launcherPath(process.execPath, process.platform, app.isPackaged, process.env),
   onStateChange: (state) => sendToMainWindow("control-status", state),
+  readImage: (image) => soundImages.read(image),
   onCommand: ({ command, args }, signal, deadlineSignal) => {
     if (hotkeyCaptureActive && command !== "sound.release") return { ok: false, code: "busy" };
     if (!controlRendererReady || !mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return { ok: false, code: "unavailable" };
@@ -274,6 +276,8 @@ function appSettingsFile() {
 function mediaRoot() {
   return path.join(appRoot(), "media");
 }
+
+const soundImages = createSoundImages(path.join(appRoot(), "images"), { onAvailable: externalControl.imageAvailable });
 
 function bundledYtDlpCandidates() {
   if (app.isPackaged) {
@@ -1173,11 +1177,12 @@ const librarySaveQueue = createLibrarySaveQueue({
   load: async (snapshot) => {
     await ensureLibrary();
     const file = libraryFile();
-    if (!snapshot) return readJson(file);
+    snapshot ??= {};
     const { dev, ino, size, mtimeNs, ctimeNs } = await fs.stat(file, { bigint: true });
     const revision = `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
     if (snapshot.revision !== revision) {
       snapshot.library = await readJson(file);
+      await soundImages.restoreUsed(snapshot.library);
       snapshot.revision = revision;
     }
     return snapshot.library;
@@ -1194,12 +1199,31 @@ const librarySaveQueue = createLibrarySaveQueue({
   }
 });
 
+// Pages from the dev server can't load file URLs, so they get data URLs instead.
+function canShowImageFiles() {
+  return Boolean(trustedRendererPolicy?.isPackaged);
+}
+
+let imageCleanup;
+
+async function prepareImages(library) {
+  if (!canShowImageFiles()) return { library: await soundImages.inlineLibrary(library), changed: false };
+  const prepared = await soundImages.migrate(library, libraryFile());
+  imageCleanup ??= soundImages.removeUnused(prepared);
+  return { library: prepared, changed: prepared !== library };
+}
+
 handleTrustedIpc("library:load", (_event, token) => {
   const owner = token && externalControl.beginUpdate(token);
   if (!owner) throw new Error("Obsolete library document");
-  return librarySaveQueue.load(startupSnapshot).then((library) => {
+  return librarySaveQueue.load(startupSnapshot).then(prepareImages).then(({ library, changed }) => {
     startupSnapshot = undefined;
-    externalControl.updateLibrary(library, owner);
+    // The page can't tell that its images moved, so it may see nothing to save.
+    // Queue the new references here, ahead of the page's first save, unless a
+    // newer page or save has taken over. If this fails, the next start repeats it.
+    if (externalControl.updateLibrary(library, owner) && changed) {
+      librarySaveQueue.save(library).catch((error) => console.warn("Could not save the moved sound images:", error));
+    }
     return library;
   });
 });
@@ -1218,6 +1242,12 @@ handleTrustedIpc("library:reveal", async () => {
   await ensureLibrary();
   await shell.openPath(appRoot());
   return { ok: true };
+});
+
+handleTrustedIpc("image:store", async (_event, image) => {
+  if (!canShowImageFiles()) return image;
+  await imageCleanup;
+  return soundImages.store(image);
 });
 
 // Shown as a dialog so nobody relies on a backup that failed or is incomplete.
@@ -1247,7 +1277,8 @@ handleTrustedIpc("board:export", async (_event, board) => {
     filters: [{ name: "SoundDeck Board", extensions: ["sdboard"] }]
   });
   if (target.canceled || !target.filePath) return { ok: false, canceled: true };
-  // Audio bytes are embedded so the backup stays valid after the originals are deleted.
+  // Images and audio are embedded so the backup stays valid after the originals are deleted.
+  if (Array.isArray(board?.sounds)) board = { ...board, sounds: await soundImages.inlineAll(board.sounds) };
   const result = await boardArchive.exportBoard(board, target.filePath);
   const notice = exportNotice(sanitizeName(board?.name), result);
   if (notice && mainWindow) void dialog.showMessageBox(mainWindow, notice);
@@ -1264,7 +1295,11 @@ handleTrustedIpc("board:import", async () => {
   });
   if (picked.canceled || !picked.filePaths[0]) return { ok: false, canceled: true };
   await ensureLibrary();
-  return boardArchive.importBoard(picked.filePaths[0]);
+  const result = await boardArchive.importBoard(picked.filePaths[0]);
+  if (!result.ok || !result.board) return result;
+  await imageCleanup;
+  result.board.sounds = await soundImages.importAll(result.board.sounds, canShowImageFiles());
+  return result;
 });
 
 handleTrustedIpc("media:import", async (_event, filePaths) => {

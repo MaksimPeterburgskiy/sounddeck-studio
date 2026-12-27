@@ -75,6 +75,7 @@ contextBridge.exposeInMainWorld("sounddeck", {
   exportBoard: (board) => ipcRenderer.invoke("board:export", board),
   importBoard: () => ipcRenderer.invoke("board:import"),
   revealLibrary: () => ipcRenderer.invoke("library:reveal"),
+  storeImage: (image) => ipcRenderer.invoke("image:store", image),
   importMedia: (paths) => ipcRenderer.invoke("media:import", paths),
   downloadMedia: (urls, jobId) => ipcRenderer.invoke("media:download", urls, jobId),
   cancelDownload: (jobId) => ipcRenderer.invoke("media:cancelDownload", jobId),

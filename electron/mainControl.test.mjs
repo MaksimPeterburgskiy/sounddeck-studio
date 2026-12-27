@@ -40,7 +40,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function boot(storageError) {
+async function boot(storageError, soundImages) {
   const handlers = new Map();
   let onAudio, mic;
   const mix = vi.fn();
@@ -110,6 +110,7 @@ async function boot(storageError) {
     } },
     electron, "node:fs/promises": fileSystem,
     "node:fs": { renameSync: (from, to) => { files.set(to, files.get(from)); files.delete(from); } },
+    ...(soundImages && { "./soundImages.cjs": { createSoundImages: () => soundImages } }),
     "./hotkeys.cjs": { createHotkeyEngine: () => ({ stop: () => {}, setSuspended: vi.fn() }) },
     "./corsair.cjs": { ...corsairModule, createCorsairBridge: () => ({ start: () => {}, stop: () => {} }) },
     "./externalControl.cjs": { ...controlModule, createExternalControlBridge: (options) => {
@@ -324,6 +325,64 @@ describe("main-process external control lifecycle", () => {
     expect(app.bridge.getSnapshot()).toMatchObject({ library, activeBoardId: "board-a", playback: [] });
     await app.loaded();
     await app.invoke("control:getSettings");
+    await app.bridge.stop();
+  });
+
+  it("restores set-aside icons before external controls can cache a missing image at startup", async () => {
+    const restoring = deferred();
+    const restoreUsed = vi.fn(() => restoring.promise);
+    const app = await boot(undefined, { restoreUsed });
+    const library = { activeBoardId: "a", boards: [{ id: "a", sounds: [{ id: "s", image: `file:///images/${"a".repeat(64)}.png` }] }] };
+    await app.fileSystem.writeFile(path.join("/test/userData", "library", "library.json"), JSON.stringify(library));
+    await app.loaded();
+    const ready = app.invoke("control:getSettings");
+    await vi.waitFor(() => expect(restoreUsed).toHaveBeenCalledWith(library));
+    expect(app.bridge.getSnapshot().library.boards).toEqual([]);
+    restoring.resolve();
+    await ready;
+    expect(app.bridge.getSnapshot().library.boards[0].sounds[0].hasImage).toBe(true);
+    await app.bridge.stop();
+  });
+
+  it("saves moved images itself, before the page's first save and never over a newer page's", async () => {
+    const inline = { activeBoardId: "a", boards: [{ id: "a", name: "A", sounds: [{ id: "s", title: "S", image: "data:image/png;base64,AA==" }] }] };
+    const moved = { ...inline, boards: [{ ...inline.boards[0], sounds: [{ ...inline.boards[0].sounds[0], image: "file:///images/s.png" }] }] };
+    const migrate = vi.fn(async () => moved);
+    const app = await boot(undefined, { restoreUsed: async () => {}, removeUnused: async () => {}, migrate });
+    app.documentLoaded();
+    const file = path.join("/test/userData", "library", "library.json");
+    const onDisk = async () => JSON.parse(await app.fileSystem.readFile(file, "utf8"));
+    const saves = () => app.fileSystem.writeFile.mock.calls.filter(([name]) => name.includes("library.json.")).map(([, data]) => JSON.parse(data));
+    await app.fileSystem.writeFile(file, JSON.stringify(inline));
+
+    // The page loads the library and never saves.
+    expect(await app.invoke("library:load")).toEqual(moved);
+    await vi.waitFor(async () => expect(await onDisk()).toEqual(moved));
+    expect(saves()).toEqual([moved]);
+
+    // An immediate edit is written after the move, not before or during it.
+    const edited = { ...moved, activeBoardId: "" };
+    await app.invoke("library:save", undefined, await app.invoke("library:load").then(() => edited));
+    expect(await onDisk()).toEqual(edited);
+    expect(saves().at(-1)).toEqual(edited);
+
+    // The page is replaced while its images are still moving.
+    const written = saves().length;
+    const moving = deferred();
+    migrate.mockImplementationOnce(() => moving.promise);
+    const outgoing = app.invoke("library:load");
+    await vi.waitFor(() => expect(migrate).toHaveBeenCalledTimes(3));
+    app.window.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+    moving.resolve(moved);
+    await outgoing;
+    expect(saves()).toHaveLength(written);
+
+    // Nothing moved, so nothing is written.
+    app.documentLoaded();
+    migrate.mockImplementation(async (library) => library);
+    await app.invoke("library:load");
+    await app.invoke("library:load");
+    expect(saves()).toHaveLength(written);
     await app.bridge.stop();
   });
 

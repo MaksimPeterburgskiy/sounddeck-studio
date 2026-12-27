@@ -658,6 +658,31 @@ describe("external control protocol and dispatch", () => {
     }
   });
 
+  it("reads stored images on request, reports replacements and never sends their location", async () => {
+    const withImage = (image) => ({ ...library, boards: [{ ...library.boards[0], sounds: [{ ...library.boards[0].sounds[0], image }] }] });
+    const readImage = vi.fn(async (image) => image === "file:///private/a.png" ? icon : null);
+    await create({ readImage });
+    bridge.updateLibrary(withImage("file:///private/a.png"));
+    const connection = await client();
+    connection.send(hello());
+    const welcome = await connection.next();
+    expect(readImage).not.toHaveBeenCalled();
+    connection.send({ type: "command", id: "stored", command: "sound.image", args: { soundId: "sound-new" } });
+    expect(await connection.next()).toEqual({ type: "result", id: "stored", ok: true, data: { image: icon } });
+    bridge.updateLibrary(withImage("file:///private/missing.png"));
+    const changed = await connection.next();
+    expect(changed).toMatchObject({ type: "event", event: "library.changed", data: { boards: [{ sounds: [{ hasImage: true }] }] } });
+    expect(JSON.stringify([welcome, changed])).not.toContain("file:");
+    connection.send({ type: "command", id: "missing", command: "sound.image", args: { soundId: "sound-new" } });
+    expect(await connection.next()).toEqual({ type: "result", id: "missing", ok: true, data: { image: null } });
+    // Picking the same picture repairs the file without changing its URL.
+    readImage.mockResolvedValue(icon);
+    bridge.imageAvailable("file:///private/missing.png");
+    expect(await connection.next()).toMatchObject({ type: "event", event: "library.changed" });
+    connection.send({ type: "command", id: "repaired", command: "sound.image", args: { soundId: "sound-new" } });
+    expect(await connection.next()).toMatchObject({ id: "repaired", data: { image: icon } });
+  });
+
   it("keeps ordinary libraries whole and bounds hostile summaries well below the plugin frame limit", async () => {
     await create();
     const ordinary = Array.from({ length: 5000 }, (_, index) => ({ id: `sound-${index}`, title: `Sound ${index}`, color: "#1db7a6" }));

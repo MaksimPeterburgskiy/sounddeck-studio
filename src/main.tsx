@@ -2418,9 +2418,11 @@ function PadHotkey({ value, problem, onChange }: { value: string; problem: boole
 }
 
 function PadIcon({ sound }: { sound: SoundSlot }) {
+  // Picking the same picture can repair a missing file without changing its URL.
+  const [failedSound, setFailedSound] = useState<SoundSlot>();
   return (
     <span className="padIcon" style={{ background: sound.color }}>
-      {sound.image ? <img src={sound.image} alt="" draggable={false} /> : sound.title.slice(0, 1).toUpperCase()}
+      {sound.image && sound !== failedSound ? <img src={sound.image} alt="" draggable={false} onError={() => setFailedSound(sound)} /> : sound.title.slice(0, 1).toUpperCase()}
     </span>
   );
 }
@@ -2556,7 +2558,7 @@ function SoundEditor({ sound, outputLabels, hotkeyTapFallback, onChange, onClose
   async function pickImage(file: File | undefined) {
     if (!file) return;
     try {
-      onChange({ image: await fileToIconDataUrl(file) });
+      onChange({ image: await window.sounddeck.storeImage(await fileToIconDataUrl(file)) });
     } catch (error) {
       console.error("Could not load icon image", error);
     }

@@ -132,6 +132,7 @@ function createExternalControlBridge({
   userData, appVersion, appPath,
   onCommand = () => ({ ok: false, code: "unavailable" }),
   onStateChange = () => {},
+  readImage = (image) => image,
   createServer = http.createServer,
   createWebSocketServer = (options) => new WebSocketServer(options),
   fileSystem = fs,
@@ -183,6 +184,7 @@ function createExternalControlBridge({
   }
   let live = { activeBoardId: "", playback: [] };
   let audio = audioState();
+  const missingImages = new Set();
   const clients = new Map();
   const failures = new Map();
   const pendingHttpCommands = new Map();
@@ -308,7 +310,7 @@ function createExternalControlBridge({
           color: typeof sound.color === "string" ? sound.color.slice(0, MAX_SUMMARY_COLOR_LENGTH) : "", hasImage: Boolean(sound.image) };
         if (!fits(entry)) break summarize;
         sounds.push(entry);
-        if (typeof sound.image === "string" && /^data:image\/[a-zA-Z0-9.+-]+;base64,/.test(sound.image)) nextImages.set(sound.id, sound.image);
+        if (typeof sound.image === "string" && /^(?:data:image\/[a-zA-Z0-9.+-]+;base64,|file:)/.test(sound.image)) nextImages.set(sound.id, sound.image);
       }
     }
     // Images are fetched separately, but replacing one must invalidate client caches.
@@ -328,10 +330,19 @@ function createExternalControlBridge({
     images = nextImages;
     live = { ...live, activeBoardId };
     audio = nextAudio;
-    if (changed) event("library.changed", getLibrary());
+    if (changed) {
+      missingImages.clear();
+      event("library.changed", getLibrary());
+    }
     if (boardChanged) event("board.changed", { activeBoardId });
     publishAudioChanges(previousAudio);
     return true;
+  }
+
+  // A client caches a missing icon until library.changed, even when the same
+  // file is repaired in place and the library fingerprint doesn't change.
+  function imageAvailable(image) {
+    if (missingImages.delete(image)) event("library.changed", getLibrary());
   }
 
   async function forward(command, args, cancellation) {
@@ -386,7 +397,9 @@ function createExternalControlBridge({
       }
       if (!sound) return { ok: false, code: "not-found" };
       if (command === "sound.image") {
-        const data = { image: images.get(sound.id) || null };
+        const image = images.get(sound.id);
+        const data = { image: image ? await readImage(image) : null };
+        if (image && !data.image) missingImages.add(image);
         if (Buffer.byteLength(JSON.stringify(data)) > MAX_IMAGE_DATA_BYTES) return { ok: false, code: "payload-too-large" };
         return { ok: true, data };
       }
@@ -850,7 +863,7 @@ function createExternalControlBridge({
     });
   }
 
-  return { start, stop, getState, getSettings, setSettings, regenerateToken, beginUpdate, setDocument, updateLibrary, updateAudio, updateLiveState, getSnapshot };
+  return { start, stop, getState, getSettings, setSettings, regenerateToken, beginUpdate, setDocument, updateLibrary, updateAudio, imageAvailable, updateLiveState, getSnapshot };
 }
 
 module.exports = { createExternalControlBridge, launcherPath, PROTOCOL_VERSION, DEFAULT_PORT, MAX_IMAGE_DATA_BYTES, HTTP_PRESS_TIMEOUT_MS };
