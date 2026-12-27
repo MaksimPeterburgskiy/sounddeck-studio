@@ -402,10 +402,15 @@ export class AudioEngine {
         if (source.detune) source.detune.value = effects.pitchEnabled ? effects.pitchSemitones * 100 : 0;
       }
       const chain = this.connectEffectChain(context, source, gain, effects, rate);
+      // A scheduled start can precede its gain automation by a frame. A quick
+      // release also reads the current gain before that automation begins.
+      gain.gain.value = sound.fadeInMs > 0 ? 0.0001 : totalGain;
       gain.connect(route.bus);
       const now = source instanceof ClipStreamNode ? source.start() : context.currentTime;
-      gain.gain.setValueAtTime(sound.fadeInMs > 0 ? 0.0001 : totalGain, now);
-      if (sound.fadeInMs > 0) gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, totalGain), now + sound.fadeInMs / 1000);
+      if (sound.fadeInMs > 0) {
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, totalGain), now + sound.fadeInMs / 1000);
+      }
       if (!(source instanceof ClipStreamNode)) {
         source.onended = () => this.finishVoice(sound.id, voice);
         source.buffer = clip as AudioBuffer;
@@ -641,6 +646,16 @@ export class AudioEngine {
 
   /** Drop the cached decoded buffer for a media path (e.g. after that file is removed). */
   invalidate(mediaPath: string) {
+    // A permanent cut deletes the original file. Let voices already playing it
+    // finish from the editor's decoded copy when their range reads fail.
+    const buffer = this.cache.get(mediaPath);
+    if (buffer) {
+      for (const voices of this.active.values()) {
+        for (const { stream } of voices) {
+          if (stream?.mediaPath === mediaPath) stream.keepFallback(buffer);
+        }
+      }
+    }
     this.cache.delete(mediaPath);
     this.streams.forget(mediaPath);
     this.unstreamable.delete(mediaPath);

@@ -137,14 +137,16 @@ describe("ClipStreamNode", () => {
     expect(node.onended).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps looping after streaming fails", async () => {
-    const node = await open(decoderOf(120, failing).decoder, vi.fn(async () => decoded), { startSec: 10, endSec: 25, loop: true });
+  it("schedules the next loop before a long recovered pass ends", async () => {
+    const node = await open(decoderOf(120, failing).decoder, vi.fn(async () => decoded), { startSec: 10, endSec: 35, loop: true });
     const begin = node.start();
     await settle();
     await finish(context.bufferSources.slice(0, 2));
     const [, , rest, again] = starts();
     expect(rest.slice(0, 2)).toEqual([expect.closeTo(begin + 1, 9), expect.closeTo(11, 9)]);
-    expect(again).toEqual([expect.closeTo(begin + 15, 9), 10, expect.closeTo(15, 6)]);
+    expect(again).toEqual([expect.closeTo(begin + 25, 9), 10, expect.closeTo(25, 6)]);
+    await finish(context.bufferSources.slice(2, 3));
+    expect(starts()[4][0]).toBeCloseTo(begin + 50, 9);
     node.stop();
   });
 
