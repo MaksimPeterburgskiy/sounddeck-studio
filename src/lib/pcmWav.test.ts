@@ -115,6 +115,28 @@ describe("PCM WAV analysis", () => {
     expect(result).toEqual({ duration: frames / 96000, waveform: makeWaveform(decode(file.buffer)) });
   });
 
+  it("keeps analysis bounded when resampling the final chunk rounds down by one frame", async () => {
+    const rate = 48000, target = 44100;
+    const { header, size } = wav({ rate, bits: 16, frames: 101 * rate });
+    const readMediaRange = async (_path: string, start: number, end: number) => {
+      const bytes = new Uint8Array(end - start);
+      if (start === 0) bytes.set(new Uint8Array(header));
+      return bytes.buffer;
+    };
+    vi.stubGlobal("window", { sounddeck: { readMediaRange } });
+    const decodeAudioData = async (bytes: ArrayBuffer) => {
+      expect(bytes.byteLength).toBeLessThan(4 * 1024 * 1024);
+      const frames = new DataView(bytes).getUint32(40, true) / 4;
+      // Blink truncates each conversion. 1.01 s produces 44,540 frames,
+      // but the whole clip needs 44,100 frames after the 441-frame overlap.
+      const length = Math.floor(frames / (rate / target));
+      return { numberOfChannels: 2, sampleRate: target, length, getChannelData: () => new Float32Array(length).fill(0.0625) };
+    };
+    const context = { sampleRate: target, decodeAudioData } as unknown as OfflineAudioContext;
+    const result = await analyzePcmWav(makeSound({ mediaPath: "clip.wav", size }), context, 0);
+    expect(result).toEqual({ duration: 101, waveform: Array(48).fill(0.6) });
+  });
+
   it("leaves warm fractional-rate playback on the whole-file decoder", async () => {
     const { header, size } = wav({ rate: 44100 });
     const file = new Uint8Array(size);

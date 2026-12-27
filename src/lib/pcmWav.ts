@@ -47,7 +47,8 @@ export async function analyzePcmWav(sound: SoundSlot, context: OfflineAudioConte
   if (!info) return;
   const { start, rate, stride, channels, frames } = info;
   // Match Blink AudioBus::TryCreateBySampleRateConverting, including truncation.
-  const length = Math.floor(frames / (rate / target));
+  const ratio = rate / target;
+  const length = Math.floor(frames / ratio);
   // Preserve warm playback for small imports. Fractional-rate conversions
   // can round differently at chunk boundaries, so never cache those chunks.
   const keep = length * channels * Float32Array.BYTES_PER_ELEMENT <= cacheBudget;
@@ -76,8 +77,16 @@ export async function analyzePcmWav(sound: SoundSlot, context: OfflineAudioConte
     const to = Math.min(frames, i + chunk + rate / 100);
     // Read a header's worth of extra bytes before the samples. Reuse that
     // space to make a standalone WAV without copying the PCM payload.
-    const bytes = await read(from * stride, start + to * stride);
+    let bytes = await read(from * stride, start + to * stride);
     if (bytes.byteLength !== start + (to - from) * stride) return;
+    // Truncating the tail separately can lose one output frame. Extend
+    // Blink's zero padding past EOF so the resampler emits that frame.
+    // The original length still limits what we keep.
+    if (to === frames && Math.floor((to - from) / ratio) < length - from * target / rate) {
+      const padded = new Uint8Array(bytes.byteLength + 2 * stride);
+      padded.set(new Uint8Array(bytes));
+      bytes = padded.buffer;
+    }
     new Uint8Array(bytes).set(new Uint8Array(header, 0, start));
     const view = new DataView(bytes);
     view.setUint32(4, bytes.byteLength - 8, true);
