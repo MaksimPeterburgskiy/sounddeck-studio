@@ -55,6 +55,28 @@ function validPort(value) {
   return Number.isInteger(value) && value >= 1 && value <= 65535;
 }
 
+function sameBoards(previous, next) {
+  return previous.length === next.length && next.every((board, index) => {
+    const before = previous[index];
+    return board.id === before.id && board.name === before.name && board.color === before.color
+      && board.sounds.length === before.sounds.length && board.sounds.every((sound, soundIndex) => {
+        const old = before.sounds[soundIndex];
+        return sound.id === old.id && sound.title === old.title && sound.color === old.color && sound.hasImage === old.hasImage;
+      });
+  });
+}
+
+function sameImages(previous, next) {
+  if (previous.size !== next.size) return false;
+  // Compare in insertion order after duplicate IDs have resolved to their last valid image.
+  const entries = previous.entries();
+  for (const [id, image] of next) {
+    const [oldId, oldImage] = entries.next().value;
+    if (id !== oldId || image !== oldImage) return false;
+  }
+  return true;
+}
+
 function validateCommand(command, args) {
   if (!object(args)) return "invalid-args";
   switch (command) {
@@ -130,7 +152,7 @@ function createExternalControlBridge({
   let stopped = false;
   let queue = Promise.resolve();
   let library = { boards: [] };
-  let imageFingerprint = "";
+  let images = new Map();
   let libraryPublished = false;
   let documentToken = null;
   let generation = 0;
@@ -160,7 +182,6 @@ function createExternalControlBridge({
   }
   let live = { activeBoardId: "", playback: [] };
   let audio = audioState();
-  const images = new Map();
   const clients = new Map();
   const failures = new Map();
   const pendingHttpCommands = new Map();
@@ -196,18 +217,27 @@ function createExternalControlBridge({
     return { ...live, library: getLibrary(), ...audio };
   }
 
-  function send(ws, message) {
-    if (ws.readyState !== 1) return;
+  function canSend(ws) {
+    if (ws.readyState !== 1) return false;
     if (ws.bufferedAmount > MAX_BUFFERED) {
       revokeSession(ws);
       ws.terminate();
-      return;
+      return false;
     }
-    ws.send(JSON.stringify(message));
+    return true;
+  }
+
+  function send(ws, message) {
+    if (canSend(ws)) ws.send(JSON.stringify(message));
   }
 
   function event(name, data) {
-    for (const ws of clients.keys()) send(ws, { type: "event", event: name, data });
+    let encoded;
+    for (const ws of clients.keys()) {
+      if (!canSend(ws)) continue;
+      encoded ??= JSON.stringify({ type: "event", event: name, data });
+      ws.send(encoded);
+    }
   }
 
   function updateLiveState(state, owner = beginUpdate()) {
@@ -248,7 +278,7 @@ function createExternalControlBridge({
       if (summaryBytes > MAX_SUMMARY_BYTES) incomplete = true;
       return !incomplete;
     };
-    images.clear();
+    const nextImages = new Map();
     summarize: for (const board of Array.isArray(value?.boards) ? value.boards : []) {
       if (!id(board?.id)) continue;
       const sounds = [];
@@ -262,27 +292,26 @@ function createExternalControlBridge({
           color: typeof sound.color === "string" ? sound.color.slice(0, MAX_SUMMARY_COLOR_LENGTH) : "", hasImage: Boolean(sound.image) };
         if (!fits(entry)) break summarize;
         sounds.push(entry);
-        if (typeof sound.image === "string" && /^data:image\/[a-zA-Z0-9.+-]+;base64,/.test(sound.image)) images.set(sound.id, sound.image);
+        if (typeof sound.image === "string" && /^data:image\/[a-zA-Z0-9.+-]+;base64,/.test(sound.image)) nextImages.set(sound.id, sound.image);
       }
     }
-    const changed = (library.incomplete === true) !== incomplete || JSON.stringify(library.boards) !== JSON.stringify(boards);
+    // Images are fetched separately, but replacing one must invalidate client caches.
+    const changed = !libraryPublished || (library.incomplete === true) !== incomplete
+      || !sameBoards(library.boards, boards) || !sameImages(images, nextImages);
     const updatesBoard = currentUpdate(owner, appliedBoardGeneration);
     const activeBoardId = updatesBoard
       // Budgeting controls metadata, not the desktop's selected board.
       ? (Array.isArray(value?.boards) ? value.boards : []).find((board) => board?.id === requestedBoardId)?.id || boards[0]?.id || ""
       : live.activeBoardId;
     const boardChanged = live.activeBoardId !== activeBoardId;
-    // Images are fetched separately, but replacing one must invalidate client caches.
-    const fingerprint = crypto.createHash("sha256").update(JSON.stringify([...images])).digest("hex");
-    const imageChanged = imageFingerprint !== fingerprint;
-    imageFingerprint = fingerprint;
     appliedLibraryGeneration = owner.generation;
     if (updatesBoard) appliedBoardGeneration = owner.generation;
     libraryPublished = true;
     library = { boards, ...(incomplete ? { incomplete: true } : {}) };
+    images = nextImages;
     live = { ...live, activeBoardId };
     audio = nextAudio;
-    if (changed || imageChanged) event("library.changed", getLibrary());
+    if (changed) event("library.changed", getLibrary());
     if (boardChanged) event("board.changed", { activeBoardId });
     if (settingsChanged) event("settings.changed", audio.settings);
     if (volumesChanged) event("volumes.changed", audio.volumes);
