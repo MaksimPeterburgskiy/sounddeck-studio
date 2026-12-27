@@ -4112,7 +4112,7 @@ function RecorderPanel({ engine, direct, inputDevices, preferredMicrophoneLabel,
         <p>{direct || inputDevices.length || recording
           ? "SoundDeck applies your mic filters and saves the clip to this board."
           : "No microphone found. Connect a mic and allow SoundDeck to use it."}</p>
-        <button className={recording ? "recording" : ""} onClick={recording ? stop : () => void start()}>{recording ? <Square size={18} /> : <Mic size={18} />}{recording ? "Stop recording" : "Start recording"}</button>
+        <button className={recording ? "recording" : ""} onClick={recording ? stop : () => void start()}>{recording && <span className="recPulse" aria-hidden="true" />}{recording ? <Square size={18} /> : <Mic size={18} />}{recording ? "Stop recording" : "Start recording"}</button>
       </section>
     </div>
   );
