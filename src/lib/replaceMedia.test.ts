@@ -25,15 +25,18 @@ function setup(...others: string[]) {
     /** Sounds that would have lost their audio if the app had stopped now. */
     missing: () => mediaPaths(saved).filter((mediaPath) => !files.has(mediaPath)),
     savedPaths: () => mediaPaths(saved),
-    replace: () => replaceMedia("original.mp3", {
+    replace: (index = 0, cut = "cut.mp3") => replaceMedia("original.mp3", {
       ...store,
-      update: () => { library = libraryWith("cut.mp3", ...others); }
+      update: () => {
+        const paths = mediaPaths(library);
+        paths[index] = cut;
+        library = libraryWith(...paths);
+      }
     }),
-    /** Remove every sound but the last. */
-    remove: () => {
+    remove: (count: number) => {
       const paths = mediaPaths(library);
-      library = libraryWith(...paths.slice(-1));
-      return deleteUnusedMedia(paths.slice(0, -1), store);
+      library = libraryWith(...paths.slice(count));
+      return deleteUnusedMedia(paths.slice(0, count), store);
     }
   };
 }
@@ -71,6 +74,26 @@ describe("replacing a sound's file", () => {
     expect(app.missing()).toEqual([]);
   });
 
+  it("keeps a shared original when the second of two overlapping cuts fails to save", async () => {
+    const app = setup("original.mp3");
+    const disk = deferred<void>();
+    const write = app.write.getMockImplementation()!;
+    app.write.mockImplementationOnce(async (snapshot) => { await disk.promise; return write(snapshot); });
+    const first = app.replace();
+    app.files.add("second.mp3");
+    const pending = deferred<void>();
+    app.write.mockReturnValueOnce(pending.promise);
+    const second = app.replace(1, "second.mp3");
+
+    disk.resolve();
+    await first;
+    expect(app.files).toContain("original.mp3");
+    pending.reject(new Error("disk full"));
+    await expect(second).rejects.toThrow("disk full");
+    expect(app.savedPaths()).toEqual(["cut.mp3", "original.mp3"]);
+    expect(app.missing()).toEqual([]);
+  });
+
   it("keeps an original that a sound added during the save uses", async () => {
     const app = setup();
     const write = app.write.getMockImplementation()!;
@@ -98,7 +121,7 @@ describe("removing sounds", () => {
     const disk = deferred<void>();
     const write = app.write.getMockImplementation()!;
     app.write.mockImplementation(async (snapshot) => { await disk.promise; return write(snapshot); });
-    const removing = app.remove();
+    const removing = app.remove(2);
     await new Promise((resolve) => setTimeout(resolve));
     expect(app.write).toHaveBeenCalledOnce();
     expect(app.missing()).toEqual([]);
@@ -112,14 +135,33 @@ describe("removing sounds", () => {
   it("keeps every file when the save fails", async () => {
     const app = setup("second.mp3", "kept.mp3");
     app.write.mockRejectedValueOnce(new Error("disk full"));
-    await expect(app.remove()).rejects.toThrow("disk full");
+    await expect(app.remove(2)).rejects.toThrow("disk full");
     expect(app.deleteMedia).not.toHaveBeenCalled();
+    expect(app.missing()).toEqual([]);
+  });
+
+  it("keeps shared audio until the removal of its last sound is saved", async () => {
+    const app = setup("shared.mp3", "shared.mp3");
+    const disk = deferred<void>();
+    const write = app.write.getMockImplementation()!;
+    app.write.mockImplementationOnce(async (snapshot) => { await disk.promise; return write(snapshot); });
+    const first = app.remove(2);
+    const pending = deferred<void>();
+    app.write.mockReturnValueOnce(pending.promise);
+    const last = app.remove(1);
+
+    disk.resolve();
+    await first;
+    expect(app.savedPaths()).toEqual(["shared.mp3"]);
+    expect(app.deleteMedia.mock.calls).toEqual([["original.mp3"]]);
+    pending.reject(new Error("disk full"));
+    await expect(last).rejects.toThrow("disk full");
     expect(app.missing()).toEqual([]);
   });
 
   it("deletes a file once, and not while another sound uses it", async () => {
     const app = setup("shared.mp3", "original.mp3", "shared.mp3");
-    await app.remove();
+    await app.remove(3);
     expect(app.deleteMedia.mock.calls.map(([mediaPath]) => mediaPath)).toEqual(["original.mp3"]);
     expect(app.missing()).toEqual([]);
   });

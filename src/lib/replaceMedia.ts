@@ -2,7 +2,7 @@ import type { SoundLibrary } from "../types";
 
 interface MediaStore {
   /** Rejects unless the current library is on disk. */
-  save: () => Promise<unknown>;
+  save: () => Promise<void>;
   getLibrary: () => SoundLibrary | null;
   deleteMedia: (mediaPath: string) => Promise<unknown>;
 }
@@ -13,14 +13,23 @@ interface MediaStore {
  */
 export async function deleteUnusedMedia(mediaPaths: string[], { save, getLibrary, deleteMedia }: MediaStore) {
   if (!mediaPaths.length) return;
+  const snapshot = getLibrary();
   await save();
-  const library = getLibrary();
-  if (!library) return;
-  // Other sounds can share a file, including ones added during the save.
-  const inUse = new Set(library.boards.flatMap((board) => board.sounds.map((sound) => sound.mediaPath)));
-  const unused = [...new Set(mediaPaths)].filter((mediaPath) => !inUse.has(mediaPath));
+  const live = getLibrary();
+  if (!snapshot || !live) return;
+
+  // A later edit can remove the last reference in memory but fail to reach disk.
+  // Also keep files newly referenced while this save was in flight.
+  const unused = new Set(mediaPaths);
+  function keepReferenced(library: SoundLibrary) {
+    for (const board of library.boards) {
+      for (const sound of board.sounds) unused.delete(sound.mediaPath);
+    }
+  }
+  keepReferenced(snapshot);
+  if (live !== snapshot) keepReferenced(live);
   // A file that can't be deleted only takes up space.
-  await Promise.allSettled(unused.map((mediaPath) => deleteMedia(mediaPath)));
+  await Promise.allSettled(Array.from(unused, (mediaPath) => deleteMedia(mediaPath)));
 }
 
 /** Move a sound to a new file and delete the one it replaces. */
