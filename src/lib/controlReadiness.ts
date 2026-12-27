@@ -80,20 +80,24 @@ export function watchAudioDeviceChanges(
   mediaDevices: Pick<MediaDevices, "addEventListener" | "removeEventListener">,
   configuration: { current: Promise<void> | null },
   retry: () => Promise<void>,
-  outputsUnchanged: () => Promise<boolean>
+  quickCheck?: { outputsUnchanged: () => Promise<boolean>; outputsReady: () => boolean }
 ) {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let scheduled: ReturnType<typeof beginAudioConfiguration> | null = null;
   let earlier: Promise<void> | null = null;
-  let change = { outputsAffected: false, checks: 0 };
+  let change = { outputsAffected: false, pendingChecks: 0 };
   const check = async (current: typeof change) => {
-    const id = ++current.checks;
-    // Routing that had already failed needs the retry whatever changed.
-    const unchanged = await Promise.all([outputsUnchanged(), earlier]).then(([result]) => result, () => false);
-    // Once an output is in doubt, only the retry can settle it.
-    if (!unchanged) current.outputsAffected = true;
-    // A newer event has its own check, and a started retry keeps its wait.
-    if (current !== change || id !== current.checks || current.outputsAffected) return;
+    if (!quickCheck || current.outputsAffected) return;
+    current.pendingChecks++;
+    // Take the snapshot now, even if an earlier switch is still in progress.
+    const unchanged = quickCheck.outputsReady() && await Promise.all([quickCheck.outputsUnchanged(), earlier])
+      .then(([result]) => result, () => false);
+    current.pendingChecks--;
+    if (current !== change) return;
+    // A switch can finish on the fallback without rejecting. Check the final route.
+    if (!unchanged || !quickCheck.outputsReady()) current.outputsAffected = true;
+    // Checks can finish out of order. Every check in this batch must pass.
+    if (current.pendingChecks > 0 || current.outputsAffected) return;
     scheduled?.(Promise.resolve());
     scheduled = null;
   };
@@ -107,7 +111,7 @@ export function watchAudioDeviceChanges(
       const work = scheduled;
       timer = null;
       scheduled = null;
-      change = { outputsAffected: false, checks: 0 };
+      change = { outputsAffected: false, pendingChecks: 0 };
       const pending = Promise.resolve().then(retry);
       if (work) work(pending);
       else void pending.catch(() => undefined);
@@ -118,7 +122,7 @@ export function watchAudioDeviceChanges(
   return () => {
     mediaDevices.removeEventListener("devicechange", changed);
     if (timer !== null) clearTimeout(timer);
-    change = { outputsAffected: false, checks: 0 };
+    change = { outputsAffected: false, pendingChecks: 0 };
     scheduled?.(Promise.resolve());
     timer = null;
     scheduled = null;

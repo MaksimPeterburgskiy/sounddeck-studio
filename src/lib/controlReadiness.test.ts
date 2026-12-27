@@ -27,7 +27,7 @@ describe("external control audio readiness", () => {
     const configuration = { current: Promise.resolve() };
     const work = deferred<void>();
     const retry = vi.fn(() => work.promise);
-    const cleanup = watchAudioDeviceChanges(devices, configuration, retry, async () => false);
+    const cleanup = watchAudioDeviceChanges(devices, configuration, retry);
     devices.dispatchEvent(new Event("devicechange"));
     const ready = vi.fn();
     const failed = vi.fn();
@@ -55,7 +55,10 @@ describe("external control audio readiness", () => {
     const configuration = { current: Promise.resolve() };
     const check = deferred<boolean>();
     const retry = vi.fn(() => new Promise<void>(() => undefined));
-    const cleanup = watchAudioDeviceChanges(devices, configuration, retry, vi.fn(async () => true).mockReturnValueOnce(check.promise));
+    const cleanup = watchAudioDeviceChanges(devices, configuration, retry, {
+      outputsReady: () => true,
+      outputsUnchanged: vi.fn(async () => true).mockReturnValueOnce(check.promise)
+    });
     devices.dispatchEvent(new Event("devicechange"));
     const ready = vi.fn();
     void waitForAudioConfiguration(() => configuration.current).then(ready);
@@ -71,6 +74,34 @@ describe("external control audio readiness", () => {
     cleanup();
   });
 
+  it.each(["unchanged", "missing", "unknown"])("waits for a slower first device check when the second finds no change (first output: %s)", async (result) => {
+    vi.useFakeTimers();
+    const devices = new EventTarget() as MediaDevices;
+    const configuration = { current: Promise.resolve() };
+    const first = deferred<boolean>();
+    const retry = deferred<void>();
+    const unchanged = vi.fn(async () => true).mockReturnValueOnce(first.promise);
+    const cleanup = watchAudioDeviceChanges(devices, configuration, () => retry.promise, { outputsReady: () => true, outputsUnchanged: unchanged });
+    devices.dispatchEvent(new Event("devicechange"));
+    devices.dispatchEvent(new Event("devicechange"));
+    const play = vi.fn();
+    const pending = waitForAudioConfiguration(() => configuration.current).then(play);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(play).not.toHaveBeenCalled();
+    if (result === "unknown") first.reject(new Error("Enumeration failed"));
+    else first.resolve(result === "unchanged");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(play).toHaveBeenCalledTimes(result === "unchanged" ? 1 : 0);
+    if (result !== "unchanged") {
+      await vi.advanceTimersByTimeAsync(600);
+      expect(play).not.toHaveBeenCalled();
+    }
+    retry.resolve();
+    await pending;
+    expect(play).toHaveBeenCalledOnce();
+    cleanup();
+  });
+
   it.each(["disappears and returns", "cannot be checked", "had already failed"])("blocks until the retry when an output %s", async (reason) => {
     vi.useFakeTimers();
     const devices = new EventTarget() as MediaDevices;
@@ -80,7 +111,7 @@ describe("external control audio readiness", () => {
     if (reason === "had already failed") void trackAudioConfiguration(configuration, Promise.reject(new Error("Routing failed"))).catch(() => undefined);
     else if (reason === "cannot be checked") unchanged.mockRejectedValueOnce(new Error("Enumeration failed"));
     else unchanged.mockResolvedValueOnce(false);
-    const cleanup = watchAudioDeviceChanges(devices, configuration, () => work.promise, unchanged);
+    const cleanup = watchAudioDeviceChanges(devices, configuration, () => work.promise, { outputsReady: () => true, outputsUnchanged: unchanged });
     devices.dispatchEvent(new Event("devicechange"));
     devices.dispatchEvent(new Event("devicechange"));
     const ready = vi.fn();
@@ -100,7 +131,7 @@ describe("external control audio readiness", () => {
     const first = deferred<void>();
     const second = deferred<void>();
     const retry = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
-    const cleanup = watchAudioDeviceChanges(devices, configuration, retry, async () => false);
+    const cleanup = watchAudioDeviceChanges(devices, configuration, retry);
     devices.dispatchEvent(new Event("devicechange"));
     await vi.advanceTimersByTimeAsync(600);
     devices.dispatchEvent(new Event("devicechange"));
@@ -122,7 +153,7 @@ describe("external control audio readiness", () => {
     const work = deferred<void>();
     const configuration = { current: work.promise };
     const retry = vi.fn();
-    const cleanup = watchAudioDeviceChanges(devices, configuration, retry, async () => false);
+    const cleanup = watchAudioDeviceChanges(devices, configuration, retry);
     devices.dispatchEvent(new Event("devicechange"));
     const ready = vi.fn();
     const pending = waitForAudioConfiguration(() => configuration.current).then(ready);

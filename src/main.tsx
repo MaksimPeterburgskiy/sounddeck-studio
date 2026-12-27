@@ -635,10 +635,13 @@ function App() {
   useEffect(() => {
     const mediaDevices = navigator.mediaDevices;
     if (!mediaDevices?.addEventListener) return;
-    return watchAudioDeviceChanges(mediaDevices, audioConfigurationRef, refreshDevicesAndRetryPreferredDevices, async () => {
-      const settings = libraryRef.current?.settings;
-      if (!settings || deviceStatusRef.current.monitor.state !== "selected") return false;
-      return soundOutputsUnchanged(scannedDevicesRef.current, await mediaDevices.enumerateDevices(), settings);
+    return watchAudioDeviceChanges(mediaDevices, audioConfigurationRef, refreshDevicesAndRetryPreferredDevices, {
+      outputsReady: () => engineRef.current?.hasPreferredOutputs() ?? false,
+      outputsUnchanged: async () => {
+        const settings = libraryRef.current?.settings;
+        if (!settings) return false;
+        return soundOutputsUnchanged(scannedDevicesRef.current, await mediaDevices.enumerateDevices(), settings);
+      }
     });
   }, [refreshDevicesAndRetryPreferredDevices]);
 
