@@ -342,11 +342,17 @@ export class ClipStreams {
     return decoder.waveform(rate, buckets, signal);
   }
 
+  /** Decode all of a new file, whose length isn't known yet. Rejects if any of it can't be decoded. */
+  async inspect(mediaPath: string, rate: number, buckets: number) {
+    const decoder = await this.decoder(mediaPath);
+    return { duration: decoder.duration(rate), peaks: await decoder.waveform(rate, buckets) };
+  }
+
   forget(mediaPath: string) {
     this.decoders.delete(mediaPath);
   }
 
-  private decoder(mediaPath: string, duration: number) {
+  private decoder(mediaPath: string, duration?: number) {
     // Loaded on demand: most libraries never play a clip long enough to need it.
     const decoder = this.decoders.get(mediaPath) ?? import("./clipDecoder").then(({ ClipDecoder }) => ClipDecoder.open(mediaPath, duration));
     this.decoders.delete(mediaPath);

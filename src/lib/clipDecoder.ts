@@ -2,6 +2,7 @@ import { ADTS, AudioSampleSink, CustomSource, EncodedPacketSink, FLAC, Input, ty
 import { countAacFrames } from "./rawAac";
 import { RecordedOpus } from "./recordedOpus";
 import { ClipResampler } from "./clipResampler";
+import { decodedLength } from "./decodedLength";
 import { barHeight } from "./waveform";
 
 /** A run of `frames` frames of the clip, starting `offsetSec` into the buffer. */
@@ -61,8 +62,11 @@ export class ClipDecoder {
     private readonly rawAac: boolean
   ) {}
 
-  /** `duration` is how long the completely decoded clip is. A file that disagrees is damaged or unusual. */
-  static async open(mediaPath: string, duration: number) {
+  /**
+   * `duration` is how long the completely decoded clip is. A file that disagrees is damaged or unusual.
+   * Without it, the length comes from the file, which only works for some that FFmpeg has just written.
+   */
+  static async open(mediaPath: string, duration?: number) {
     const input = new Input({
       formats: [...STREAMABLE.keys()],
       source: new CustomSource({
@@ -87,7 +91,11 @@ export class ClipDecoder {
     const counted = recording?.duration ?? (rawAac ? (await countAacFrames(mediaPath)) * AAC_FRAMES / config.sampleRate : null);
     const stated = counted ?? (format === OGG ? await track.computeDuration() : await track.getDurationFromMetadata());
     const [shorter, longer] = counted === null ? [TIMING_SLACK_SEC, MAX_PADDING_SEC] : [COUNTED_SLACK_SEC, COUNTED_SLACK_SEC];
-    if (stated === null || stated < duration - shorter || stated > duration + longer) {
+    if (duration === undefined && stated !== null) {
+      const read = async (start: number, end: number) => new DataView(await window.sounddeck.readMediaRange(mediaPath, start, end));
+      duration = counted ?? await decodedLength(format, Math.round(stated * config.sampleRate), config.sampleRate, read) / config.sampleRate;
+    }
+    if (stated === null || duration === undefined || stated < duration - shorter || stated > duration + longer) {
       throw new Error("The length in this file doesn't match its audio.");
     }
     if (codec === "opus" && !recording) {
@@ -101,6 +109,11 @@ export class ClipDecoder {
     // to output frames and can drop the last input sample needed by the resampler.
     const sourceDuration = counted !== null || format === WAVE || format === FLAC ? stated : duration;
     return new ClipDecoder(track, config.numberOfChannels, config.sampleRate, Math.round(sourceDuration * config.sampleRate), firstPacket, recording, rawAac);
+  }
+
+  /** The clip's length when it is decoded completely at `rate`, which rounds down to whole frames. */
+  duration(rate: number) {
+    return Math.floor(this.length / (this.sourceRate / rate)) / rate;
   }
 
   /** The bars makeWaveform draws for the clip decoded at `rate`, holding only a few seconds of audio at a time. */
@@ -119,6 +132,8 @@ export class ClipDecoder {
         if (bucket < buckets) sums[bucket] += Math.abs(data[frame]);
       }
     }
+    // A header-only WAV can report zero duration and yield no chunks without a timing error.
+    if (!position) throw new Error("This clip has no audio.");
     return sums.map((sum) => barHeight(sum / block));
   }
 
