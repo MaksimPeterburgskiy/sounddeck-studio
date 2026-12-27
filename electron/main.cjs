@@ -37,7 +37,8 @@ const {
   safeAudioExtension,
   storedAudioExtension,
   isHttpUrl,
-  isInsideMediaRoot
+  isInsideMediaRoot,
+  toArrayBuffer
 } = require("./mediaFiles.cjs");
 const {
   rendererPolicy,
@@ -1357,8 +1358,7 @@ handleTrustedIpc("media:read", async (_event, mediaPath) => {
   if (!isInsideMediaRoot(mediaRoot(), resolved)) {
     throw new Error("outside-media-root");
   }
-  const data = await fs.readFile(resolved);
-  return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+  return toArrayBuffer(await fs.readFile(resolved));
 });
 
 handleTrustedIpc("audio:getNoiseSuppressionAssets", async (_event, modelId) => {

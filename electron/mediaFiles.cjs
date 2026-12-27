@@ -102,6 +102,13 @@ function isInsideMediaRoot(root, candidate) {
   );
 }
 
+// The file's bytes as an ArrayBuffer for IPC. A whole-file read normally owns its backing
+// memory, so only a view into a larger (possibly shared) allocation needs copying out.
+function toArrayBuffer(data) {
+  if (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength) return data.buffer;
+  return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+}
+
 module.exports = {
   sanitizeName,
   inferMime,
@@ -109,5 +116,6 @@ module.exports = {
   safeAudioExtension,
   storedAudioExtension,
   isHttpUrl,
-  isInsideMediaRoot
+  isInsideMediaRoot,
+  toArrayBuffer
 };

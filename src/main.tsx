@@ -858,6 +858,7 @@ function App() {
     const stillReferenced = new Set(remainingBoards.flatMap((board) => board.sounds.map((sound) => sound.mediaPath)));
     const mediaPaths = new Set(removedSounds.map((sound) => sound.mediaPath).filter((mediaPath) => mediaPath && !stillReferenced.has(mediaPath)));
     for (const mediaPath of mediaPaths) {
+      engineRef.current?.invalidate(mediaPath);
       void window.sounddeck.deleteMedia(mediaPath).catch(() => undefined);
     }
   }

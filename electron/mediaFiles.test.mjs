@@ -11,7 +11,8 @@ const {
   safeAudioExtension,
   storedAudioExtension,
   isHttpUrl,
-  isInsideMediaRoot
+  isInsideMediaRoot,
+  toArrayBuffer
 } = mediaFiles;
 
 describe("sanitizeName", () => {
@@ -190,5 +191,18 @@ describe("isInsideMediaRoot with symlinks on a real filesystem", () => {
     if (!fs.existsSync(upperMedia)) return;
     expect(isInsideMediaRoot(upperMedia, file)).toBe(true);
     expect(isInsideMediaRoot(mediaDir, path.join(upperMedia, "sound.mp3"))).toBe(true);
+  });
+});
+
+describe("toArrayBuffer", () => {
+  it("returns a whole-file read without copying it", () => {
+    const data = Buffer.from(new Uint8Array([1, 2, 3]).buffer);
+    expect(toArrayBuffer(data)).toBe(data.buffer);
+  });
+
+  it.each([[0, 2], [1, 3], [1, 2]])("returns only the file's bytes from a larger allocation (%i to %i)", (start, end) => {
+    const backing = new Uint8Array([1, 2, 3]).buffer;
+    const bytes = toArrayBuffer(Buffer.from(backing, start, end - start));
+    expect([...new Uint8Array(bytes)]).toEqual([1, 2, 3].slice(start, end));
   });
 });
