@@ -111,6 +111,7 @@ export class AudioEngine {
   private virtualContext: AudioContext;
   private decodeContext: OfflineAudioContext;
   private outputUsers = new Map<AudioContext, number>();
+  private interruptedOutputs = new Set<AudioContext>();
   private monitorBus: GainNode;
   private previewBus: GainNode;
   private virtualBus: GainNode;
@@ -186,6 +187,9 @@ export class AudioEngine {
       ...(direct ? { sinkId: { type: "none" } } : {})
     });
     this.decodeContext = new OfflineAudioContext(2, 1, this.monitorContext.sampleRate);
+    for (const context of [this.monitorContext, this.virtualContext]) {
+      context.addEventListener("error", () => this.interruptedOutputs.add(context));
+    }
     this.suspendUnusedOutput(this.monitorContext);
     this.suspendUnusedOutput(this.virtualContext);
     this.monitorBus = this.monitorContext.createGain();
@@ -554,17 +558,19 @@ export class AudioEngine {
     await Promise.allSettled([this.monitorContext.close(), this.virtualContext.close()]);
   }
 
+  /** recheckMonitor: the preferred output is missing from the device list. */
   async retryPreferredDevices(options: { recheckMonitor?: boolean } = {}): Promise<void> {
     if (this.disposed) return;
     if (this.disarming === "required") return this.configure(this.settings, this.virtualSinkId);
     const generation = this.configureGeneration;
-    const monitorState = this.deviceStatus.monitor.state;
+    const { state: monitorState, requestedDeviceId } = this.deviceStatus.monitor;
     const shouldReapplyMonitor =
       monitorState === "fallback" ||
       monitorState === "unavailable" ||
-      (options.recheckMonitor === true && this.deviceStatus.monitor.requestedDeviceId !== "");
-    if (shouldReapplyMonitor) {
-      await this.applyMonitorSink(generation);
+      (options.recheckMonitor === true && requestedDeviceId !== "");
+    // While configure() is switching headphones, status still describes the old pair.
+    if (shouldReapplyMonitor && requestedDeviceId === normalizeSelectableDeviceId(this.settings.monitorDeviceId)) {
+      await this.applyMonitorSink(generation, options.recheckMonitor);
       if (generation !== this.configureGeneration || this.disposed) {
         if (!this.disposed) await this.restoreLatestSinks();
         return;
@@ -572,6 +578,43 @@ export class AudioEngine {
     }
     if (this.direct) await this.configureDirect();
     else if (!this.disarming) await this.retryPreferredMicrophone();
+  }
+
+  async syncOutputDevices(isAvailable: (deviceId: string) => boolean) {
+    if (this.disposed) return;
+    // A brief disconnect can end before the debounced scan. Chromium still
+    // leaves a play started during the gap stuck in resume() until we suspend
+    // and restart rendering, even though the selected device is back.
+    for (const context of [this.monitorContext, this.virtualContext]) {
+      if (!this.interruptedOutputs.delete(context) || !this.outputUsers.has(context) || context.state !== "suspended") continue;
+      const { sinkId } = context as AudioContext & { sinkId?: unknown };
+      if (typeof sinkId !== "string" || !isAvailable(sinkId)) continue;
+      await context.suspend().catch(() => undefined);
+      if (this.disposed) return;
+      this.resumeRetainedOutput(context);
+    }
+
+    // Every sound sent to both outputs waits for the virtual context too.
+    const generation = this.configureGeneration;
+    const { sinkId } = this.virtualContext as AudioContext & { sinkId?: unknown };
+    const missing = typeof sinkId === "string" && sinkId !== "" && !isAvailable(sinkId);
+    if (missing) {
+      this.virtualSinkReady = false;
+      this.applyBusVolumes();
+      await this.selectSilentSink();
+      this.resumeRetainedOutput(this.virtualContext);
+      if (generation !== this.configureGeneration || this.disposed) return this.restoreLatestSinks();
+    }
+    // The old sink may have disappeared while a different cable was being selected.
+    if (!this.direct && !this.disarming && this.virtualSinkId && (missing || !this.virtualSinkReady) && isAvailable(this.virtualSinkId)) {
+      const result = await this.setSink(this.virtualContext, this.virtualSinkId, false);
+      if (generation !== this.configureGeneration || this.disposed) return this.restoreLatestSinks();
+      this.virtualSinkReady = result === "selected";
+      this.applyBusVolumes();
+      // Opening meters or recording while the cable was gone can remove this
+      // route. Reconnect the live stream without interrupting capture.
+      if (this.virtualSinkReady) this.connectMicRoutes();
+    }
   }
 
   getDeviceStatus(): AudioDeviceStatus {
@@ -790,6 +833,11 @@ export class AudioEngine {
     return context.resume();
   }
 
+  // A sound started just as its output went away is still waiting in resume().
+  private resumeRetainedOutput(context: AudioContext) {
+    if (this.outputUsers.has(context)) void context.resume().catch(() => undefined);
+  }
+
   private releaseOutput(context: AudioContext) {
     const users = this.outputUsers.get(context);
     if (users === undefined) return;
@@ -951,14 +999,24 @@ export class AudioEngine {
     }
   }
 
-  private async applyMonitorSink(generation: number) {
+  private async applyMonitorSink(generation: number, missing = false) {
     const requestedDeviceId = normalizeSelectableDeviceId(this.settings.monitorDeviceId);
-    const result = await this.setSink(this.monitorContext, requestedDeviceId, true);
+    // Chromium leaves a context on an output that has gone. There resume()
+    // never settles, and selecting the same ID again succeeds without doing
+    // anything. Only another sink revives it. Don't try the missing one first:
+    // Chromium would then reject it for a few more seconds after it comes back.
+    const result = await this.setSink(this.monitorContext, missing ? "" : requestedDeviceId, !missing);
+    if (missing) {
+      // If even the default is unavailable, keep the other half of a dual
+      // route playing while the headphones are disconnected.
+      if (result === "failed" && generation === this.configureGeneration) await this.selectSilentSink(this.monitorContext);
+      this.resumeRetainedOutput(this.monitorContext);
+    }
     if (generation !== this.configureGeneration || this.disposed) return;
     this.monitorSinkReady = result !== "failed";
     const sinkId = (this.monitorContext as { sinkId?: unknown }).sinkId;
     this.setMonitorDeviceStatus({
-      state: result === "selected" ? "selected" : result === "fallback" ? "fallback" : "unavailable",
+      state: result === "failed" ? "unavailable" : missing ? "fallback" : result,
       requestedDeviceId,
       activeDeviceId: typeof sinkId === "string" ? sinkId : ""
     });
@@ -1408,6 +1466,7 @@ export class AudioEngine {
 
   /** Route the processed mic (or the raw mic when no filter is on) to headphones and the virtual mic. */
   private connectMicRoutes() {
+    this.micAppliedVirtualSinkReady = this.virtualSinkReady;
     const stream = this.micStream || this.direct?.micReady ? this.micChain?.destination.stream ?? this.micStream : undefined;
     // Microphone routes are independent of the soundboard's output toggles.
     const contexts: AudioContext[] = [];

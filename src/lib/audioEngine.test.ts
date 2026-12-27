@@ -177,6 +177,31 @@ describe("AudioEngine mic routing", () => {
     await engine.dispose();
   });
 
+  it("restores passthrough when opening the meters disconnected the missing cable", async () => {
+    const mic = fakeStream();
+    const getUserMedia = vi.fn().mockResolvedValue(mic.stream);
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    const engine = new AudioEngine(settings, vi.fn());
+    await engine.configure(settings, "cable-device");
+    const [monitor, virtual] = FakeAudioContext.instances;
+    const original = liveMediaSources(virtual)[0];
+    await engine.syncOutputDevices(() => false);
+    const unsubscribe = engine.subscribeMicMeters(vi.fn());
+    try {
+      await waitForMockCalls(original.disconnect, 1);
+      expect(liveMediaSources(virtual)).toHaveLength(0);
+      await engine.syncOutputDevices(() => true);
+      expect(liveMediaSources(virtual)).toHaveLength(1);
+      expect(virtual.state).toBe("running");
+      expect(liveMediaSources(monitor)).toHaveLength(0);
+      expect(getUserMedia).toHaveBeenCalledOnce();
+      expect(mic.track.stop).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+      await engine.dispose();
+    }
+  });
+
   it("rebuilds mic routing when virtual sink readiness changes for the same device", async () => {
     const first = fakeStream();
     const second = fakeStream();
@@ -878,7 +903,7 @@ describe("AudioEngine mic routing", () => {
     await engine.dispose();
   });
 
-  it("reapplies a selected monitor when asked to recheck it", async () => {
+  it("falls back from a selected monitor that has gone without trying it again", async () => {
     const captured = fakeStream({ deviceId: "device-1" });
     vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn().mockResolvedValue(captured.stream) } });
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -891,18 +916,45 @@ describe("AudioEngine mic routing", () => {
     await engine.retryPreferredDevices();
     expect(monitorContext.setSinkId).not.toHaveBeenCalled();
 
-    monitorContext.setSinkId.mockRejectedValueOnce(new DOMException("output unavailable", "NotFoundError"));
     await engine.retryPreferredDevices({ recheckMonitor: true });
 
-    expect(monitorContext.setSinkId).toHaveBeenCalledTimes(2);
-    expect(monitorContext.setSinkId).toHaveBeenNthCalledWith(1, "preferred-output");
-    expect(monitorContext.setSinkId).toHaveBeenNthCalledWith(2, "");
+    expect(monitorContext.setSinkId).toHaveBeenCalledExactlyOnceWith("");
     expect(engine.getDeviceStatus().monitor).toEqual({
       state: "fallback",
       requestedDeviceId: "preferred-output",
       activeDeviceId: ""
     });
 
+    await engine.dispose();
+  });
+
+  it.each(["loss", "return"])("keeps the latest cable when a switch on cable %s finishes late", async (event) => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    await engine.configure(playbackSettings, "cable-1");
+    const [, virtual] = FakeAudioContext.instances;
+    if (event === "return") await engine.syncOutputDevices(() => false);
+    const delayedSwitch = deferred<void>();
+    virtual.setSinkId.mockImplementationOnce(async (sinkId) => {
+      await delayedSwitch.promise;
+      virtual.sinkId = sinkId;
+    });
+    const retry = engine.syncOutputDevices(() => event === "return");
+    await engine.configure(playbackSettings, "cable-2");
+    delayedSwitch.resolve();
+    await retry;
+    expect(virtual.sinkId).toBe("cable-2");
+    await engine.dispose();
+  });
+
+  it("does not fall back from newly selected headphones when the previous pair disappears", async () => {
+    const initial = { ...playbackSettings, monitorDeviceId: "old-output" };
+    const engine = new AudioEngine(initial, vi.fn());
+    await engine.configure(initial, "");
+    const switching = engine.configure({ ...initial, monitorDeviceId: "new-output" }, "");
+    // The scan still sees the old pair in device status until the switch completes.
+    await Promise.all([switching, engine.retryPreferredDevices({ recheckMonitor: true })]);
+    expect(FakeAudioContext.instances[0].sinkId).toBe("new-output");
+    expect(engine.getDeviceStatus().monitor.state).toBe("selected");
     await engine.dispose();
   });
 

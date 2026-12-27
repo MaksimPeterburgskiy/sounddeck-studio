@@ -388,7 +388,7 @@ describe("AudioEngine output routing", () => {
     await engine.dispose();
   });
 
-  it.each([false, true])("waits from devicechange through debounce, refresh and both monitor retries (fallback succeeds: %s)", async (fallbackSucceeds) => {
+  it.each([false, true])("waits from devicechange through debounce, refresh and the monitor fallback (fallback succeeds: %s)", async (fallbackSucceeds) => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const settings = { ...playbackSettings, monitorDeviceId: "preferred-output" };
     const engine = new AudioEngine(settings, vi.fn());
@@ -396,9 +396,8 @@ describe("AudioEngine output routing", () => {
     await configuration.current;
     vi.useFakeTimers();
     const refresh = deferred<void>();
-    const preferred = deferred<void>();
     const fallback = deferred<void>();
-    monitorContext().setSinkId.mockReturnValueOnce(preferred.promise).mockReturnValueOnce(fallback.promise);
+    monitorContext().setSinkId.mockReturnValueOnce(fallback.promise);
     const devices = new EventTarget() as MediaDevices;
     const retry = vi.fn(() => refresh.promise.then(() => engine.retryPreferredDevices({ recheckMonitor: true })));
     const cleanup = watchAudioDeviceChanges(devices, configuration, retry);
@@ -418,10 +417,6 @@ describe("AudioEngine output routing", () => {
       expect(play).not.toHaveBeenCalled();
       refresh.resolve();
       await waitForMockCalls(monitorContext().setSinkId, 2);
-      expect(monitorContext().setSinkId).toHaveBeenLastCalledWith("preferred-output");
-      expect(play).not.toHaveBeenCalled();
-      preferred.reject(new DOMException("output unavailable", "NotFoundError"));
-      await waitForMockCalls(monitorContext().setSinkId, 3);
       expect(monitorContext().setSinkId).toHaveBeenLastCalledWith("");
       expect(play).not.toHaveBeenCalled();
       expect(result).not.toHaveBeenCalled();
@@ -436,7 +431,6 @@ describe("AudioEngine output routing", () => {
     } finally {
       cleanup();
       refresh.resolve();
-      preferred.resolve();
       fallback.resolve();
       await pending;
       await engine.dispose();
@@ -476,16 +470,77 @@ describe("AudioEngine output routing", () => {
     await engine.dispose();
   });
 
-  it.each(["monitor", "both"] as const)("rejects a %s play after both monitor sinks fail and allows playback after retry", async (outputTarget) => {
+  it.each([
+    ["monitor", true], ["monitor", false], ["virtual", true]
+  ] as const)("recovers a lost %s output (default available: %s)", async (route, defaultAvailable) => {
+    const settings = { ...dualRouteSettings, monitorDeviceId: "headphones" };
+    const engine = new AudioEngine(settings, vi.fn());
+    await engine.configure(settings, "cable-device");
+    const context = route === "monitor" ? monitorContext() : virtualContext();
+    const lost = route === "monitor" ? "headphones" : "cable-device";
+    const other = route === "monitor" ? virtualContext() : monitorContext();
+    if (!defaultAvailable) {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      context.setSinkId.mockRejectedValueOnce(new DOMException("default unavailable", "NotFoundError"));
+    }
+    // Chromium never settles resume() on an output that has gone. It settles
+    // once the context is resumed on another one.
+    const resumed = deferred<void>();
+    let available = false;
+    vi.spyOn(context, "resume").mockImplementation(async () => {
+      if (!available && context.sinkId === lost) return resumed.promise;
+      resumed.resolve();
+    });
+    const sync = async () => {
+      await engine.syncOutputDevices((deviceId) => available || deviceId !== lost);
+      await engine.retryPreferredDevices({ recheckMonitor: route === "monitor" && !available });
+    };
+    const duringLoss = engine.play(makeSound({ outputTarget: "both" }));
+    await waitForMockCalls(vi.mocked(context.resume), 1);
+    await sync();
+
+    expect(await duringLoss).toEqual(expect.any(String));
+    expect(await engine.play(makeSound({ outputTarget: "both" }))).toEqual(expect.any(String));
+    expect(context.sinkId).toEqual(route === "monitor" && defaultAvailable ? "" : { type: "none" });
+    expect(other.bufferSources).toHaveLength(2);
+    // Losing the cable must not send its sound to the speakers.
+    expect(await engine.play(makeSound({ outputTarget: "virtual" }))).toEqual(route === "monitor" ? expect.any(String) : false);
+
+    available = true;
+    await sync();
+    expect(context.sinkId).toBe(lost);
+    expect(await engine.play(makeSound({ outputTarget: route }))).toEqual(expect.any(String));
+    await engine.dispose();
+  });
+
+  it("releases a play stuck on an output that returned before the device scan", async () => {
+    const settings = { ...dualRouteSettings, monitorDeviceId: "headphones" };
+    const engine = new AudioEngine(settings, vi.fn());
+    await engine.configure(settings, "cable-device");
+    const monitor = monitorContext();
+    const resumed = deferred<void>();
+    monitor.suspend.mockClear();
+    monitor.resume.mockImplementation(async () => {
+      if (monitor.suspend.mock.calls.length) resumed.resolve();
+      return resumed.promise;
+    });
+    monitor.dispatchEvent(new Event("error"));
+    const play = engine.play(makeSound({ outputTarget: "both" }));
+    await waitForMockCalls(monitor.resume, 1);
+    await engine.syncOutputDevices(() => true);
+    expect(monitor.sinkId).toBe("headphones");
+    expect(await play).toEqual(expect.any(String));
+    await engine.dispose();
+  });
+
+  it.each(["monitor", "both"] as const)("rejects a %s play after the monitor and its fallback fail and allows playback after retry", async (outputTarget) => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const settings = { ...playbackSettings, monitorDeviceId: "preferred-output" };
     const status = vi.fn();
     const engine = new AudioEngine(settings, status);
     const sound = makeSound({ outputTarget });
     await engine.configure(settings, "");
-    monitorContext().setSinkId
-      .mockRejectedValueOnce(new DOMException("output unavailable", "NotFoundError"))
-      .mockRejectedValueOnce(new DOMException("default unavailable", "NotFoundError"));
+    monitorContext().setSinkId.mockRejectedValueOnce(new DOMException("default unavailable", "NotFoundError"));
 
     await engine.retryPreferredDevices({ recheckMonitor: true });
 

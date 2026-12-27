@@ -201,7 +201,7 @@ export class FakeOfflineAudioContext {
   }
 }
 
-export class FakeAudioContext {
+export class FakeAudioContext extends EventTarget {
   static instances: FakeAudioContext[] = [];
   currentTime = 0;
   sampleRate = 48000;
@@ -222,6 +222,7 @@ export class FakeAudioContext {
   });
 
   constructor(public options?: AudioContextOptions & { sinkId?: string | { type: "none" } }) {
+    super();
     this.sinkId = options?.sinkId ?? "";
     FakeAudioContext.instances.push(this);
   }
