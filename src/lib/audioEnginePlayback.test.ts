@@ -1321,6 +1321,26 @@ describe("AudioEngine lifecycle and cache", () => {
     await engine.dispose();
   });
 
+  it("keeps a clip ready for repeat playback when another decode finishes during output startup", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const sound = makeSound({ mediaPath: "a.wav" });
+    const resume = deferred<void>();
+    monitorContext().resume.mockReturnValueOnce(resume.promise);
+    // Simulate two clips that can't fit together without allocating the samples.
+    decodeContext().decodeAudioData.mockImplementation(async () =>
+      ({ duration: 2000, length: 96000000, numberOfChannels: 2 }) as AudioBuffer
+    );
+    const starting = engine.play(sound);
+    await waitForMockCalls(monitorContext().resume, 1);
+    await engine.preload(makeSound({ mediaPath: "b.wav" }));
+    resume.resolve();
+    await starting;
+    await engine.play(sound);
+
+    expect(decodeContext().decodeAudioData).toHaveBeenCalledTimes(2);
+    await engine.dispose();
+  });
+
   it.each(["voice", "loop", "preview"])("holds decoded audio through a stopped %s's fade, then lets go of it", async (kind) => {
     vi.useFakeTimers();
     window.setTimeout = setTimeout;

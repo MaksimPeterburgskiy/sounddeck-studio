@@ -89,6 +89,23 @@ describe("DecodedAudioCache", () => {
     }
   });
 
+  it("keeps the long clip that just stopped ahead of one preloaded during playback", async () => {
+    vi.useFakeTimers();
+    try {
+      const { cache, isCached } = makeCache({ playing: 500, idle: 600 });
+      const playing = await cache.load("playing");
+      cache.retain(playing);
+      await cache.load("idle");
+      vi.advanceTimersByTime(LONG_CLIP_IDLE_MS / 2);
+      cache.release(playing);
+      vi.advanceTimersByTime(LONG_CLIP_IDLE_MS / 2);
+      expect(await isCached("playing")).toBe(true);
+      expect(await isCached("idle")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shares one decode between concurrent loads and retries after a failure", async () => {
     const { cache, decode } = makeCache({ a: 40 });
     decode.mockRejectedValueOnce(new Error("unreadable"));
