@@ -14,6 +14,7 @@ function updateNumbers(target, params, ranges) {
 class DynamicsProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
+    this.disposed = false;
     this.reductionDb = 0;
     this.smoothCoefficient = timeCoefficient(10);
     this.meterEnabled = false;
@@ -23,6 +24,7 @@ class DynamicsProcessor extends AudioWorkletProcessor {
     this.meterMessage = { type: "gr", db: 0 };
     this.port.onmessage = (event) => {
       const message = event.data;
+      if (message?.type === "dispose") this.disposed = true;
       if (message?.type === "params") this.setParams(message.params);
       if (message?.type === "meter" && typeof message.enabled === "boolean") {
         this.meterEnabled = message.enabled;
@@ -33,6 +35,7 @@ class DynamicsProcessor extends AudioWorkletProcessor {
   }
 
   process(inputs, outputs) {
+    if (this.disposed) return false;
     const input = inputs[0]?.[0];
     const output = outputs[0]?.[0];
     if (!output) return true;

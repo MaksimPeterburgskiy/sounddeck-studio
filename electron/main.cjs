@@ -22,6 +22,7 @@ const {
 } = require("./nativeTools.cjs");
 const { shouldDetachProcessTree, terminateProcessTree } = require("./processTree.cjs");
 const { ytDlpRuntimeOptions } = require("./ytDlpRuntime.cjs");
+const { createUrlImporter } = require("./urlImport.cjs");
 const { createMacTrayTemplateImage, MAC_TRAY_ICON_FILENAME } = require("./trayIcon.cjs");
 const { createShutdownLifecycle, registerWindowShutdown } = require("./shutdownLifecycle.cjs");
 const { createUpdateInstallLifecycle } = require("./updateInstallLifecycle.cjs");
@@ -571,7 +572,7 @@ async function fileExists(filePath) {
   }
 }
 
-async function importMediaPaths(filePaths) {
+async function importMediaPaths(filePaths, storeFile = fs.copyFile) {
   await ensureLibrary();
   const allowed = allowedAudioExtensions();
   const imported = [];
@@ -588,7 +589,7 @@ async function importMediaPaths(filePaths) {
       const baseName = sanitizeName(path.basename(sourcePath, ext));
       const storedName = `${id}${ext}`;
       const dest = path.join(mediaRoot(), storedName);
-      await fs.copyFile(sourcePath, dest);
+      await storeFile(sourcePath, dest);
       imported.push({
         ok: true,
         id,
@@ -607,7 +608,7 @@ async function importMediaPaths(filePaths) {
   return imported;
 }
 
-function runYtDlp(args, cwd) {
+function ytDlpCandidates(args) {
   const runtime = ytDlpRuntimeOptions(process.execPath);
   const ytDlpArgs = [...runtime.args, ...args];
   const bundledCandidates = bundledYtDlpCandidates().map((command) => ({ command, args: ytDlpArgs }));
@@ -623,112 +624,28 @@ function runYtDlp(args, cwd) {
         { command: "python3", args: ["-m", "yt_dlp", ...ytDlpArgs] },
         { command: "python", args: ["-m", "yt_dlp", ...ytDlpArgs] }
       ];
-  const candidates = app.isPackaged
-    ? bundledCandidates
-    : [...bundledCandidates, ...developmentCandidates];
-
-  return new Promise((resolve, reject) => {
-    let index = 0;
-    const failures = [];
-
-    const tryNext = () => {
-      if (shutdownLifecycle.isShuttingDown()) {
-        reject(new Error("Download cancelled because SoundDeck Studio is shutting down."));
-        return;
-      }
-      const candidate = candidates[index++];
-      if (!candidate) {
-        const guidance = app.isPackaged
-          ? "Reinstall SoundDeck Studio and try again."
-          : "Set SOUNDDECK_YT_DLP_PATH or make sure yt-dlp is on PATH, then try again.";
-        reject(new Error(`yt-dlp could not be started. ${guidance} Tried: ${failures.join("; ")}`));
-        return;
-      }
-
-      let child;
-      try {
-        child = spawn(candidate.command, candidate.args, {
-          cwd,
-          env: runtime.env,
-          windowsHide: true,
-          shell: false,
-          detached: shouldDetachProcessTree()
-        });
-      } catch (error) {
-        failures.push(`${candidate.command}: ${error?.message || error}`);
-        tryNext();
-        return;
-      }
-      let stdout = "";
-      let stderr = "";
-      let candidateFinished = false;
-
-      child.stdout?.on("data", (chunk) => {
-        stdout += chunk.toString();
-      });
-      child.stderr?.on("data", (chunk) => {
-        stderr += chunk.toString();
-      });
-      child.on("error", (error) => {
-        if (candidateFinished) return;
-        candidateFinished = true;
-        if (shutdownLifecycle.isShuttingDown()) {
-          reject(new Error("Download cancelled because SoundDeck Studio is shutting down."));
-          return;
-        }
-        failures.push(`${candidate.command}: ${error.message}`);
-        if (["ENOENT", "ENOTDIR", "EACCES"].includes(error.code)) {
-          tryNext();
-        } else {
-          reject(new Error(`${candidate.command} could not be started: ${error.message}`));
-        }
-      });
-      child.on("close", (code) => {
-        if (candidateFinished) return;
-        candidateFinished = true;
-        if (shutdownLifecycle.isShuttingDown()) {
-          reject(new Error("Download cancelled because SoundDeck Studio is shutting down."));
-          return;
-        }
-        if (code === 0) resolve({ stdout, stderr });
-        else {
-          const output = (stderr || stdout).trim();
-          const reason = output || `exited with code ${code}`;
-          failures.push(`${candidate.command}: ${reason}`);
-          if (code === -4058 || /No module named yt_dlp|unsupported version of Python/i.test(output)) tryNext();
-          else reject(new Error(`${candidate.command} ${reason}`));
-        }
-      });
-      shutdownLifecycle.trackChild(child, { terminate: terminateProcessTree });
-    };
-
-    tryNext();
-  });
+  return (app.isPackaged ? bundledCandidates : [...bundledCandidates, ...developmentCandidates])
+    .map((candidate) => ({ ...candidate, env: runtime.env }));
 }
 
-async function listFilesRecursive(root) {
-  const entries = await fs.readdir(root, { withFileTypes: true });
-  const files = [];
-  for (const entry of entries) {
-    const fullPath = path.join(root, entry.name);
-    if (entry.isDirectory()) files.push(...await listFilesRecursive(fullPath));
-    else if (entry.isFile()) files.push(fullPath);
-  }
-  return files;
-}
-
-async function removeTempDir(tempDir) {
-  try {
-    await fs.rm(tempDir, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 200
-    });
-  } catch (error) {
-    console.warn(`Could not remove temporary download folder ${tempDir}:`, error);
-  }
-}
+const urlImporter = createUrlImporter({
+  fs,
+  spawn,
+  tmpdir: () => os.tmpdir(),
+  mediaRoot,
+  candidates: ytDlpCandidates,
+  startFailureGuidance: app.isPackaged
+    ? "Reinstall SoundDeck Studio and try again."
+    : "Set SOUNDDECK_YT_DLP_PATH or make sure yt-dlp is on PATH, then try again.",
+  detached: shouldDetachProcessTree(),
+  terminate: terminateProcessTree,
+  trackChild: (child) => shutdownLifecycle.trackChild(child, { terminate: terminateProcessTree }),
+  isShuttingDown: () => shutdownLifecycle.isShuttingDown(),
+  prepare: ensureLibrary,
+  importFiles: importMediaPaths,
+  isAudioFile: (filePath) => allowedAudioExtensions().has(path.extname(filePath).toLowerCase()),
+  isUrl: isHttpUrl
+});
 
 function canReachUrl(url, timeoutMs = 350) {
   return new Promise((resolve) => {
@@ -1170,27 +1087,36 @@ app.whenReady().then(async () => {
   });
   createTray();
   if (shutdownLifecycle.isShuttingDown()) return;
+  void urlImporter.reclaimAbandoned();
   corsair.start();
   setupAutoUpdates();
 });
 
-let restoringMic = false;
+let finishingCleanup = false;
 app.on("before-quit", (event) => {
-  if (restoringMic) {
+  if (finishingCleanup) {
     event.preventDefault();
     return;
   }
   if (shutdownLifecycle.isShuttingDown()) return;
   shutdownLifecycle.beginShutdown("quit");
+  const cleanup = [];
   // Let any pending setup finish and release the resulting microphone
   // before Electron closes the worker pipe.
-  if (!micRestoration) return;
+  if (micRestoration) {
+    cleanup.push(micRestoration.then(restored => {
+      if (!restored) console.warn("Microphone restoration could not be confirmed on quit.");
+    }).catch(error => console.error("Microphone restoration failed", error)));
+  }
+  // Stopped URL imports still have partial files to remove. Don't hold up an
+  // update install for that; the next launch reclaims them.
+  const imports = allowWindowCloseForUpdate ? null : urlImporter.drain();
+  if (imports) cleanup.push(imports);
+  if (!cleanup.length) return;
   event.preventDefault();
-  restoringMic = true;
-  void micRestoration.then(restored => {
-    if (!restored) console.warn("Microphone restoration could not be confirmed on quit.");
-  }).catch(error => console.error("Microphone restoration failed", error)).finally(() => {
-    restoringMic = false;
+  finishingCleanup = true;
+  void Promise.all(cleanup).finally(() => {
+    finishingCleanup = false;
     app.quit();
   });
 });
@@ -1300,44 +1226,9 @@ handleTrustedIpc("media:import", async (_event, filePaths) => {
   return importMediaPaths(Array.isArray(filePaths) ? filePaths : []);
 });
 
-handleTrustedIpc("media:download", async (_event, urls) => {
-  await ensureLibrary();
-  const requestedUrls = Array.isArray(urls) ? urls.map((url) => String(url).trim()).filter(Boolean) : [];
-  const allowed = allowedAudioExtensions();
-  const results = [];
-  for (const url of requestedUrls) {
-    if (!isHttpUrl(url)) {
-      results.push({ ok: false, sourceUrl: url, sourcePath: url, reason: "Enter an HTTP or HTTPS URL." });
-      continue;
-    }
+handleTrustedIpc("media:download", (_event, urls, jobId) => urlImporter.download(urls, jobId));
 
-    let tempDir = "";
-    try {
-      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "sounddeck-ytdlp-"));
-      await runYtDlp([
-        "--no-playlist",
-        "--format",
-        "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-        "--output",
-        "%(title).180B.%(ext)s",
-        url
-      ], tempDir);
-      const downloaded = (await listFilesRecursive(tempDir))
-        .filter((filePath) => allowed.has(path.extname(filePath).toLowerCase()));
-      if (!downloaded.length) {
-        results.push({ ok: false, sourceUrl: url, sourcePath: url, reason: "No supported audio found at this URL." });
-        continue;
-      }
-      const imported = await importMediaPaths(downloaded);
-      results.push(...imported.map((result) => ({ ...result, sourceUrl: url })));
-    } catch (error) {
-      results.push({ ok: false, sourceUrl: url, sourcePath: url, reason: error?.message || "Download failed." });
-    } finally {
-      if (tempDir) await removeTempDir(tempDir);
-    }
-  }
-  return results;
-});
+handleTrustedIpc("media:cancelDownload", (_event, jobId) => urlImporter.cancel(jobId));
 
 handleTrustedIpc("media:delete", async (_event, mediaPath) => {
   const resolved = path.resolve(String(mediaPath || ""));

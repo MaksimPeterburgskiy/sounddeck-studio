@@ -3,10 +3,11 @@ import { AudioEngine } from "./audioEngine";
 import { normalizeSoundEffects } from "./model";
 import { beginAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./controlReadiness";
 import { createSoundPlayQueue } from "./soundPlayQueue";
-import { FakeAudioContext, FakeOfflineAudioContext, deferred, makeAudioSettings, makeSound, voiceGains, waitForMockCalls } from "./testing/webAudioFakes";
+import { FakeAudioBuffer, FakeAudioContext, FakeOfflineAudioContext, deferred, makeAudioSettings, makeSound, voiceGains, waitForMockCalls } from "./testing/webAudioFakes";
 import { getDefaultSoundEffects } from "./model";
 import { PressTracker } from "./pressTracker";
 import { SoundTriggers } from "./soundTriggers";
+import { makeWaveform } from "./waveform";
 
 const playbackSettings = makeAudioSettings({
   micPassthrough: false,
@@ -55,6 +56,39 @@ afterEach(() => {
 });
 
 describe("AudioEngine output routing", () => {
+  it.each(["monitor", "virtual"] as const)("waits for a retry when a pending %s switch fails despite an unchanged device list", async (target) => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const settings = { ...dualRouteSettings, monitorDeviceId: "preferred-output" };
+    const engine = new AudioEngine(settings, vi.fn());
+    await engine.configure(settings, "cable-device");
+    const sink = deferred<void>();
+    const output = target === "monitor" ? monitorContext() : virtualContext();
+    output.setSinkId.mockReturnValueOnce(sink.promise);
+    const configuration = { current: engine.configure(settings, "cable-device") };
+    const devices = new EventTarget() as MediaDevices;
+    vi.useFakeTimers();
+    const cleanup = watchAudioDeviceChanges(devices, configuration, () => engine.configure(settings, "cable-device"), {
+      outputsReady: () => engine.hasPreferredOutputs(),
+      outputsUnchanged: async () => true
+    });
+    try {
+      devices.dispatchEvent(new Event("devicechange"));
+      const triggers = new SoundTriggers(() => engine, () => configuration.current);
+      const play = triggers.trigger(makeSound({ outputTarget: target }), undefined, true);
+      await vi.advanceTimersByTimeAsync(10);
+      sink.reject(new DOMException("temporarily unavailable", "NotFoundError"));
+      await vi.advanceTimersByTimeAsync(589);
+      expect(output.bufferSources).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await play).toEqual(expect.any(String));
+      expect(output.sinkId).toBe(target === "monitor" ? "preferred-output" : "cable-device");
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+      await engine.dispose();
+    }
+  });
+
   it.each([["decode", false], ["resume", false], ["decode", true], ["resume", true]])("waits for routing requested during %s before starting an external voice (cancelled: %s)", async (stage, cancelled) => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     const configuration = { current: engine.configure(playbackSettings, "") };
@@ -387,7 +421,7 @@ describe("AudioEngine output routing", () => {
     await engine.dispose();
   });
 
-  it.each([false, true])("waits from devicechange through debounce, refresh and both monitor retries (fallback succeeds: %s)", async (fallbackSucceeds) => {
+  it.each([false, true])("waits from devicechange through debounce, refresh and the monitor fallback (fallback succeeds: %s)", async (fallbackSucceeds) => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const settings = { ...playbackSettings, monitorDeviceId: "preferred-output" };
     const engine = new AudioEngine(settings, vi.fn());
@@ -395,9 +429,8 @@ describe("AudioEngine output routing", () => {
     await configuration.current;
     vi.useFakeTimers();
     const refresh = deferred<void>();
-    const preferred = deferred<void>();
     const fallback = deferred<void>();
-    monitorContext().setSinkId.mockReturnValueOnce(preferred.promise).mockReturnValueOnce(fallback.promise);
+    monitorContext().setSinkId.mockReturnValueOnce(fallback.promise);
     const devices = new EventTarget() as MediaDevices;
     const retry = vi.fn(() => refresh.promise.then(() => engine.retryPreferredDevices({ recheckMonitor: true })));
     const cleanup = watchAudioDeviceChanges(devices, configuration, retry);
@@ -417,10 +450,6 @@ describe("AudioEngine output routing", () => {
       expect(play).not.toHaveBeenCalled();
       refresh.resolve();
       await waitForMockCalls(monitorContext().setSinkId, 2);
-      expect(monitorContext().setSinkId).toHaveBeenLastCalledWith("preferred-output");
-      expect(play).not.toHaveBeenCalled();
-      preferred.reject(new DOMException("output unavailable", "NotFoundError"));
-      await waitForMockCalls(monitorContext().setSinkId, 3);
       expect(monitorContext().setSinkId).toHaveBeenLastCalledWith("");
       expect(play).not.toHaveBeenCalled();
       expect(result).not.toHaveBeenCalled();
@@ -435,7 +464,6 @@ describe("AudioEngine output routing", () => {
     } finally {
       cleanup();
       refresh.resolve();
-      preferred.resolve();
       fallback.resolve();
       await pending;
       await engine.dispose();
@@ -475,16 +503,77 @@ describe("AudioEngine output routing", () => {
     await engine.dispose();
   });
 
-  it.each(["monitor", "both"] as const)("rejects a %s play after both monitor sinks fail and allows playback after retry", async (outputTarget) => {
+  it.each([
+    ["monitor", true], ["monitor", false], ["virtual", true]
+  ] as const)("recovers a lost %s output (default available: %s)", async (route, defaultAvailable) => {
+    const settings = { ...dualRouteSettings, monitorDeviceId: "headphones" };
+    const engine = new AudioEngine(settings, vi.fn());
+    await engine.configure(settings, "cable-device");
+    const context = route === "monitor" ? monitorContext() : virtualContext();
+    const lost = route === "monitor" ? "headphones" : "cable-device";
+    const other = route === "monitor" ? virtualContext() : monitorContext();
+    if (!defaultAvailable) {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      context.setSinkId.mockRejectedValueOnce(new DOMException("default unavailable", "NotFoundError"));
+    }
+    // Chromium never settles resume() on an output that has gone. It settles
+    // once the context is resumed on another one.
+    const resumed = deferred<void>();
+    let available = false;
+    vi.spyOn(context, "resume").mockImplementation(async () => {
+      if (!available && context.sinkId === lost) return resumed.promise;
+      resumed.resolve();
+    });
+    const sync = async () => {
+      await engine.syncOutputDevices((deviceId) => available || deviceId !== lost);
+      await engine.retryPreferredDevices({ recheckMonitor: route === "monitor" && !available });
+    };
+    const duringLoss = engine.play(makeSound({ outputTarget: "both" }));
+    await waitForMockCalls(vi.mocked(context.resume), 1);
+    await sync();
+
+    expect(await duringLoss).toEqual(expect.any(String));
+    expect(await engine.play(makeSound({ outputTarget: "both" }))).toEqual(expect.any(String));
+    expect(context.sinkId).toEqual(route === "monitor" && defaultAvailable ? "" : { type: "none" });
+    expect(other.bufferSources).toHaveLength(2);
+    // Losing the cable must not send its sound to the speakers.
+    expect(await engine.play(makeSound({ outputTarget: "virtual" }))).toEqual(route === "monitor" ? expect.any(String) : false);
+
+    available = true;
+    await sync();
+    expect(context.sinkId).toBe(lost);
+    expect(await engine.play(makeSound({ outputTarget: route }))).toEqual(expect.any(String));
+    await engine.dispose();
+  });
+
+  it("releases a play stuck on an output that returned before the device scan", async () => {
+    const settings = { ...dualRouteSettings, monitorDeviceId: "headphones" };
+    const engine = new AudioEngine(settings, vi.fn());
+    await engine.configure(settings, "cable-device");
+    const monitor = monitorContext();
+    const resumed = deferred<void>();
+    monitor.suspend.mockClear();
+    monitor.resume.mockImplementation(async () => {
+      if (monitor.suspend.mock.calls.length) resumed.resolve();
+      return resumed.promise;
+    });
+    monitor.dispatchEvent(new Event("error"));
+    const play = engine.play(makeSound({ outputTarget: "both" }));
+    await waitForMockCalls(monitor.resume, 1);
+    await engine.syncOutputDevices(() => true);
+    expect(monitor.sinkId).toBe("headphones");
+    expect(await play).toEqual(expect.any(String));
+    await engine.dispose();
+  });
+
+  it.each(["monitor", "both"] as const)("rejects a %s play after the monitor and its fallback fail and allows playback after retry", async (outputTarget) => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const settings = { ...playbackSettings, monitorDeviceId: "preferred-output" };
     const status = vi.fn();
     const engine = new AudioEngine(settings, status);
     const sound = makeSound({ outputTarget });
     await engine.configure(settings, "");
-    monitorContext().setSinkId
-      .mockRejectedValueOnce(new DOMException("output unavailable", "NotFoundError"))
-      .mockRejectedValueOnce(new DOMException("default unavailable", "NotFoundError"));
+    monitorContext().setSinkId.mockRejectedValueOnce(new DOMException("default unavailable", "NotFoundError"));
 
     await engine.retryPreferredDevices({ recheckMonitor: true });
 
@@ -1477,6 +1566,88 @@ describe("AudioEngine preview lifecycle", () => {
     await engine.dispose();
   });
 
+  it("can pause a pending preview at the requested offset while the monitor resumes", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const resume = deferred<void>();
+    monitorContext().resume.mockReturnValueOnce(resume.promise);
+
+    const pending = engine.previewPlay(makeSound(), 0.75, 1);
+    expect(engine.isPreviewing()).toBe(true);
+    await waitForMockCalls(monitorContext().resume, 1);
+    expect(engine.isPreviewing()).toBe(true);
+    engine.previewPause();
+    expect(engine.isPreviewing()).toBe(false);
+    expect(engine.getPreviewPosition()).toBe(0.75);
+    resume.resolve();
+    await pending;
+
+    expect(monitorContext().bufferSources).toHaveLength(0);
+    expect(monitorContext().state).toBe("suspended");
+    await engine.dispose();
+  });
+
+  it("starts with edits made to the preview while it loads", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const sound = makeSound({ volume: 1 });
+    const pending = engine.previewPlay(sound, 0, 1);
+    engine.setSoundEffects(sound.id, normalizeSoundEffects({ pitchEnabled: true, pitchSemitones: 12 }));
+    engine.setSoundVolume(sound.id, 0.4);
+    engine.setSoundEffects("other", undefined);
+    await pending;
+
+    const monitor = monitorContext();
+    expect(monitor.bufferSources[0].detune.value).toBe(1200);
+    expect(monitor.gains.find((gain) => gain.connections.includes(monitor.gains[1]))?.gain.value).toBe(0.4);
+    expect(sound.volume).toBe(1);
+    await engine.dispose();
+  });
+
+  it.each(["decode", "resume"])("clears a failed %s and allows a preview retry", async (stage) => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const failure = new Error(stage);
+    if (stage === "decode") decodeContext().decodeAudioData.mockRejectedValueOnce(failure);
+    else monitorContext().resume.mockRejectedValueOnce(failure);
+
+    await expect(engine.previewPlay(makeSound(), 0, 1)).rejects.toBe(failure);
+    expect(engine.isPreviewing()).toBe(false);
+    await engine.previewPlay(makeSound(), 0, 1);
+    expect(monitorContext().bufferSources).toHaveLength(1);
+    engine.previewPause();
+    expect(monitorContext().state).toBe("suspended");
+    await engine.dispose();
+  });
+
+  it("ignores a late failure from the previous sound while a new preview is loading", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const first = deferred<ArrayBuffer>();
+    const second = deferred<ArrayBuffer>();
+    vi.mocked(window.sounddeck.readMedia).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+
+    const stale = engine.previewPlay(makeSound(), 0, 1);
+    const current = engine.previewPlay(makeSound({ id: "next", mediaPath: "next.wav" }), 1, 1);
+    first.reject(new Error("missing"));
+    await stale;
+    expect(engine.isPreviewing()).toBe(true);
+    expect(engine.getPreviewPosition()).toBe(1);
+    second.resolve(new ArrayBuffer(8));
+    await current;
+    expect(monitorContext().bufferSources[0].start).toHaveBeenCalledWith(0, 1, 1);
+    await engine.dispose();
+  });
+
+  it("replaces the playing source when seeking into a new trim range", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    await engine.previewPlay(makeSound(), 0, 1);
+    const seek = engine.previewSeek(makeSound({ trimStartSec: 1, trimEndSec: 1.5 }), 1.25, true, 1);
+    expect(engine.getPreviewPosition()).toBe(1.25);
+    await seek;
+
+    const [old, current] = monitorContext().bufferSources;
+    expect(old.stop).toHaveBeenCalledOnce();
+    expect(current.start).toHaveBeenCalledWith(0, 1.25, 0.25);
+    await engine.dispose();
+  });
+
   it("cancels a preview start that resolves after the preview was stopped", async () => {
     const engine = new AudioEngine(playbackSettings, vi.fn());
     const media = deferred<ArrayBuffer>();
@@ -1580,6 +1751,26 @@ describe("AudioEngine lifecycle and cache", () => {
     engine.invalidate("shared.wav");
     await engine.play(makeSound({ id: "a", mediaPath: "shared.wav" }));
     expect(decodeContext().decodeAudioData).toHaveBeenCalledTimes(2);
+
+    await engine.dispose();
+  });
+
+  it.each(["cut.wav", "original.wav"])("computes fresh waveform peaks when a slot uses decoded media at %s", async (mediaPath) => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const sound = makeSound({ mediaPath: "original.wav" });
+    const original = await engine.preload(sound);
+    const replacement = new FakeAudioBuffer(1, 120);
+    replacement.getChannelData(0).fill(1);
+    decodeContext().decodeAudioData.mockResolvedValueOnce(replacement as unknown as AudioBuffer);
+
+    expect(makeWaveform(original, 120)).toEqual(Array(120).fill(0));
+
+    // A cut gets a new path. Reusing a path requires invalidating its decode first.
+    if (mediaPath === sound.mediaPath) engine.invalidate(sound.mediaPath);
+    const decoded = await engine.preload({ ...sound, mediaPath });
+
+    expect(makeWaveform(decoded, 120)).toEqual(Array(120).fill(1));
+    expect(makeWaveform(original, 120)).toEqual(Array(120).fill(0));
 
     await engine.dispose();
   });

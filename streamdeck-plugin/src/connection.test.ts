@@ -213,17 +213,23 @@ describe("shared connection", () => {
     expect(hellos[1].client.distribution).toBe("github");
   });
 
-  it("releases held keys on socket closure and sends no stale releases after reconnect", async () => {
+  it("releases held and pending keys on socket closure and sends no stale releases after reconnect", async () => {
     const { bridge, connection, command } = await realServer();
     const keys = new SoundKeyPresses(connection);
     connection.start();
     await waitFor(() => connection.status === "connected");
     const session = connection.session;
     await keys.press("a", { soundId: "sound-a" });
-    await keys.press("b", { soundId: "sound-a" });
+    command.mockImplementationOnce((_command, signal) => new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve({ ok: false }), { once: true });
+    }));
+    const pending = keys.press("b", { soundId: "sound-a" });
+    await waitFor(() => command.mock.calls.length === 2);
     const ids = command.mock.calls.map(([message]) => (message as unknown as { args: { pressId: string } }).args.pressId);
     expect(ids[0]).not.toBe(ids[1]);
     await bridge.regenerateToken();
+    expect(await pending).toMatchObject({ ok: false, code: "unavailable" });
+    expect(command.mock.calls[1][1].aborted).toBe(true);
     await waitFor(() => connection.session !== null && connection.session !== session);
     expect(command.mock.calls.slice(2).map(([message]) => message)).toEqual(ids.map((pressId) => ({ command: "sound.release", args: { pressId } })));
     await keys.release("a");
@@ -529,8 +535,13 @@ describe("shared connection", () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
-  it("classifies missing and disabled installations and rereads using bounded exponential backoff without launching", async () => {
+  it.each([
+    [0, [500, 800, 1600, 3200, 6400, 8000, 8000]],
+    [0.99999, [600, 1200, 2400, 4800, 9600, 10_000, 10_000]],
+  ] as const)("retries missing and disabled installations with bounded jitter (random %s) without launching", async (value, delays) => {
     vi.useFakeTimers();
+    const random = vi.spyOn(Math, "random").mockReturnValue(value);
+    resources.push(() => { random.mockRestore(); });
     const base = { path: "state", state: parseDiscovery({ enabled: false, protocol: 1, host: "127.0.0.1", port: 41730, token: "token", allowLan: false, appVersion: "1", appPath: "app" })! };
     let file: DiscoveryFile | null = null;
     const read = vi.fn(async () => file);
@@ -542,18 +553,24 @@ describe("shared connection", () => {
     expect(connection.status).toBe("not-installed");
     connection.handleDisconnectedPress();
     file = base;
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(delays[0] - 1);
+    expect(read).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
     expect(connection.status).toBe("disabled");
     connection.handleDisconnectedPress();
     // A disabled installation still needs a protocol update, but cannot launch.
     file = { ...base, state: { ...base.state!, protocol: 2 } };
-    await vi.advanceTimersByTimeAsync(999);
-    expect(read).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(1);
+    for (const [index, delay] of delays.slice(1).entries()) {
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(read).toHaveBeenCalledTimes(index + 2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(read).toHaveBeenCalledTimes(index + 3);
+    }
     expect(connection.status).toBe("disabled");
     connection.handleDisconnectedPress();
     expect(launch).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(2000 + 4000 + 8000 + 10_000 + 10_000);
+    connection.stop();
+    await vi.advanceTimersByTimeAsync(10_000);
     expect(read).toHaveBeenCalledTimes(8);
     // An enabled installation with nothing listening is exercised below with a real refused port.
   });
