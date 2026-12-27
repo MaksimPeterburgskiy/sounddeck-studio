@@ -7,14 +7,19 @@ import type { SoundLibrary } from "../types";
 export async function replaceMedia(originalPath: string, { update, save, getLibrary, deleteMedia }: {
   update: () => void;
   /** Rejects unless the updated library is on disk. */
-  save: () => Promise<unknown>;
+  save: () => Promise<void>;
   getLibrary: () => SoundLibrary | null;
   deleteMedia: (mediaPath: string) => Promise<unknown>;
 }) {
   update();
+  const snapshot = getLibrary();
   await save();
-  // Other sounds can share the file, including ones added during the save.
-  const inUse = getLibrary()?.boards.some((board) => board.sounds.some((sound) => sound.mediaPath === originalPath)) ?? true;
+  // A later edit may remove the last reference in memory but fail to reach disk.
+  // Also keep files newly referenced while this save was in flight.
+  const live = getLibrary();
+  const usesOriginal = (library: SoundLibrary) =>
+    library.boards.some((board) => board.sounds.some((sound) => sound.mediaPath === originalPath));
+  if (!snapshot || !live || usesOriginal(snapshot) || (live !== snapshot && usesOriginal(live))) return;
   // A file that can't be deleted only takes up space.
-  if (!inUse) await deleteMedia(originalPath).catch(() => undefined);
+  await deleteMedia(originalPath).catch(() => undefined);
 }

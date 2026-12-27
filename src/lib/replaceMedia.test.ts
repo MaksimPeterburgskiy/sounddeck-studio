@@ -24,8 +24,12 @@ function setup(...others: string[]) {
     /** Sounds that would have lost their audio if the app had stopped now. */
     missing: () => mediaPaths(saved).filter((mediaPath) => !files.has(mediaPath)),
     savedPaths: () => mediaPaths(saved),
-    replace: () => replaceMedia("original.mp3", {
-      update: () => { library = libraryWith("cut.mp3", ...others); },
+    replace: (index = 0, cut = "cut.mp3") => replaceMedia("original.mp3", {
+      update: () => {
+        const paths = mediaPaths(library);
+        paths[index] = cut;
+        library = libraryWith(...paths);
+      },
       save: () => write(library),
       getLibrary: () => library,
       deleteMedia
@@ -63,6 +67,26 @@ describe("replacing a sound's file", () => {
     const app = setup("original.mp3");
     await app.replace();
     expect(app.files).toContain("original.mp3");
+    expect(app.missing()).toEqual([]);
+  });
+
+  it("keeps a shared original when the second of two overlapping cuts fails to save", async () => {
+    const app = setup("original.mp3");
+    const disk = deferred<void>();
+    const write = app.write.getMockImplementation()!;
+    app.write.mockImplementationOnce(async (snapshot) => { await disk.promise; return write(snapshot); });
+    const first = app.replace();
+    app.files.add("second.mp3");
+    const pending = deferred<void>();
+    app.write.mockReturnValueOnce(pending.promise);
+    const second = app.replace(1, "second.mp3");
+
+    disk.resolve();
+    await first;
+    expect(app.files).toContain("original.mp3");
+    pending.reject(new Error("disk full"));
+    await expect(second).rejects.toThrow("disk full");
+    expect(app.savedPaths()).toEqual(["cut.mp3", "original.mp3"]);
     expect(app.missing()).toEqual([]);
   });
 
