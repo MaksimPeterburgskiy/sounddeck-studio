@@ -101,6 +101,17 @@ function getActiveMonitorLabel(devices: MediaDeviceInfo[], activeDeviceId: strin
   return devices.find((device) => device.kind === "audiooutput" && device.deviceId === activeDeviceId)?.label || defaultOutputLabel || "the system default output";
 }
 
+// The grid previews the drop, but saves and external clients keep the committed order.
+function reorderPad(board: SoundBoard, soundId: string, index: number) {
+  const from = board.sounds.findIndex((sound) => sound.id === soundId);
+  const dest = Math.max(0, Math.min(index, board.sounds.length - 1));
+  if (from < 0 || from === dest) return board;
+  const sounds = [...board.sounds];
+  const [moved] = sounds.splice(from, 1);
+  sounds.splice(dest, 0, moved);
+  return { ...board, sounds };
+}
+
 async function enumerateAudioDevices(direct: boolean) {
   // Browser routes need permission to reveal device labels. A Direct scan
   // must never briefly open the default browser mic to discover speakers.
@@ -112,17 +123,6 @@ async function enumerateAudioDevices(direct: boolean) {
   }
   try { return await navigator.mediaDevices.enumerateDevices(); }
   catch { return undefined; }
-}
-
-// The grid previews the drop, but saves and external clients keep the committed order.
-function reorderPad(board: SoundBoard, soundId: string, index: number) {
-  const from = board.sounds.findIndex((sound) => sound.id === soundId);
-  const dest = Math.max(0, Math.min(index, board.sounds.length - 1));
-  if (from < 0 || from === dest) return board;
-  const sounds = [...board.sounds];
-  const [moved] = sounds.splice(from, 1);
-  sounds.splice(dest, 0, moved);
-  return { ...board, sounds };
 }
 
 function App() {
@@ -999,8 +999,8 @@ function App() {
       return hit && hit.id !== startBoardId ? hit.id : "";
     };
 
-    // Move the dragged pad to the grid cell its centre currently overlaps.
-    const indexAtPointer = () => {
+    // The same hit test drives the preview and the final drop.
+    const placeAtPointer = (movePadToIndex: (boardId: string, sourceId: string, index: number) => void) => {
       const grid = gridRef.current;
       if (!grid) return;
       // Treat the whole grid (including the dragged pad's own cell) as a
@@ -1046,7 +1046,7 @@ function App() {
         if (col < 0) col = cols - 1; // right of the last column
         target = Math.min(rowIdx * cols + col, total - 1);
       }
-      return target;
+      movePadToIndex(startBoardId, soundId, target);
     };
 
     const apply = () => {
@@ -1062,7 +1062,7 @@ function App() {
       const stamp = performance.now();
       if (stamp - lastReorder < 70) return;
       lastReorder = stamp;
-      setDragIndex(indexAtPointer());
+      placeAtPointer((_boardId, _sourceId, index) => setDragIndex(index));
     };
 
     const onMove = (moveEvent: PointerEvent) => {
@@ -1088,21 +1088,21 @@ function App() {
       dragCleanupRef.current = null;
     };
 
-    const finish = (dropBoardId?: string, index?: number) => {
+    const commitPadMove = (boardId: string, sourceId: string, index: number) => {
+      updateLibrary((current) => {
+        const board = current.boards.find((candidate) => candidate.id === boardId);
+        if (!board) return current;
+        const next = reorderPad(board, sourceId, index);
+        if (next === board) return current;
+        return { ...current, boards: current.boards.map((item) => item === board ? { ...next, updatedAt: now() } : item) };
+      });
+    };
+
+    const finish = () => {
       teardown();
       setDraggingSoundId("");
       setDragIndex(undefined);
       setDragOverBoardId("");
-      if (dropBoardId) moveSound(soundId, dropBoardId);
-      else if (index !== undefined) {
-        updateLibrary((current) => {
-          const board = current.boards.find((candidate) => candidate.id === startBoardId);
-          if (!board) return current;
-          const next = reorderPad(board, soundId, index);
-          if (next === board) return current;
-          return { ...current, boards: current.boards.map((item) => item === board ? { ...next, updatedAt: now() } : item) };
-        });
-      }
       void persistence.flush();
     };
 
@@ -1111,7 +1111,9 @@ function App() {
       lastY = upEvent.clientY;
       const boardId = boardUnderPointer();
       // A quick release can land before the next throttled preview.
-      finish(boardId, boardId ? undefined : indexAtPointer());
+      if (boardId) moveSound(soundId, boardId);
+      else placeAtPointer(commitPadMove);
+      finish();
     };
     const onCancel = () => finish();
     const onKey = (keyEvent: KeyboardEvent) => {
