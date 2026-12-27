@@ -41,6 +41,7 @@ const {
   safeAudioExtension,
   isHttpUrl,
   isInsideMediaRoot,
+  MAX_RANGE_BYTES,
   readFileRange,
   toArrayBuffer
 } = require("./mediaFiles.cjs");
@@ -1333,6 +1334,9 @@ handleTrustedIpc("media:read", async (_event, mediaPath, speculative = false) =>
   // Drop speculative bytes before copying them across processes in that case.
   if (!speculative) foregroundRead++;
   const generation = foregroundRead;
+  // Copying a huge file into one reply blocks hotkeys. The preload reads those in ranges.
+  const { size } = await fs.stat(resolved);
+  if (size > MAX_RANGE_BYTES) return speculative ? { size, generation } : size;
   const data = await fs.readFile(resolved);
   // Direct carries 10 ms mic packets on this same IPC path. Copying a large
   // WAV can exceed its 45 ms deadline, even if the renderer was idle at read time.
@@ -1341,12 +1345,26 @@ handleTrustedIpc("media:read", async (_event, mediaPath, speculative = false) =>
   return toArrayBuffer(data);
 });
 
-handleTrustedIpc("media:readRange", async (_event, mediaPath, start, end) => {
+handleTrustedIpc("media:size", async (_event, mediaPath) => {
   const resolved = path.resolve(String(mediaPath || ""));
   if (!isInsideMediaRoot(mediaRoot(), resolved)) {
     throw new Error("outside-media-root");
   }
-  return readFileRange(resolved, start, end);
+  return (await fs.stat(resolved)).size;
+});
+
+handleTrustedIpc("media:readRange", async (_event, mediaPath, start, end, generation) => {
+  const resolved = path.resolve(String(mediaPath || ""));
+  if (!isInsideMediaRoot(mediaRoot(), resolved)) {
+    throw new Error("outside-media-root");
+  }
+  if (generation === undefined) foregroundRead++;
+  const bytes = await readFileRange(resolved, start, end);
+  if (generation !== undefined) {
+    if (directMic.getStatus().state === "active") return "direct-mic";
+    if (generation !== foregroundRead) return "playback";
+  }
+  return bytes;
 });
 
 handleTrustedIpc("audio:getNoiseSuppressionAssets", async (_event, modelId) => {

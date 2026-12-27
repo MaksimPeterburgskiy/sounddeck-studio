@@ -406,6 +406,8 @@ declare global {
         (mediaPath: string): Promise<ArrayBuffer>;
         (mediaPath: string, speculative: boolean): Promise<ArrayBuffer | PreloadSkipReason>;
       };
+      getMediaSize: (mediaPath: string) => Promise<number>;
+      /** Bytes [start, end) of a media file. */
       readMediaRange: (mediaPath: string, start: number, end: number) => Promise<ArrayBuffer>;
       onCableCaptureDemand: (outputLabel: string, callback: (demand: boolean | null) => void) => () => void;
       getWindowsAudio: () => Promise<WindowsAudioState>;

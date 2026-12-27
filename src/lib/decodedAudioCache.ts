@@ -67,6 +67,10 @@ export class DecodedAudioCache {
     }
   }
 
+  get(mediaPath: string) {
+    return this.entries.get(mediaPath)?.buffer;
+  }
+
   private imports = new Set<{ mediaPath: string }>();
 
   async loadImport(mediaPath: string, maxBytes: number, analyze: () => Promise<AudioBuffer | { waveform: number[]; duration: number } | undefined>) {
