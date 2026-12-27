@@ -274,13 +274,19 @@ export class AudioEngine {
     const { fresh, waitForRouting } = typeof options === "function" ? { waitForRouting: options } : options;
     if (signal?.aborted || !this.hasLiveRoute(sound.outputTarget)) return false;
     const buffer = await this.preload(sound, signal);
-    if (waitForRouting) await waitForRouting();
-    // Settings may have changed while decoding; re-check before any side effects.
-    if (signal?.aborted || this.disposed || !this.hasLiveRoute(sound.outputTarget)) return false;
-    const routes = this.contextsForTarget(sound.outputTarget);
-    const outputs = routes.map(({ context }) => context);
+    if (signal?.aborted || this.disposed) return false;
+    // Keep the clip available to other triggers until the sources take their own references.
+    this.cache.retain(buffer);
+    const release = () => this.cache.release(buffer);
+    signal?.addEventListener("abort", release, { once: true });
+    let outputs: AudioContext[] = [];
     let started = false;
     try {
+      if (waitForRouting) await waitForRouting();
+      // Settings may have changed while decoding; re-check before any side effects.
+      if (signal?.aborted || this.disposed || !this.hasLiveRoute(sound.outputTarget)) return false;
+      const routes = this.contextsForTarget(sound.outputTarget);
+      outputs = routes.map(({ context }) => context);
       await Promise.all(outputs.map((context) => this.retainOutput(context)));
       if (waitForRouting) await waitForRouting();
       if (signal?.aborted || this.disposed || !this.hasLiveRoute(sound.outputTarget)) return false;
@@ -289,6 +295,8 @@ export class AudioEngine {
       if (this.settings.hotkeysEnabled) this.hotkeyPreloader.played(sound);
       return id;
     } finally {
+      signal?.removeEventListener("abort", release);
+      if (!signal?.aborted) release();
       if (!started) outputs.forEach((context) => this.releaseOutput(context));
     }
   }
@@ -450,6 +458,7 @@ export class AudioEngine {
     const generation = this.previewGeneration;
     const buffer = await this.preload(sound);
     if (generation !== this.previewGeneration || this.disposed) return;
+    this.cache.retain(buffer);
     let started = false;
     try {
       await this.retainOutput(this.monitorContext);
@@ -457,6 +466,7 @@ export class AudioEngine {
       this.startPreview(sound, buffer, fromSec, rate);
       started = true;
     } finally {
+      this.cache.release(buffer);
       if (!started) this.releaseOutput(this.monitorContext);
     }
   }

@@ -4,7 +4,7 @@ const MIB = 1024 * 1024;
 export const LONG_CLIP_IDLE_MS = 10 * 60 * 1000;
 
 /**
- * A sixteenth of the machine's memory. Decoded clips are 48 kHz float PCM, about 22 MiB per stereo
+ * A sixteenth of the machine's memory. At 48 kHz, decoded float PCM takes about 22 MiB per stereo
  * minute, so 8 GB keeps roughly 23 minutes ready to play and 16 GB keeps 46. Chromium reports
  * memory in GiB, rounded to a power of two.
  */
@@ -104,7 +104,7 @@ export class DecodedAudioCache {
     }
   }
 
-  /** Keep a buffer cached while a source plays it. Balance with release(). */
+  /** Keep a buffer cached while a source starts or plays it. Balance with release(). */
   retain(buffer: AudioBuffer) {
     this.playing.set(buffer, (this.playing.get(buffer) ?? 0) + 1);
   }
@@ -116,12 +116,24 @@ export class DecodedAudioCache {
       return;
     }
     this.playing.delete(buffer);
-    this.used([...this.entries.values()].find((entry) => entry.buffer === buffer));
+    // The long clip's idle period starts now. A preload during playback shouldn't
+    // take its replay slot or inherit its ten-minute timer.
+    for (const [path, entry] of this.entries) {
+      if (entry.buffer !== buffer) continue;
+      if (this.isLong(entry)) {
+        this.entries.delete(path);
+        this.entries.set(path, entry);
+      }
+      this.used(entry);
+      return;
+    }
+    this.trim();
   }
 
   clear() {
     this.entries.clear();
     this.loads.clear();
+    this.playing.clear();
     clearTimeout(this.longClipTimer);
   }
 
@@ -148,9 +160,9 @@ export class DecodedAudioCache {
     return entry.bytes > this.budgetBytes;
   }
 
-  private used(entry?: CacheEntry) {
+  private used(entry: CacheEntry) {
     this.trim();
-    if (!entry || !this.isLong(entry)) return;
+    if (!this.isLong(entry)) return;
     clearTimeout(this.longClipTimer);
     this.longClipTimer = setTimeout(() => this.trim(false), LONG_CLIP_IDLE_MS);
   }
