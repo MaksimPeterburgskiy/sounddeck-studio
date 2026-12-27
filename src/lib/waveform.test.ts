@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { fitPeaks, makeWaveform } from "./waveform";
 
 function audioBuffer(data: Float32Array): AudioBuffer {
@@ -27,10 +27,30 @@ describe("makeWaveform", () => {
   });
 
   it("handles data shorter than the bucket count", () => {
-    const peaks = makeWaveform(audioBuffer(new Float32Array([0.25, 0.5])), 5);
+    const buffer = audioBuffer(new Float32Array([0.0625, 0.125]));
+    const peaks = [0.6, Math.sqrt(0.125) * 2.4, 0, 0, 0];
 
-    expect(peaks).toHaveLength(5);
-    expect(peaks.slice(2)).toEqual([0, 0, 0]);
+    expect(makeWaveform(buffer, 5)).toEqual(peaks);
+    expect(makeWaveform(buffer, 5)).toEqual(peaks);
+  });
+
+  it("preserves the full-block peaks when there are leftover samples", () => {
+    const buffer = audioBuffer(new Float32Array([0, -0.125, 0.25, 0.25, 0, 0, 1]));
+    const peaks = [0.6, 1, 0];
+
+    expect(makeWaveform(buffer, 3)).toEqual(peaks);
+    expect(makeWaveform(buffer, 3)).toEqual(peaks);
+  });
+
+  it("reads channel zero once per bucket count and protects cached peaks from callers", () => {
+    const buffer = audioBuffer(new Float32Array([0.0625, 0.0625, 0.125, 0.125]));
+    const getChannelData = vi.spyOn(buffer, "getChannelData");
+    const peaks = makeWaveform(buffer, 2);
+    peaks[0] = 0;
+
+    expect(makeWaveform(buffer, 4)).toEqual([0.6, 0.6, Math.sqrt(0.125) * 2.4, Math.sqrt(0.125) * 2.4]);
+    expect(makeWaveform(buffer, 2)).toEqual([0.6, Math.sqrt(0.125) * 2.4]);
+    expect(getChannelData.mock.calls).toEqual([[0], [0]]);
   });
 });
 

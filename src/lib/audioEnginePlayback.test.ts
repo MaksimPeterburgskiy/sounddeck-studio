@@ -3,10 +3,11 @@ import { AudioEngine } from "./audioEngine";
 import { normalizeSoundEffects } from "./model";
 import { beginAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./controlReadiness";
 import { createSoundPlayQueue } from "./soundPlayQueue";
-import { FakeAudioContext, FakeOfflineAudioContext, deferred, makeAudioSettings, makeSound, voiceGains, waitForMockCalls } from "./testing/webAudioFakes";
+import { FakeAudioBuffer, FakeAudioContext, FakeOfflineAudioContext, deferred, makeAudioSettings, makeSound, voiceGains, waitForMockCalls } from "./testing/webAudioFakes";
 import { getDefaultSoundEffects } from "./model";
 import { PressTracker } from "./pressTracker";
 import { SoundTriggers } from "./soundTriggers";
+import { makeWaveform } from "./waveform";
 
 const playbackSettings = makeAudioSettings({
   micPassthrough: false,
@@ -1293,6 +1294,26 @@ describe("AudioEngine lifecycle and cache", () => {
     engine.invalidate("shared.wav");
     await engine.play(makeSound({ id: "a", mediaPath: "shared.wav" }));
     expect(decodeContext().decodeAudioData).toHaveBeenCalledTimes(2);
+
+    await engine.dispose();
+  });
+
+  it.each(["cut.wav", "original.wav"])("computes fresh waveform peaks when a slot uses decoded media at %s", async (mediaPath) => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const sound = makeSound({ mediaPath: "original.wav" });
+    const original = await engine.preload(sound);
+    const replacement = new FakeAudioBuffer(1, 120);
+    replacement.getChannelData(0).fill(1);
+    decodeContext().decodeAudioData.mockResolvedValueOnce(replacement as unknown as AudioBuffer);
+
+    expect(makeWaveform(original, 120)).toEqual(Array(120).fill(0));
+
+    // A cut gets a new path. Reusing a path requires invalidating its decode first.
+    if (mediaPath === sound.mediaPath) engine.invalidate(sound.mediaPath);
+    const decoded = await engine.preload({ ...sound, mediaPath });
+
+    expect(makeWaveform(decoded, 120)).toEqual(Array(120).fill(1));
+    expect(makeWaveform(original, 120)).toEqual(Array(120).fill(0));
 
     await engine.dispose();
   });
