@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { analyzeImport } from "./importAnalysis";
+import { analyzeImport, type ApplyAnalysis } from "./importAnalysis";
 import { createAudioControlQueue } from "./audioControlQueue";
 import { createLibraryPersistence, soundEditMode } from "./libraryPersistence";
 import { getDefaultSoundEffects, makeBoard, normalizeLibrary } from "./model";
@@ -168,6 +168,29 @@ describe("library persistence", () => {
     persistence.changed("import");
     await vi.advanceTimersByTimeAsync(2000);
     expect(save).toHaveBeenCalledExactlyOnceWith(current());
+  });
+
+  it("saves ready waveforms while another import is stalled and merges its late result", async () => {
+    vi.useFakeTimers();
+    const { persistence, save, current, replace } = setup();
+    const sounds = ["short", "long"].map(id => makeSound({ id, mediaPath: id + ".wav", duration: undefined }));
+    current().boards[0].sounds = sounds;
+    persistence.changed("import");
+    const slow = deferred<AudioBuffer>();
+    const buffer = { duration: 5, getChannelData: () => new Float32Array(48) } as unknown as AudioBuffer;
+    const commit = (apply: ApplyAnalysis) => {
+      replace(apply(current()));
+      void persistence.flush();
+    };
+    const analysis = analyzeImport(sounds, async sound => sound.id === "long" ? slow.promise : buffer, commit);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(save).toHaveBeenCalledOnce();
+    expect(save.mock.calls[0][0].boards[0].sounds.map(sound => sound.duration)).toEqual([5, undefined]);
+    slow.resolve(buffer);
+    commit(await analysis);
+    await vi.runAllTimersAsync();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(current().boards[0].sounds.map(sound => sound.duration)).toEqual([5, 5]);
   });
 
   it("flushes an acknowledged command on quit before its background timer", async () => {

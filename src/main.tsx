@@ -45,7 +45,7 @@ import {
   Zap
 } from "lucide-react";
 import { NOISE_SUPPRESSION_LIMIT_STOPS, NOISE_SUPPRESSION_MODELS, NOISE_SUPPRESSION_UNLIMITED_DB, formatNoiseSuppressionLimit, noiseSuppressionSummary } from "./lib/noiseSuppressionModels";
-import { analyzeImport } from "./lib/importAnalysis";
+import { analyzeImport, type ApplyAnalysis } from "./lib/importAnalysis";
 import { createLibraryPersistence, soundEditMode, type LibraryEdit } from "./lib/libraryPersistence";
 import { createAudioControlQueue } from "./lib/audioControlQueue";
 import { AudioEngine, disabledMicrophoneProcessingStatus } from "./lib/audioEngine";
@@ -851,12 +851,12 @@ function App() {
       boards: current.boards.map((board) => board.id === activeBoard.id ? { ...board, sounds: [...board.sounds, ...imported], updatedAt: now() } : board)
     }), "import");
     const engine = engineRef.current;
-    if (engine) void analyzeImport(imported, (sound) => engine.preload(sound)).then((apply) => {
-      // The pads are already visible. Commit the batch when analysis finishes,
-      // without waiting for another render of the entire board.
+    if (!engine) return;
+    const commit = (apply: ApplyAnalysis) => {
       updateLibrary(apply, "import");
       void persistence.flush();
-    });
+    };
+    void analyzeImport(imported, (sound) => engine.preload(sound), commit).then(commit);
   }
 
   async function importFiles(files: File[]) {
