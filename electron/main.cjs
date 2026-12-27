@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Tray, nativeImage, ipcMain, dialog, shell, systemPreferences } = require("electron");
+const { app, BrowserWindow, Menu, Tray, nativeImage, ipcMain, dialog, shell, systemPreferences, powerMonitor } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs/promises");
 const { renameSync } = require("node:fs");
@@ -23,8 +23,10 @@ const {
 } = require("./nativeTools.cjs");
 const { shouldDetachProcessTree, terminateProcessTree } = require("./processTree.cjs");
 const { ytDlpRuntimeOptions } = require("./ytDlpRuntime.cjs");
+const { createUrlImporter } = require("./urlImport.cjs");
 const { createMacTrayTemplateImage, MAC_TRAY_ICON_FILENAME } = require("./trayIcon.cjs");
 const { createShutdownLifecycle, registerWindowShutdown } = require("./shutdownLifecycle.cjs");
+const { saveSessionAudio } = require("./sessionEndSave.cjs");
 const { createUpdateInstallLifecycle } = require("./updateInstallLifecycle.cjs");
 const { createDirectMic } = require("./directMic.cjs");
 const { createWindowsAudio } = require("./windowsAudio.cjs");
@@ -37,7 +39,9 @@ const {
   allowedAudioExtensions,
   safeAudioExtension,
   isHttpUrl,
-  isInsideMediaRoot
+  isInsideMediaRoot,
+  readFileRange,
+  toArrayBuffer
 } = require("./mediaFiles.cjs");
 const {
   rendererPolicy,
@@ -154,6 +158,7 @@ function resetControlRenderer(restoreMic = false) {
   corsairPressTracker.setSuspended(false);
   controlRendererReady = false;
   controlRendererToken = null;
+  pendingSessionAudio = undefined;
   controlRenderer.cancelPending();
   externalControl.setDocument(null);
   cableCaptureDemandSupervisor.setEndpoint(null);
@@ -185,6 +190,7 @@ const externalControl = createExternalControlBridge({
 
 const boardArchive = createBoardArchive({ root: appRoot(), mediaRoot: mediaRoot(), libraryFile: libraryFile() });
 let micRestoration;
+let quittingDocument;
 const shutdownLifecycle = createShutdownLifecycle({
   onShutdown: (reason) => {
     isQuitting = true;
@@ -192,6 +198,8 @@ const shutdownLifecycle = createShutdownLifecycle({
     // An intentional exit releases the original mic, including during a
     // call. Updates, crashes and renderer reloads must preserve the latch.
     const restore = !allowWindowCloseForUpdate && (reason === "quit" || reason === "session-end");
+    // The current document can still flush its last edit during beforeunload.
+    quittingDocument = controlRendererToken;
     micRestoration = resetControlRenderer(restore);
     hotkeyEngine.stop();
     corsairPressTracker.releaseAll();
@@ -573,7 +581,7 @@ async function fileExists(filePath) {
   }
 }
 
-async function importMediaPaths(filePaths) {
+async function importMediaPaths(filePaths, storeFile = fs.copyFile) {
   await ensureLibrary();
   const allowed = allowedAudioExtensions();
   const imported = [];
@@ -590,7 +598,7 @@ async function importMediaPaths(filePaths) {
       const baseName = sanitizeName(path.basename(sourcePath, ext));
       const storedName = `${id}${ext}`;
       const dest = path.join(mediaRoot(), storedName);
-      await fs.copyFile(sourcePath, dest);
+      await storeFile(sourcePath, dest);
       imported.push({
         ok: true,
         id,
@@ -609,7 +617,7 @@ async function importMediaPaths(filePaths) {
   return imported;
 }
 
-function runYtDlp(args, cwd) {
+function ytDlpCandidates(args) {
   const runtime = ytDlpRuntimeOptions(process.execPath);
   const ytDlpArgs = [...runtime.args, ...args];
   const bundledCandidates = bundledYtDlpCandidates().map((command) => ({ command, args: ytDlpArgs }));
@@ -625,112 +633,28 @@ function runYtDlp(args, cwd) {
         { command: "python3", args: ["-m", "yt_dlp", ...ytDlpArgs] },
         { command: "python", args: ["-m", "yt_dlp", ...ytDlpArgs] }
       ];
-  const candidates = app.isPackaged
-    ? bundledCandidates
-    : [...bundledCandidates, ...developmentCandidates];
-
-  return new Promise((resolve, reject) => {
-    let index = 0;
-    const failures = [];
-
-    const tryNext = () => {
-      if (shutdownLifecycle.isShuttingDown()) {
-        reject(new Error("Download cancelled because SoundDeck Studio is shutting down."));
-        return;
-      }
-      const candidate = candidates[index++];
-      if (!candidate) {
-        const guidance = app.isPackaged
-          ? "Reinstall SoundDeck Studio and try again."
-          : "Set SOUNDDECK_YT_DLP_PATH or make sure yt-dlp is on PATH, then try again.";
-        reject(new Error(`yt-dlp could not be started. ${guidance} Tried: ${failures.join("; ")}`));
-        return;
-      }
-
-      let child;
-      try {
-        child = spawn(candidate.command, candidate.args, {
-          cwd,
-          env: runtime.env,
-          windowsHide: true,
-          shell: false,
-          detached: shouldDetachProcessTree()
-        });
-      } catch (error) {
-        failures.push(`${candidate.command}: ${error?.message || error}`);
-        tryNext();
-        return;
-      }
-      let stdout = "";
-      let stderr = "";
-      let candidateFinished = false;
-
-      child.stdout?.on("data", (chunk) => {
-        stdout += chunk.toString();
-      });
-      child.stderr?.on("data", (chunk) => {
-        stderr += chunk.toString();
-      });
-      child.on("error", (error) => {
-        if (candidateFinished) return;
-        candidateFinished = true;
-        if (shutdownLifecycle.isShuttingDown()) {
-          reject(new Error("Download cancelled because SoundDeck Studio is shutting down."));
-          return;
-        }
-        failures.push(`${candidate.command}: ${error.message}`);
-        if (["ENOENT", "ENOTDIR", "EACCES"].includes(error.code)) {
-          tryNext();
-        } else {
-          reject(new Error(`${candidate.command} could not be started: ${error.message}`));
-        }
-      });
-      child.on("close", (code) => {
-        if (candidateFinished) return;
-        candidateFinished = true;
-        if (shutdownLifecycle.isShuttingDown()) {
-          reject(new Error("Download cancelled because SoundDeck Studio is shutting down."));
-          return;
-        }
-        if (code === 0) resolve({ stdout, stderr });
-        else {
-          const output = (stderr || stdout).trim();
-          const reason = output || `exited with code ${code}`;
-          failures.push(`${candidate.command}: ${reason}`);
-          if (code === -4058 || /No module named yt_dlp|unsupported version of Python/i.test(output)) tryNext();
-          else reject(new Error(`${candidate.command} ${reason}`));
-        }
-      });
-      shutdownLifecycle.trackChild(child, { terminate: terminateProcessTree });
-    };
-
-    tryNext();
-  });
+  return (app.isPackaged ? bundledCandidates : [...bundledCandidates, ...developmentCandidates])
+    .map((candidate) => ({ ...candidate, env: runtime.env }));
 }
 
-async function listFilesRecursive(root) {
-  const entries = await fs.readdir(root, { withFileTypes: true });
-  const files = [];
-  for (const entry of entries) {
-    const fullPath = path.join(root, entry.name);
-    if (entry.isDirectory()) files.push(...await listFilesRecursive(fullPath));
-    else if (entry.isFile()) files.push(fullPath);
-  }
-  return files;
-}
-
-async function removeTempDir(tempDir) {
-  try {
-    await fs.rm(tempDir, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 200
-    });
-  } catch (error) {
-    console.warn(`Could not remove temporary download folder ${tempDir}:`, error);
-  }
-}
+const urlImporter = createUrlImporter({
+  fs,
+  spawn,
+  tmpdir: () => os.tmpdir(),
+  mediaRoot,
+  candidates: ytDlpCandidates,
+  startFailureGuidance: app.isPackaged
+    ? "Reinstall SoundDeck Studio and try again."
+    : "Set SOUNDDECK_YT_DLP_PATH or make sure yt-dlp is on PATH, then try again.",
+  detached: shouldDetachProcessTree(),
+  terminate: terminateProcessTree,
+  trackChild: (child) => shutdownLifecycle.trackChild(child, { terminate: terminateProcessTree }),
+  isShuttingDown: () => shutdownLifecycle.isShuttingDown(),
+  prepare: ensureLibrary,
+  importFiles: importMediaPaths,
+  isAudioFile: (filePath) => allowedAudioExtensions().has(path.extname(filePath).toLowerCase()),
+  isUrl: isHttpUrl
+});
 
 function canReachUrl(url, timeoutMs = 350) {
   return new Promise((resolve) => {
@@ -905,7 +829,11 @@ async function createWindow() {
   mainWindow = window;
   resetControlRenderer();
   const clearControlRendererState = () => {
-    if (mainWindow === window) resetControlRenderer();
+    if (mainWindow === window) {
+      quittingDocument = undefined;
+      if (controlRendererToken) startupSnapshot = undefined;
+      resetControlRenderer();
+    }
   };
   window.webContents.on("did-start-navigation", (details) => {
     if (details.isMainFrame && !details.isSameDocument) clearControlRendererState();
@@ -937,9 +865,17 @@ async function createWindow() {
   }
 
   // Electron skips app-level quit events during Windows shutdown and logout.
-  // session-end is irreversible, so cleanup here without delaying the OS query.
+  // Ask early, while Windows is still querying applications. A session end
+  // cannot be delayed, and a normal close may only hide the window.
+  const flushSession = () => {
+    requestLibraryFlush();
+    if (saveSessionAudio(libraryFile(), pendingSessionAudio, lastLibrarySave)) pendingSessionAudio = undefined;
+  };
+  window.on("query-session-end", flushSession);
+  window.on("session-end", flushSession);
   registerWindowShutdown(window, shutdownLifecycle);
   window.on("close", (event) => {
+    requestLibraryFlush();
     if (isQuitting || allowWindowCloseForUpdate) return;
     event.preventDefault();
     window.hide();
@@ -1161,7 +1097,8 @@ function setupAutoUpdates() {
 app.whenReady().then(async () => {
   await createWindow();
   if (shutdownLifecycle.isShuttingDown() || !mainWindow) return;
-  void externalControl.start(() => librarySaveQueue.load());
+  powerMonitor.on("suspend", requestLibraryFlush);
+  void externalControl.start(() => librarySaveQueue.load(startupSnapshot));
   app.on("activate", () => {
     if (shutdownLifecycle.isShuttingDown()) return;
     if (mainWindow) {
@@ -1172,63 +1109,109 @@ app.whenReady().then(async () => {
   });
   createTray();
   if (shutdownLifecycle.isShuttingDown()) return;
+  void urlImporter.reclaimAbandoned();
   corsair.start();
   void boardArchive.removeLeftovers();
   setupAutoUpdates();
 });
 
-let restoringMic = false;
+let finishingCleanup = false;
 app.on("before-quit", (event) => {
-  if (restoringMic) {
+  if (finishingCleanup) {
     event.preventDefault();
     return;
   }
   if (shutdownLifecycle.isShuttingDown()) return;
+  requestLibraryFlush();
   shutdownLifecycle.beginShutdown("quit");
+  const cleanup = [];
   // Let any pending setup finish and release the resulting microphone
   // before Electron closes the worker pipe.
-  if (!micRestoration) return;
+  if (micRestoration) {
+    cleanup.push(micRestoration.then(restored => {
+      if (!restored) console.warn("Microphone restoration could not be confirmed on quit.");
+    }).catch(error => console.error("Microphone restoration failed", error)));
+  }
+  // Stopped URL imports still have partial files to remove. Don't hold up an
+  // update install for that; the next launch reclaims them.
+  const imports = allowWindowCloseForUpdate ? null : urlImporter.drain();
+  if (imports) cleanup.push(imports);
+  if (!cleanup.length) return;
   event.preventDefault();
-  restoringMic = true;
-  void micRestoration.then(restored => {
-    if (!restored) console.warn("Microphone restoration could not be confirmed on quit.");
-  }).catch(error => console.error("Microphone restoration failed", error)).finally(() => {
-    restoringMic = false;
+  finishingCleanup = true;
+  void Promise.all(cleanup).finally(() => {
+    finishingCleanup = false;
     app.quit();
   });
 });
 
-app.on("will-quit", () => {
+app.on("will-quit", (event) => {
   shutdownLifecycle.beginShutdown();
+  // All windows have now unloaded. The last queued save covers earlier writes.
+  if (lastLibrarySave) {
+    event.preventDefault();
+    void lastLibrarySave.promise.catch(error => console.error("Library save failed on quit", error)).finally(() => app.quit());
+  }
 });
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 
-// One disk queue coalesces cumulative saves and keeps reads behind accepted
-// writes. Cache publication retains the ownership captured at IPC receipt.
+function requestLibraryFlush() {
+  sendToMainWindow("library:flush");
+}
+
+let startupSnapshot = {};
+let lastLibrarySave;
+let pendingSessionAudio;
+const writeLibrary = createAtomicLibrarySave(libraryFile(), { fileSystem: fs, replace: renameSync });
+
+// Both startup readers enter the disk queue. They can reuse a parse only
+// within the same save barrier and while the file on disk is unchanged.
 const librarySaveQueue = createLibrarySaveQueue({
-  load: async () => {
+  load: async (snapshot) => {
     await ensureLibrary();
-    return readJson(libraryFile());
+    const file = libraryFile();
+    if (!snapshot) return readJson(file);
+    const { dev, ino, size, mtimeNs, ctimeNs } = await fs.stat(file, { bigint: true });
+    const revision = `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+    if (snapshot.revision !== revision) {
+      snapshot.library = await readJson(file);
+      snapshot.revision = revision;
+    }
+    return snapshot.library;
   },
-  save: createAtomicLibrarySave(libraryFile(), { fileSystem: fs, replace: renameSync })
+  save: async (library, signal) => {
+    try {
+      return await writeLibrary(library, signal);
+    } catch (error) {
+      // On quit the renderer can disappear before it can retry. Give only
+      // the latest snapshot one more attempt within the same queue timeout.
+      if (!isQuitting || signal.aborted || lastLibrarySave?.library !== library) throw error;
+      return writeLibrary(library, signal);
+    }
+  }
 });
 
 handleTrustedIpc("library:load", (_event, token) => {
   const owner = token && externalControl.beginUpdate(token);
   if (!owner) throw new Error("Obsolete library document");
-  return librarySaveQueue.load().then((library) => {
+  return librarySaveQueue.load(startupSnapshot).then((library) => {
+    startupSnapshot = undefined;
     externalControl.updateLibrary(library, owner);
     return library;
   });
 });
 handleTrustedIpc("library:save", (_event, library, token) => {
   const owner = token && externalControl.beginUpdate(token);
-  if (!owner) return { ok: false };
-  externalControl.updateLibrary(library, owner);
-  return librarySaveQueue.save(library);
+  if (!owner && (!token || token !== quittingDocument)) return { ok: false };
+  if (owner) externalControl.updateLibrary(library, owner);
+  startupSnapshot = undefined;
+  pendingSessionAudio = undefined;
+  const saving = librarySaveQueue.save(library);
+  lastLibrarySave = { promise: saving, library };
+  return saving.finally(() => { if (lastLibrarySave?.promise === saving) lastLibrarySave = undefined; });
 });
 
 handleTrustedIpc("library:reveal", async () => {
@@ -1288,44 +1271,9 @@ handleTrustedIpc("media:import", async (_event, filePaths) => {
   return importMediaPaths(Array.isArray(filePaths) ? filePaths : []);
 });
 
-handleTrustedIpc("media:download", async (_event, urls) => {
-  await ensureLibrary();
-  const requestedUrls = Array.isArray(urls) ? urls.map((url) => String(url).trim()).filter(Boolean) : [];
-  const allowed = allowedAudioExtensions();
-  const results = [];
-  for (const url of requestedUrls) {
-    if (!isHttpUrl(url)) {
-      results.push({ ok: false, sourceUrl: url, sourcePath: url, reason: "Enter an HTTP or HTTPS URL." });
-      continue;
-    }
+handleTrustedIpc("media:download", (_event, urls, jobId) => urlImporter.download(urls, jobId));
 
-    let tempDir = "";
-    try {
-      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "sounddeck-ytdlp-"));
-      await runYtDlp([
-        "--no-playlist",
-        "--format",
-        "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-        "--output",
-        "%(title).180B.%(ext)s",
-        url
-      ], tempDir);
-      const downloaded = (await listFilesRecursive(tempDir))
-        .filter((filePath) => allowed.has(path.extname(filePath).toLowerCase()));
-      if (!downloaded.length) {
-        results.push({ ok: false, sourceUrl: url, sourcePath: url, reason: "No supported audio found at this URL." });
-        continue;
-      }
-      const imported = await importMediaPaths(downloaded);
-      results.push(...imported.map((result) => ({ ...result, sourceUrl: url })));
-    } catch (error) {
-      results.push({ ok: false, sourceUrl: url, sourcePath: url, reason: error?.message || "Download failed." });
-    } finally {
-      if (tempDir) await removeTempDir(tempDir);
-    }
-  }
-  return results;
-});
+handleTrustedIpc("media:cancelDownload", (_event, jobId) => urlImporter.cancel(jobId));
 
 handleTrustedIpc("media:delete", async (_event, mediaPath) => {
   const resolved = path.resolve(String(mediaPath || ""));
@@ -1345,8 +1293,15 @@ handleTrustedIpc("media:read", async (_event, mediaPath) => {
   if (!isInsideMediaRoot(mediaRoot(), resolved)) {
     throw new Error("outside-media-root");
   }
-  const data = await fs.readFile(resolved);
-  return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+  return toArrayBuffer(await fs.readFile(resolved));
+});
+
+handleTrustedIpc("media:readRange", async (_event, mediaPath, start, end) => {
+  const resolved = path.resolve(String(mediaPath || ""));
+  if (!isInsideMediaRoot(mediaRoot(), resolved)) {
+    throw new Error("outside-media-root");
+  }
+  return readFileRange(resolved, start, end);
 });
 
 handleTrustedIpc("audio:getNoiseSuppressionAssets", async (_event, modelId) => {
@@ -1511,6 +1466,12 @@ handleTrustedIpc("control:ready", (_event, token) => {
   if (!controlRendererToken || token !== controlRendererToken) return { ok: false };
   controlRendererReady = true;
   return { ok: true };
+});
+handleTrustedIpc("control:audio", (_event, settings, token) => {
+  const owner = token && externalControl.beginUpdate(token);
+  const ok = Boolean(owner && externalControl.updateAudio(settings, owner));
+  if (ok && process.platform === "win32") pendingSessionAudio = settings;
+  return { ok };
 });
 handleTrustedIpc("control:state", (_event, state, token) => {
   const owner = token && externalControl.beginUpdate(token);

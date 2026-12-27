@@ -4,7 +4,7 @@
 // "A+S+D") because matching happens in a low-level keyboard hook, not
 // globalShortcut. The same token names are understood by electron/hotkeys.cjs.
 
-import type { AppCapabilities, HotkeyResult } from "../types";
+import type { AppCapabilities, HotkeyBinding, HotkeyResult, SoundLibrary } from "../types";
 
 export const MODIFIER_TOKENS = ["Ctrl", "Alt", "Shift", "Meta"];
 
@@ -128,6 +128,43 @@ export function normalizeAccelerator(value: string): string {
   if (GKEY_PATTERN.test(trimmed)) return trimmed.toUpperCase();
   const tokens = trimmed.split("+").map((token) => token.trim()).filter(Boolean).map(normalizeToken);
   return orderTokens(tokens).join("+");
+}
+
+export function getHotkeyBindings({ settings, boards, activeBoardId }: SoundLibrary): HotkeyBinding[] {
+  const bindings: HotkeyBinding[] = [];
+  if (settings.toggleHotkeysHotkey) bindings.push({ type: "toggle-hotkeys", accelerator: normalizeAccelerator(settings.toggleHotkeysHotkey) });
+  // The toggle stays registered so it can turn hotkeys back on.
+  if (!settings.hotkeysEnabled) return bindings;
+  if (settings.stopAllHotkey) bindings.push({ type: "stop-all", accelerator: normalizeAccelerator(settings.stopAllHotkey) });
+  if (settings.cycleBoardsHotkey) bindings.push({ type: "cycle-board", accelerator: normalizeAccelerator(settings.cycleBoardsHotkey) });
+  for (const board of boards) {
+    if (board.switchHotkey) bindings.push({ type: "board", boardId: board.id, accelerator: normalizeAccelerator(board.switchHotkey) });
+  }
+  const active = boards.find((board) => board.id === activeBoardId) || boards[0];
+  for (const sound of active?.sounds || []) {
+    if (sound.hotkey) bindings.push({ type: "sound", boardId: active.id, soundId: sound.id, accelerator: normalizeAccelerator(sound.hotkey) });
+  }
+  return bindings;
+}
+
+// Order matters: the first occurrence of a duplicate accelerator wins.
+export function sameHotkeyBindings(a: HotkeyBinding[], b: HotkeyBinding[]) {
+  return a.length === b.length && a.every((binding, i) =>
+    binding.type === b[i].type && binding.accelerator === b[i].accelerator &&
+    binding.boardId === b[i].boardId && binding.soundId === b[i].soundId
+  );
+}
+
+export function shouldRetryHotkeys(results: HotkeyResult[], capabilities?: AppCapabilities["hotkeys"]) {
+  // A failed hook can still register single keys through the tap-only fallback.
+  // Retry those too so granting permission restores key releases for held sounds.
+  const hookFailed = capabilities?.advancedHookAvailable && !!capabilities.lastFailureReason;
+  return results.some(({ accelerator, ok, reason }) =>
+    reason === "global-shortcut-registration-failed" ||
+    reason === "macos-input-monitoring-permission" ||
+    reason === "hotkey-engine-start-failed" ||
+    (hookFailed && !GKEY_PATTERN.test(accelerator) && (ok || reason === "global-shortcut-unavailable"))
+  );
 }
 
 export function hotkeyFallsBackToTap(value: string, results: HotkeyResult[], capabilities?: AppCapabilities["hotkeys"]): boolean {

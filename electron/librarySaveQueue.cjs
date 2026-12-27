@@ -32,7 +32,7 @@ function createAtomicLibrarySave(file, { fileSystem = fs, replace = renameSync, 
     try {
       await fileSystem.mkdir(path.dirname(file), { recursive: true });
       signal.throwIfAborted();
-      await fileSystem.writeFile(temporary, JSON.stringify(library, null, 2), { flag: "wx", signal });
+      await writeLibrarySnapshot(fileSystem, temporary, library, signal);
       await replaceFile(temporary, file, { replace, platform, signal });
       return { ok: true };
     } finally {
@@ -40,6 +40,12 @@ function createAtomicLibrarySave(file, { fileSystem = fs, replace = renameSync, 
       void fileSystem.unlink(temporary).catch(() => {});
     }
   };
+}
+
+// Encode only the snapshot that made it through coalescing, after the
+// asynchronous directory creation and cancellation check.
+function writeLibrarySnapshot(fileSystem, temporary, library, signal) {
+  return fileSystem.writeFile(temporary, JSON.stringify(library), { flag: "wx", signal });
 }
 
 function createLibrarySaveQueue({ load, save, timeoutMs = 60000 }) {
@@ -53,10 +59,10 @@ function createLibrarySaveQueue({ load, save, timeoutMs = 60000 }) {
   }
 
   return {
-    load() {
+    load(snapshot) {
       // A read is a barrier: later saves must not replace snapshots ahead of it.
       pendingSave = undefined;
-      return enqueue(load);
+      return enqueue(() => load(snapshot));
     },
     save(library) {
       if (pendingSave) {

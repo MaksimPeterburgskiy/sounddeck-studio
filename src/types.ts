@@ -295,6 +295,7 @@ export interface MediaImportResult {
   mime?: string;
   size?: number;
   reason?: string;
+  canceled?: boolean;
 }
 
 export interface MediaCropResult {
@@ -389,13 +390,16 @@ declare global {
   interface Window {
     sounddeck: {
       loadLibrary: () => Promise<SoundLibrary>;
+      onLibraryFlush: (callback: () => void) => () => void;
       saveLibrary: (library: SoundLibrary) => Promise<{ ok: boolean }>;
       exportBoard: (board: SoundBoard) => Promise<{ ok: boolean; canceled?: boolean; reason?: string; filePath?: string; missing?: number }>;
       importBoard: () => Promise<{ ok: boolean; canceled?: boolean; reason?: string; board?: SoundBoard; missing?: number }>;
       revealLibrary: () => Promise<{ ok: boolean }>;
       importMedia: (paths: string[]) => Promise<MediaImportResult[]>;
-      downloadMedia: (urls: string[]) => Promise<MediaImportResult[]>;
+      downloadMedia: (urls: string[], jobId?: string) => Promise<MediaImportResult[]>;
+      cancelDownload: (jobId: string) => Promise<{ ok: boolean }>;
       readMedia: (mediaPath: string) => Promise<ArrayBuffer>;
+      readMediaRange: (mediaPath: string, start: number, end: number) => Promise<ArrayBuffer>;
       onCableCaptureDemand: (outputLabel: string, callback: (demand: boolean | null) => void) => () => void;
       getWindowsAudio: () => Promise<WindowsAudioState>;
       changeWindowsAudio: (action: WindowsAudioAction, endpointId?: string) => Promise<WindowsAudioResult>;
@@ -432,6 +436,7 @@ declare global {
       getStreamDeckStatus: () => Promise<StreamDeckStatus>;
       setControlSettings: (patch: ControlSettingsPatch) => Promise<ControlStatus>;
       regenerateControlToken: () => Promise<ControlStatus>;
+      pushControlAudio: (settings: AudioSettings) => Promise<{ ok: boolean }>;
       pushControlState: (state: Pick<ControlLiveState, "playback">) => Promise<{ ok: boolean }>;
       controlReady: () => Promise<{ ok: boolean }>;
       onControlStatus: (callback: (status: ControlStatus) => void) => () => void;
