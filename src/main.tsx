@@ -814,7 +814,7 @@ function App() {
       boards: current.boards.map((board) => board.id === activeBoard.id ? { ...board, sounds: [...board.sounds, ...imported], updatedAt: now() } : board)
     }));
     const engine = engineRef.current;
-    if (engine) void analyzeImport(imported, (sound) => engine.preloadImport(sound, imported.length)).then(updateLibrary);
+    if (engine) void analyzeImport(imported, (sound) => engine.preloadImport(sound, imported.length), updateLibrary).then(updateLibrary);
   }
 
   async function importFiles(files: File[]) {

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AudioEngine } from "./audioEngine";
-import { analyzeImport } from "./importAnalysis";
+import { analyzeImport, type ApplyAnalysis } from "./importAnalysis";
 import { makeBoard } from "./model";
 import { deferred, FakeAudioBuffer, FakeAudioContext, FakeOfflineAudioContext, makeAudioSettings, makeSound, waitForMockCalls } from "./testing/webAudioFakes";
 
@@ -17,8 +17,32 @@ describe("import analysis", () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await engine.dispose();
     vi.unstubAllGlobals();
+  });
+
+  it("publishes completed clips together while another read is stalled, then merges the last result", async () => {
+    vi.useFakeTimers();
+    const sounds = ["one", "two", "slow"].map(id => makeSound({ id, mediaPath: id + ".wav", duration: undefined }));
+    const board = { ...makeBoard(1), sounds };
+    const library = { version: 1, activeBoardId: board.id, boards: [board], settings };
+    const slow = deferred<AudioBuffer>();
+    const buffer = new FakeAudioBuffer(1, 48, 48) as unknown as AudioBuffer;
+    const progress = vi.fn<(apply: ApplyAnalysis) => void>();
+    const analysis = analyzeImport(sounds, async sound => sound.id === "slow" ? slow.promise : buffer, progress);
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(progress).toHaveBeenCalledOnce();
+    const partial = progress.mock.calls[0][0](library);
+    expect(partial.boards[0].sounds.map(sound => sound.duration)).toEqual([1, 1, undefined]);
+    expect(partial.boards[0].sounds[0].waveform).toHaveLength(48);
+    slow.resolve(buffer);
+    const complete = (await analysis)(partial);
+    expect(complete.boards[0].sounds[0]).toBe(partial.boards[0].sounds[0]);
+    expect(complete.boards[0].sounds[2].duration).toBe(1);
+    await vi.runAllTimersAsync();
+    expect(progress).toHaveBeenCalledOnce();
   });
 
   it("shares six decode slots across imports and keeps pad order when one decode fails", async () => {
