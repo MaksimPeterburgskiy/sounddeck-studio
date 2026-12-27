@@ -1151,26 +1151,32 @@ function App() {
   }
 
   async function restoreBoard() {
+    // Switching boards while the import runs must not redirect the replacement.
+    const boardId = activeBoard?.id;
     const result = await window.sounddeck.importBoard();
     if (!result.ok || !result.board) {
       if (!result.canceled) setMessage("Couldn't read the board file");
       return;
     }
-    const imported = normalizeLibrary({ ...library!, boards: [result.board], activeBoardId: result.board.id }).boards[0];
-    let replaced: SoundSlot[] = [];
+    const latest = libraryRef.current!;
+    const imported = normalizeLibrary({ ...latest, boards: [result.board], activeBoardId: result.board.id }).boards[0];
+    const replaced = latest.boards.find((board) => board.id === boardId);
+    if (!replaced) {
+      deleteMediaFiles(imported.sounds);
+      setMessage("The board was deleted before the import finished");
+      return;
+    }
+    replaced.sounds.forEach((sound) => stopSound(sound.id));
     updateLibrary((current) => ({
       ...current,
-      boards: current.boards.map((board) => {
-        if (board.id !== current.activeBoardId) return board;
-        replaced = board.sounds;
-        return { ...imported, id: board.id, createdAt: board.createdAt, updatedAt: now() };
-      })
+      boards: current.boards.map((board) => board.id === boardId ? { ...imported, id: board.id, createdAt: board.createdAt, updatedAt: now() } : board)
     }));
-    replaced.forEach((sound) => stopSound(sound.id));
-    setSelectedSoundId("");
-    setEditingClipId("");
-    deleteMediaFiles(replaced);
-    setMessage(activeBoard?.name === imported.name ? `Restored ${imported.name}` : `Replaced board with ${imported.name}`);
+    if (latest.activeBoardId === boardId) {
+      setSelectedSoundId("");
+      setEditingClipId("");
+    }
+    deleteMediaFiles(replaced.sounds);
+    setMessage(replaced.name === imported.name ? `Restored ${imported.name}` : `Replaced board with ${imported.name}`);
   }
 
   function changeSettings(patch: Partial<SoundLibrary["settings"]>) {
