@@ -1,6 +1,6 @@
 {
   "name": "sounddeck-studio",
-  "version": "0.1.27",
+  "version": "0.1.28",
   "description": "A soundboard for Windows and macOS. Play clips with hotkeys and mix them with your microphone.",
   "main": "electron/main.cjs",
   "type": "module",
