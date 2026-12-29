@@ -24,9 +24,10 @@ function createDirectReports({ app, windows, endpoint, describe, readSettings, u
 
   async function reporting(enabled) {
     if (!destination) return null;
-    if (enabled === undefined) return (await readSettings())?.directReportsV1 === destination;
+    // Consent for the old report did not include effect and mode IDs.
+    if (enabled === undefined) return (await readSettings())?.directReportsV2 === destination;
     if (typeof enabled !== "boolean") throw new Error("Invalid reporting preference");
-    await updateSettings(settings => ({ ...settings, directReportsV1: enabled ? destination : null }));
+    await updateSettings(settings => ({ ...settings, directReportsV1: null, directReportsV2: enabled ? destination : null }));
     return enabled;
   }
 
@@ -51,7 +52,11 @@ function createDirectReports({ app, windows, endpoint, describe, readSettings, u
   }
 
   function capture({ action, result, stdout, id, previous }) {
-    const trials = typeof stdout === "string" && /^[+-]*#([1-6]{1,4})\r?\n$/.exec(stdout)?.[1];
+    // A blocked effects check has no trial digits. A later check can still
+    // follow the +/- progress markers from the Windows Settings prompt.
+    const output = stdout ?? "";
+    if (typeof output !== "string") return;
+    const trials = /^[+-]*$/.test(output) ? "" : /^[+-]*#([1-6]{1,4})\r?\n$/.exec(output)?.[1];
     if (!["Attach", "Repair"].includes(action) || !validTrials(result, trials)) return;
     const facts = { app, windows, action, result, trials, previous };
     if (!makeReport(facts)) return;

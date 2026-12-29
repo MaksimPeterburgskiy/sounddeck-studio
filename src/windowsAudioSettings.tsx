@@ -101,8 +101,8 @@ function SetupReport({ id }: { id: number }) {
         <ChevronDown size={15} />
       </summary>
       <div className="directReportContent">
-        <p>{status !== "local" && "Reports go to SoundDeck’s private GitHub tracker through Cloudflare, which sees your IP address. "}
-          Reports exclude audio, names and serial numbers.</p>
+        <p>{status !== "local" && "Sent reports go to SoundDeck’s private GitHub tracker through Cloudflare, which sees your IP address. "}
+          Reports can include effect and processing mode IDs. They exclude audio, names and serial numbers.</p>
         <pre>{report.text}</pre>
         <div className="settingsRowControl">
           {(status === "ready" || status === "failed") &&
@@ -134,7 +134,7 @@ function ReportPreference() {
   };
   return (
     <SettingsRow title="Automatically report Direct setup failures"
-      description="Sends app, Windows and driver versions, USB model codes, audio format and setup results to SoundDeck’s private GitHub tracker. Cloudflare sees your IP address. Reports exclude audio, names and serial numbers."
+      description="Sends setup results, app, Windows and driver versions, USB model codes, audio format, enhancement settings, and effect and mode IDs to SoundDeck’s private GitHub tracker. Cloudflare sees your IP address. Reports exclude audio, names and serial numbers."
       issue={failed && "Couldn’t save this setting. Try again."}>
       <Switch label="Automatically report Direct setup failures" checked={enabled} disabled={saving} onChange={change} />
     </SettingsRow>

@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker, { ReportInbox } from "../services/direct-reports/worker.mjs";
-import { makeReport } from "../electron/directReportFormat.cjs";
+import { makeReport, maxReportBytes } from "../electron/directReportFormat.cjs";
 
 const sample = makeReport({ app: "0.1.26", windows: 26100, action: "Attach", result: 6,
   trials: "1123", previous: "retained" }, { usb: "ABCD:1001", form: 4, channels: 2, bits: 24, rate: 48000 });
@@ -10,6 +10,7 @@ const base = "https://api.github.com/repos/owner/triage";
 let db, inbox, env, github, alarm;
 beforeEach(() => {
   vi.useFakeTimers();
+  alarm = undefined;
   db = new DatabaseSync(":memory:");
   const storage = {
     sql: { exec: (query, ...args) => db.prepare(query).all(...args) },
@@ -55,7 +56,7 @@ describe("Private Direct report relay", () => {
       { driver: "C:\\Windows" }, { app: "1.2.3-beta.user" }, { trials: "1112" }, { form: {} }, { rate: 100 }]) {
       expect(await post({ ...sample, ...bad })).toBe(400);
     }
-    expect(await post("x".repeat(1025))).toBe(413);
+    expect(await post("x".repeat(maxReportBytes))).toBe(413);
     expect(await post(sample, { "Content-Type": "text/plain" })).toBe(415);
     env.RATE.limit.mockResolvedValueOnce({ success: false });
     expect(await post(sample)).toBe(429);
@@ -63,6 +64,38 @@ describe("Private Direct report relay", () => {
     expect(await post(sample)).toBe(503);
     expect(alarm).toBeUndefined();
     expect(github).not.toHaveBeenCalled();
+  });
+
+  it("accepts old clients and groups blocked setups by effect configuration regardless of key order", async () => {
+    const { effects: unused, ...legacy } = sample;
+    expect(await post({ ...legacy, schema: 1 })).toBe(204);
+    const setup = { ...sample, result: 8, trials: "" };
+    const effects = { endpoint: "on", store: "unset", provider: "device", compositeSFX: ["MultiString",
+      "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"] };
+    expect(await post({ ...setup, effects })).toBe(204);
+    expect(await post({ ...setup, effects: { compositeSFX: effects.compositeSFX, ...effects } })).toBe(204);
+    expect(await post({ ...setup, effects: { ...effects, EFX: ["String"],
+      fallbackModes: ["MultiString", "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}"] } })).toBe(204);
+    expect(await post({ ...setup, result: 7, effects: { ...effects, endpoint: "off" } })).toBe(204);
+    // Deliver the distinct issues, then run the scheduled expiry.
+    for (let i = 0; i < 5; ++i) await deliver();
+    expect(alarm).toBeUndefined();
+    const issues = github.mock.calls.filter(([, init]) => init.method === "POST").map(([, init]) => JSON.parse(init.body));
+    expect(issues).toHaveLength(4);
+    expect(issues.filter(issue => issue.body.includes("Composite SFX (MultiString)"))).toHaveLength(3);
+    expect(issues.some(issue => issue.body.includes("EFX (String) · empty"))).toBe(true);
+    expect(issues.some(issue => issue.body.includes("Software fallback modes (MultiString) · {C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}"))).toBe(true);
+  });
+
+  it("rejects unrecognized effect fields, arbitrary registry values and impossible trial histories", async () => {
+    const effects = { endpoint: "on", store: "unset", provider: "device" };
+    for (const bad of [{ name: "private" }, { provider: "Alice" }, { otherModes: 1 }, { EFX: ["String", "path"] },
+      { MFXModes: ["MultiString", ...Array(9).fill("invalid")] }, { GFX: ["String", "invalid", "invalid"] }]) {
+      expect(await post({ ...sample, effects: { ...effects, ...bad } })).toBe(400);
+    }
+    expect(await post({ ...sample, result: 7 })).toBe(400);
+    expect(await post({ ...sample, trials: "" })).toBe(400);
+    expect(alarm).toBeUndefined();
   });
 
   it("coalesces concurrent failures, sends only the fixed template, then expires the group", async () => {

@@ -1,7 +1,6 @@
 import format from "../../electron/directReportFormat.cjs";
 
 const day = 86_400_000;
-const maxBytes = 1024;
 const reply = status => new Response(null, { status, headers: { "Cache-Control": "no-store" } });
 function configured(env) {
   return env.ENABLED === "true" && env.GITHUB_TOKEN &&
@@ -15,7 +14,7 @@ export default {
     if (!configured(env)) return reply(503);
     if (request.headers.get("Content-Type") !== "application/json" || request.headers.has("Content-Encoding")) return reply(415);
     const size = Number(request.headers.get("Content-Length"));
-    if (!Number.isInteger(size) || size < 1 || size > maxBytes) return reply(413);
+    if (!Number.isInteger(size) || size < 1 || size > format.maxReportBytes) return reply(413);
     const limit = await env.RATE.limit({ key: request.headers.get("CF-Connecting-IP") || "unknown" });
     if (!limit.success) return reply(429);
     const bytes = await request.arrayBuffer();
@@ -48,8 +47,10 @@ export class ReportInbox {
     const now = Date.now();
     // This hash groups compatibility failures, never people. It is generated
     // here so the desktop does not need a device or installation identifier.
-    const group = JSON.stringify([data.app, data.windows, data.result, data.usb, data.driver,
-      data.form, data.channels, data.rate, data.bits, data.trials]);
+    const fields = [data.app, data.windows, data.result, data.usb, data.driver,
+      data.form, data.channels, data.rate, data.bits, data.trials];
+    if (data.effects) fields.push(Object.keys(data.effects).sort().map(key => [key, data.effects[key]]));
+    const group = JSON.stringify(fields);
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(group));
     const signature = this.env.REPORT_REPOSITORY.toLowerCase() + ":" + btoa(String.fromCharCode(...new Uint8Array(digest)));
     // No awaits between checking the limits and reserving this report.

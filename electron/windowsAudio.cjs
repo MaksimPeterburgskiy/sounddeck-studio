@@ -3,6 +3,7 @@ const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { captureEndpoint, renderEndpoint, validConfig, restoreConfig } = require("./directMic.cjs");
 const { createDirectReports } = require("./directReports.cjs");
+const { maxReportBytes } = require("./directReportFormat.cjs");
 
 // Operation names are the entire setup API. No executable, file path, shell
 // command, token, script argument, registry value or user SID comes from IPC.
@@ -57,7 +58,7 @@ function createWindowsAudio({ platform, arch, portable, development = false, exe
   const reports = available && !portable && reportOptions ? createDirectReports({
     ...reportOptions,
     async describe(id) {
-      const { stdout } = await run(executable, ["--describe-input", id], { ...options, timeout: 3000, maxBuffer: 1024 });
+      const { stdout } = await run(executable, ["--describe-input", id], { ...options, timeout: 3000, maxBuffer: maxReportBytes });
       return JSON.parse(stdout);
     }
   }) : null;
