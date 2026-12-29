@@ -181,7 +181,7 @@ int list() {
   const auto boolean = [](bool value) { return value ? "true" : "false"; };
   const auto worker = installed(root) ? root + L"\\SoundDeckHost.exe" : L"";
   std::printf("{\"backend\":\"%s\",\"endpointId\":%s,\"placement\":%s,\"microphones\":%s,\"references\":%s,"
-              "\"worker\":%s,\"cableInstalled\":%s,\"cableReady\":%s,\"otherUser\":%s,\"armed\":%s,"
+              "\"worker\":%s,\"cableInstalled\":%s,\"cableReady\":%s,\"otherUser\":%s,\"armed\":%s,\"otherEffects\":%s,"
               "\"restart\":%s,\"cableRestart\":%s,\"packageRestart\":%s,\"refreshRestart\":%s,\"audioUnavailable\":%s}\n",
               regText(audioKey, L"Backend") == L"windows-vbcable" ? "windows-vbcable" : "windows-apo",
               json(other ? L"" : mic).c_str(),
@@ -190,6 +190,7 @@ int list() {
               json(worker).c_str(), boolean(inputs.present || renders.present),
               boolean(inputs.active == 1 && renders.active > 0), boolean(other),
               boolean(regNumber(direct::stateKey, L"Armed", armed) && armed == 1),
+              json(other || mic.empty() ? L"" : regText(direct::configKey, L"OtherEffects")).c_str(),
               boolean(refresh || packageRestart || cableRestart), boolean(cableRestart), boolean(packageRestart),
               boolean(refresh), boolean(audioUnavailable()));
   return 0;

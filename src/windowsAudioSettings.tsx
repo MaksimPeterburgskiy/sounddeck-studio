@@ -193,7 +193,7 @@ export function DirectMicPicker({ route, refresh, settings }: {
     : active ? "Direct is active" : "Waiting for an app to use the mic";
   const placeholder = state.scanFailed ? "Device list unavailable" : microphones.length ? "Choose a microphone" : "No microphones found";
   const hint = endpointId
-    ? "Quitting or switching mics restores the original input, even if you muted it in SoundDeck."
+    ? "Quitting or switching mics restores your mic audio, even if you muted it in SoundDeck."
     : "Setup needs administrator approval and may interrupt Windows audio.";
   const sendsOff = (!settings.micPassthrough || settings.micVirtualMuted || settings.micVirtualVolume === 0) &&
     (!settings.soundboardToVirtualMic || settings.soundboardVirtualMuted || settings.soundboardVirtualVolume === 0);
@@ -227,6 +227,15 @@ export function DirectMicPicker({ route, refresh, settings }: {
           : "Use the same microphone here and in your call app.")}
       </SettingsNotice>}
       {!setupIssue && <Result route={route} inDevices />}
+      {!route.busy && selected && state.otherEffects === "legacy" &&
+        <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="Direct may bypass your device’s mic effects">
+          To bring the effects back, choose <b>Restore original mic</b> in Settings → Microphone mode.
+        </SettingsNotice>}
+      {!route.busy && selected && state.otherEffects === "shared" &&
+        <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="Other microphone effects detected">
+          If clips cut out or sound distorted, turn off noise suppression in your headset software and call app.
+          Keep Windows audio enhancements on.
+        </SettingsNotice>}
       <div className="directRouteHint">
         {!route.busy && selected && state.placement && <strong>{placements[state.placement]}</strong>}
         {state.placement === "MFX" ? "Raw mode, exclusive mode or disabled audio enhancements can bypass SoundDeck."

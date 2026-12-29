@@ -58,7 +58,15 @@ describe("Windows route ownership and consent", () => {
     expect(run).toHaveBeenCalledWith("host", ["--setup", "Attach", headset.id], expect.objectContaining({ windowsHide: true }));
   });
 
-  it.each([[2, /open this microphone/], [6, /three Direct modes/], [12, /Device Default Effects/]])(
+  it.each(["legacy", "shared"])("only flags %s effects on the selected Direct mic", async (otherEffects) => {
+    const { host, run } = fixture();
+    run.mockResolvedValueOnce(result({ ...state, otherEffects }))
+      .mockResolvedValueOnce(result({ ...state, endpointId: "", otherEffects }));
+    expect((await host.inspect()).otherEffects).toBe(otherEffects);
+    expect((await host.inspect()).otherEffects).toBeUndefined();
+  });
+
+  it.each([[2, /open this microphone/], [6, /available mode/], [12, /Device Default Effects/]])(
     "offers the backup after failed switch %i and keeps the previous mic", async (code, message) => {
       const { host, run, direct, setupExit } = fixture();
       setupExit(code, withHeadset);
