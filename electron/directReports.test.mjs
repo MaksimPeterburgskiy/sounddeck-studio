@@ -18,10 +18,10 @@ function fixture(overrides = {}) {
 }
 
 describe("Direct setup reports", () => {
-  it("requires a terminal search, not success, cancellation, a single probe, arbitrary logs or backup setup", () => {
+  it("rejects success, cancellation, mismatched probes, arbitrary logs and backup setup", () => {
     const { reports, describe } = fixture();
     for (const attempt of [
-      { result: 0 }, { result: 1223 }, { result: 7 }, { result: 9 }, { result: 2, stdout: "" },
+      { result: 0 }, { result: 1223 }, { result: 7 }, { result: 8, stdout: "logs" }, { result: 9 }, { result: 2, stdout: "" },
       { action: "InstallCable" }, { action: "UseDirect" }, { stdout: "#1\n" }, { stdout: "name#123\n" },
       { stdout: "#111\n" }, { stdout: "#456\n" }, { stdout: "#4123\n" }, { result: 12, stdout: "#33\n" }
     ]) expect(reports.capture({ ...failure, ...attempt })).toBeUndefined();
@@ -42,9 +42,23 @@ describe("Direct setup reports", () => {
     expect(url).toBe(endpoint);
     expect(options).toMatchObject({ redirect: "error", credentials: "omit", method: "POST" });
     expect(JSON.parse(options.body)).toEqual({
-      schema: 1, app: "0.1.26-beta.42", windows: 26100, action: "Repair", result: 6, trials: "312", previous: "retained",
+      schema: 2, effects: null, app: "0.1.26-beta.42", windows: 26100, action: "Repair", result: 6, trials: "312", previous: "retained",
       usb: "12AB:C0DE", driver: "10.0.26100.1", channels: 2, rate: 48000, bits: 24, form: 4
     });
+  });
+
+  it("keeps expanded reports local until consent and still reports a blocked repair if metadata fails", async () => {
+    const { reports, describe, request } = fixture({ readSettings: async () => ({ directReportsV1: endpoint }) });
+    const attempt = { ...failure, result: 8, stdout: undefined };
+    describe.mockResolvedValueOnce({ effects: { endpoint: "on", provider: "device", store: "unset", SFX: ["String", "private"] } });
+    const id = reports.capture(attempt);
+    expect(await reports.report(id, false)).toMatchObject({ status: "ready", text: expect.stringContaining("code 8") });
+    expect(request).not.toHaveBeenCalled();
+    await reports.report(id, true);
+    expect(JSON.parse(request.mock.calls[0][1].body)).toMatchObject({ effects: null, result: 8, trials: "" });
+    describe.mockRejectedValueOnce(new Error("unplugged"));
+    const next = reports.capture({ ...attempt, result: 7 });
+    expect((await reports.report(next, false)).text).toContain("Audio enhancements disabled (code 7)");
   });
 
   it("sends future failures only with consent for this destination and never retries a failed upload silently", async () => {

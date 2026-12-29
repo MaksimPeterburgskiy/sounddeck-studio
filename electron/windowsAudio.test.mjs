@@ -77,6 +77,27 @@ describe("Windows route ownership and consent", () => {
     expect((await host.change("Attach", headset.id, valid)).message).not.toMatch(/still selected/);
   });
 
+  it.each([7, 8])("offers a report for effects error %i without a trial or a selected mic", async code => {
+    const { host, run } = fixture({ reportOptions: { app: "0.1.28", windows: 26100 } });
+    const before = result({ ...withHeadset, endpointId: "" });
+    run.mockResolvedValueOnce(before).mockRejectedValueOnce({ code, stdout: "" })
+      .mockResolvedValueOnce(before).mockResolvedValueOnce(result({
+        usb: "1234:5678", effects: { endpoint: code === 7 ? "off" : "on", store: "unset", provider: "device",
+          GFX: ["String", "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}"],
+          MFXModes: ["MultiString", "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}"] }
+      }));
+    const failed = await host.change("Attach", headset.id, valid);
+    expect(failed).toMatchObject({ ok: false, offerCable: true, state: { endpointId: "" }, reportId: expect.any(Number) });
+    expect(run.mock.lastCall[1]).toEqual(["--describe-input", headset.id]);
+    const { text, status } = await host.reports.report(failed.reportId, false);
+    expect(status).toBe("local");
+    expect(text).toContain("(code " + code + ")");
+    expect(text).toContain(code === 7 ? "Endpoint off" : "Endpoint on");
+    expect(text).toContain("GFX (String) · {CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}");
+    expect(text).toContain("MFX modes (MultiString) · {C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}");
+    expect(text).not.toMatch(/unverified|Headset|12345678/);
+  });
+
   it("describes the failed input after rollback without delaying the previous mic or exposing its name", async () => {
     const device = Promise.withResolvers();
     const request = vi.fn();
