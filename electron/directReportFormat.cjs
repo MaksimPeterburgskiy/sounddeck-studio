@@ -72,10 +72,12 @@ function validTrials(result, trials) {
   if (!text(trials, /^[1-6]{1,4}$/)) return false;
   const order = trials.replace(/[456]/g, digit => String(Number(digit) - 3));
   if (result === 12) return ["1", "21", "31"].includes(order) && trials.endsWith("1");
-  if (!["123", "213", "312", "1123", "2113", "3112"].includes(order)) return false;
-  if (trials.length === 4 && trials[order.indexOf("1")] !== "1") return false;
+  // Existing effects can limit the search to EFX/GFX, EFX/MFX or one position.
+  const retried = order.includes("11");
+  if (!["123", "213", "312", "12", "21", "13", "31", "1", "3"].includes(order.replace("11", "1"))) return false;
+  if (retried && trials[order.indexOf("1")] !== "1") return false;
   // The final EFX result supersedes the first probe when selecting a provider.
-  const final = trials.length === 4 ? trials.replace("1", "") : trials;
+  const final = retried ? trials.replace("1", "") : trials;
   return result === (/[123]/.test(final) ? 6 : 2);
 }
 
@@ -115,7 +117,7 @@ function reportText(data) {
   const attempts = [...trials].map(digit => ["EFX", "GFX", "MFX"][(Number(digit) - 1) % 3] +
     (Number(digit) <= 3 ? " unverified" : " unavailable"));
   const provider = result === 12 ? "Timed out waiting for Device Default Effects" :
-    trials.length === 4 ? "Retried EFX after Device Default Effects" : "";
+    /1[14]/.test(trials) ? "Retried EFX after Device Default Effects" : "";
   const route = { none: "No prior microphone", retained: "Previous mic still selected",
     changed: "Previous mic no longer selected", unknown: "Could not confirm selection" }[previous];
   return {

@@ -58,6 +58,7 @@ export interface WindowsAudioState {
   backend: WindowsBackend;
   endpointId: string;
   placement?: "EFX" | "GFX" | "MFX";
+  otherEffects?: "legacy" | "shared";
   microphones: WindowsEndpoint[];
   references: WindowsEndpoint[];
   setupAvailable: boolean;

@@ -263,6 +263,94 @@ $fx.DeleteValue($efx)
 $fx.DeleteValue($modes)
 Invoke-AudioAction Recover
 
+# The Kraken 7.1 V2 uses both legacy slots. EFX can take priority without
+# touching the driver's registrations, including on repair and rollback.
+& {
+  $local = '{B4D15CD1-6397-11E6-BDF4-0800200C9A66}'
+  $globalEffect = '{06687E71-F043-403A-BF49-CB591BA6E103}'
+  $gfx = $placements.GFX.Effect
+  $fx.SetValue($lfx, $local)
+  $fx.SetValue($gfx, $globalEffect)
+  Write-Settings $preferences @{ $mic = 'GFX' }
+  $trials.Clear()
+  $accepted = 'EFX'
+  Invoke-AudioAction Attach $mic $sid
+  Invoke-AudioAction Repair
+  Expect (($trials -join ',') -eq 'EFX,EFX' -and (Read-Setting $direct 'OtherEffects') -eq 'legacy' -and
+          $fx.GetValue($lfx) -eq $local -and $fx.GetValue($gfx) -eq $globalEffect) 'EFX leaves both Kraken registrations in place'
+  Invoke-AudioAction Recover
+  $accepted = 'none'
+  Expect-Failure { Invoke-AudioAction Attach $mic $sid } 'any supported position'
+  Expect (!$fx.GetValue($efx) -and !$fx.GetValue($modes) -and !(Get-Recovery) -and
+          $fx.GetValue($lfx) -eq $local -and $fx.GetValue($gfx) -eq $globalEffect) 'failed EFX restores the legacy-only layout'
+  $fx.DeleteValue($lfx)
+  $fx.DeleteValue($gfx)
+}
+
+# Never overwrite a registered effect or mode list, including composite effects.
+& {
+  $prefix = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},'
+  $foreign = '{1639DD32-ACBE-46FE-AA33-7F3C2438C2D8}'
+  $foreignModes = [string[]]@($defaultMode, '{98951333-B9CD-48B1-A0A3-FF40682D73F7}')
+  foreach ($case in @(
+      @{ Slot = 1; Order = 'GFX,EFX' },
+      @{ Slot = 2; Order = 'EFX' },
+      @{ Slot = 5; Modes = $streamModes; Order = 'EFX,MFX' },
+      @{ Slot = 6; Modes = $modeModes; Order = 'EFX' },
+      @{ Slot = 7; Modes = $modes; Order = 'MFX' },
+      @{ Slot = 13; Modes = $streamModes; Order = 'EFX,MFX' },
+      @{ Slot = 14; Modes = $modeModes; Order = 'EFX' },
+      @{ Slot = 15; Modes = $modes; Order = 'MFX' })) {
+    $name = $prefix + $case.Slot
+    if ($case.Slot -ge 13) { $fx.SetValue($name, [string[]]@($foreign)) }
+    else { $fx.SetValue($name, $foreign) }
+    if ($case.Modes) { $fx.SetValue($case.Modes, $foreignModes) }
+    $count = $fx.ValueCount
+    $kind = $fx.GetValueKind($name)
+    $accepted = $case.Order.Split(',')[-1]
+    Write-Settings $preferences @{ $mic = 'GFX' }
+    $trials.Clear()
+    Invoke-AudioAction Attach $mic $sid
+    $expected = if ($case.Slot -le 2) { 'legacy' } else { 'shared' }
+    Expect (($trials -join ',') -eq $case.Order -and (Read-Setting $direct 'OtherEffects') -eq $expected) "skip incompatible placements for slot $($case.Slot)"
+    Invoke-AudioAction Repair
+    Invoke-AudioAction Detach
+    Expect ($fx.ValueCount -eq $count -and $fx.GetValueKind($name) -eq $kind -and
+            ($fx.GetValue($name) -join ',') -eq $foreign -and !$machine.OpenSubKey($direct) -and
+            (!$case.Modes -or ($fx.GetValue($case.Modes) -join ',') -eq ($foreignModes -join ','))) 'repair and detach leave existing effects and modes intact'
+    $fx.DeleteValue($name)
+    if ($case.Modes) { $fx.DeleteValue($case.Modes) }
+  }
+  $fx.SetValue($efx, $foreign)
+  $fx.SetValue($modes, $foreignModes)
+  $accepted = 'none'
+  $trials.Clear()
+  Expect-Failure { Invoke-AudioAction Attach $mic $sid } 'any supported position'
+  Expect (($trials -join ',') -eq 'MFX' -and !(Get-Recovery) -and $fx.GetValue($efx) -eq $foreign -and
+          !$fx.GetValue($modeModes) -and !$fx.GetValue($placements.MFX.Effect)) 'rollback removes only the failed candidate'
+  $before = $restarts
+  foreach ($number in 1,2,6,14,15) {
+    $name = $prefix + $number
+    if ($number -ge 13) { $fx.SetValue($name, [string[]]@($foreign)) }
+    else { $fx.SetValue($name, $foreign) }
+    Expect-Failure { Invoke-AudioAction Attach $mic $sid } 'already has audio effects'
+    $fx.DeleteValue($name)
+  }
+  Expect ($restarts -eq $before -and !(Get-Recovery)) 'no changes when all positions are occupied or incompatible'
+  $fx.DeleteValue($efx)
+  $fx.DeleteValue($modes)
+  Clear-DirectPreferences
+  $accepted = 'EFX'
+  Invoke-AudioAction Attach $mic $sid
+  $fx.SetValue($placements.EFX.Composite, [string[]]@($foreign))
+  Invoke-AudioAction Detach
+  Expect (!$fx.GetValue($efx) -and (Test-OurModes $fx) -and
+          $fx.GetValue($placements.EFX.Composite)[0] -eq $foreign) 'a new composite effect keeps its mode list'
+  $fx.DeleteValue($placements.EFX.Composite)
+  $fx.DeleteValue($modes)
+  Clear-DirectPreferences
+}
+
 # Fulla on usbaudio2.inf has no occupied effect slots, just two default
 # processing-mode lists. Test the actual registry kinds and prior ownership.
 $control.SetValue($disabled, 0)

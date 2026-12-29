@@ -1,9 +1,10 @@
-# Only one effect slot is occupied at a time on one recording endpoint.
+# SoundDeck owns at most one effect slot on one recording endpoint.
 # The protected write-ahead record is independent of the user-writable latch.
 $clsid = '{3B940949-1D9A-42D6-BE82-4D68CE32E671}'
 $com = "SOFTWARE\Classes\CLSID\$clsid"
 $apo = "SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\$clsid"
 $capture = 'SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture'
+$lfx = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},1'
 $efx = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},7'
 $modes = '{d3993a3f-99c2-4402-b5ec-a92a0367664b},7'
 $streamModes = '{d3993a3f-99c2-4402-b5ec-a92a0367664b},5'
@@ -11,9 +12,9 @@ $modeModes = '{d3993a3f-99c2-4402-b5ec-a92a0367664b},6'
 # Per-stream effects can attach to the meter instead of a call. Prefer one
 # shared endpoint effect, then legacy global, then default-mode processing.
 $placements = [ordered]@{
-  EFX = @{ Effect = $efx; Modes = $modes }
+  EFX = @{ Effect = $efx; Modes = $modes; Composite = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15' }
   GFX = @{ Effect = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},2'; Modes = $null }
-  MFX = @{ Effect = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},6'; Modes = $modeModes }
+  MFX = @{ Effect = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},6'; Modes = $modeModes; Composite = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14' }
 }
 $preferences = "$audio\MicPlacements"
 $defaultMode = '{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}'
@@ -71,7 +72,7 @@ function Resolve-DirectChange {
       (Read-Setting "$com\InprocServer32" '') -or
       (Read-Setting "$device\FxProperties" $placements[$record.Placement].Effect) -eq $clsid) { return $record }
   if ($record.Phase -eq 'Removing') { Set-RestartNeeded Refresh }
-  Write-Settings $direct @{ UserSid = $null; Verification = $null; Placement = $null; AwaitingEffects = $null }
+  Write-Settings $direct @{ UserSid = $null; Verification = $null; Placement = $null; OtherEffects = $null; AwaitingEffects = $null }
   Remove-EmptyKey $direct
   Write-Settings $audio @{ Recovery = $null }
   return $null
@@ -98,21 +99,64 @@ function Test-OurEffect($Key, [string]$Name = $efx) {
   return $Key.GetValueNames() -contains $Name -and $Key.GetValueKind($Name) -eq 'String' -and $Key.GetValue($Name) -eq $clsid
 }
 
-function Assert-Effects($Key, $Existing) {
-  if (!$Key) { return }
+function Stop-EffectConflict {
+  Stop-Setup 8 'This input already has audio effects. SoundDeck will leave them in place.'
+}
+
+function Assert-EffectIds($Key, [string]$Name, [string]$Kind) {
+  if ($Key.GetValueKind($Name) -ne $Kind) { Stop-EffectConflict }
+  $values = $Key.GetValue($Name)
+  if (!$values) { Stop-EffectConflict }
+  foreach ($value in $values) {
+    $guid = $value -as [guid]
+    if (!$guid -or $guid -eq [guid]::Empty -or $guid -eq [guid]$clsid) { Stop-EffectConflict }
+  }
+}
+
+function Get-CompatiblePlacements($Key, $Existing) {
+  if (!$Key) { return $placements.Keys }
   if ($Key.GetValue($disabled, 0)) { Stop-Setup 7 'Windows audio enhancements are disabled.' }
   $slot = if ($Existing) { $placements[$Existing.Placement] }
+  $occupied = @{}
+  $modeLists = @{}
   foreach ($name in $Key.GetValueNames()) {
     if ($slot -and (($name -eq $slot.Effect -and (Test-OurEffect $Key $name)) -or
                     ($name -eq $slot.Modes -and $Existing.OwnsModes -and (Test-OurModes $Key $name)))) { continue }
-    # USB Audio 2.0 inputs such as the Fulla retain these capabilities even
-    # with Voice Clarity off. They do not identify an installed effect.
-    if ($name -in $streamModes,$modeModes -and (Test-OurModes $Key $name)) { continue }
-    if ($name -match '^\{d04e05a6-594b-4fb6-a80d-01af5eed7d1d\},(1|2|5|6|7|13|14|15)$' -or
-        $name -match '^\{d3993a3f-99c2-4402-b5ec-a92a0367664b\},') {
-      Stop-Setup 8 'This input already has audio effects. SoundDeck will leave them in place.'
+    if ($name -match '^\{d04e05a6-594b-4fb6-a80d-01af5eed7d1d\},(1|2|5|6|7|13|14|15)$') {
+      $id = [int]$Matches[1]
+      # Composite lists (13..15) occupy the same positions as 5..7.
+      if ($id -ge 13) {
+        Assert-EffectIds $Key $name 'MultiString'
+        $id -= 8
+      } else { Assert-EffectIds $Key $name 'String' }
+      if ($occupied[$id]) { Stop-EffectConflict }
+      $occupied[$id] = $true
+    } elseif ($name -match '^\{d3993a3f-99c2-4402-b5ec-a92a0367664b\},(.*)$') {
+      if ($Matches[1] -notin '5','6','7') { Stop-EffectConflict }
+      $modeLists[[int]$Matches[1]] = $name
     }
   }
+  foreach ($id in $modeLists.Keys) {
+    # A vendor's mode list stays with its effect. A bare USB default SFX
+    # or MFX capability can be left in place, as on the Fulla.
+    if ($occupied[$id]) {
+      Assert-EffectIds $Key $modeLists[$id] 'MultiString'
+      continue
+    }
+    if ($id -eq 7 -or !(Test-OurModes $Key $modeLists[$id])) { Stop-EffectConflict }
+  }
+  if (!$occupied.Count) { return $placements.Keys }
+  if ($occupied[1] -or $occupied[2]) {
+    # Leave an already mixed graph alone. On a legacy-only input, prefer
+    # sharing GFX if free, then try EFX. Windows can bypass LFX/GFX until
+    # EFX is removed. Never move or replace either legacy registration.
+    if ($occupied[5] -or $occupied[6] -or $occupied[7]) { Stop-EffectConflict }
+    if (!$occupied[2]) { 'GFX' }
+    return 'EFX'
+  }
+  if ($occupied[7] -and $occupied[6]) { Stop-EffectConflict }
+  if (!$occupied[7]) { 'EFX' }
+  if (!$occupied[6]) { 'MFX' }
 }
 
 function Assert-Capture([string]$Id, [int]$Attempts = 1) {
@@ -319,12 +363,21 @@ function Add-EndpointEffect($Record) {
   }
   if (!$key) { Stop-Setup 2 'The recording endpoint has no writable effects store.' }
   try {
-    Assert-Effects $key $null
+    # The driver may have changed the graph since preflight, including
+    # between probes or while restoring a prior mic.
+    $available = @(Get-CompatiblePlacements $key $null)
+    if ($Record.Placement -notin $available) { Stop-EffectConflict }
     # Journal ownership before writing. A matching, pre-existing MFX list
     # is borrowed and must survive a retry, rollback, repair or uninstall.
     $Record.OwnsModes = $slot.Modes -and $key.GetValueNames() -notcontains $slot.Modes
     $Record.EffectStarted = $true
     Save-Recovery $Record
+    $names = $key.GetValueNames()
+    if ($slot.Effect -in $names -or $slot.Composite -in $names -or ($Record.OwnsModes -and $slot.Modes -in $names)) {
+      $Record.EffectStarted = $false
+      Save-Recovery $Record
+      Stop-EffectConflict
+    }
     if ($Record.OwnsModes) {
       $key.SetValue($slot.Modes, [string[]]@($defaultMode), [Microsoft.Win32.RegistryValueKind]::MultiString)
     }
@@ -332,6 +385,10 @@ function Add-EndpointEffect($Record) {
     if (!(Test-OurEffect $key $slot.Effect) -or ($slot.Modes -and !(Test-OurModes $key $slot.Modes))) {
       throw 'The endpoint registration could not be verified.'
     }
+    $otherEffects = if ($Record.Placement -eq 'EFX' -and ($lfx -in $names -or $placements.GFX.Effect -in $names)) {
+      'legacy'
+    } elseif ($available.Count -lt $placements.Count) { 'shared' }
+    Write-Settings $direct @{ OtherEffects = $otherEffects }
   } finally { $key.Dispose() }
 }
 
@@ -348,7 +405,8 @@ function Remove-EndpointEffect($Record, [switch]$KeepStore) {
     $ours = Test-OurEffect $key $slot.Effect
     if ($ours) { $key.DeleteValue($slot.Effect) }
     # A driver that took the slot may be using the same default mode.
-    if ($Record.OwnsModes -and ($ours -or $key.GetValueNames() -notcontains $slot.Effect) -and
+    if ($Record.OwnsModes -and $key.GetValueNames() -notcontains $slot.Effect -and
+        $key.GetValueNames() -notcontains $slot.Composite -and
         (Test-OurModes $key $slot.Modes)) {
       $key.DeleteValue($slot.Modes)
     }
@@ -377,7 +435,7 @@ function Disconnect-Direct([switch]$DeferRestart) {
   }
   # State has no trusted metadata and does not grant the user CreateSubKey.
   $machine.DeleteSubKey("$direct\State", $false)
-  Write-Settings $direct @{ EndpointId = $null; UserSid = $null; Verification = $null; Placement = $null; AwaitingEffects = $null }
+  Write-Settings $direct @{ EndpointId = $null; UserSid = $null; Verification = $null; Placement = $null; OtherEffects = $null; AwaitingEffects = $null }
   Remove-EmptyKey $direct
   if (!$DeferRestart) {
     try { Restart-WindowsAudio }
@@ -447,13 +505,12 @@ function Wait-DeviceEffects([string]$Id) {
 
 # One elevation covers the complete search. A saved choice gets the first
 # try on reselection. Explicit Repair starts at the most compatible position.
-function Find-DirectPlacement($Record, [bool]$Repair, [bool]$Interactive) {
+function Find-DirectPlacement($Record, [bool]$Repair, [bool]$Interactive, [string[]]$Order) {
   $script:failedProbes = 0
   $id = $Record.EndpointId
   $device = Get-DevicePath $id
   $preferred = Read-Setting $preferences $id
-  $order = @($placements.Keys)
-  if (!$Repair -and $preferred -is [string] -and $placements.Contains($preferred)) {
+  if (!$Repair -and $preferred -is [string] -and $preferred -in $order) {
     $order = @($preferred) + @($order -ne $preferred)
   }
   $opened = $false
@@ -500,8 +557,9 @@ function Connect-Direct([string]$Id, [string]$Sid, [switch]$AfterRestart, [strin
   else { Assert-Capture $Id }
   if (Read-Setting "$device\Properties" $disabled) { Stop-Setup 7 'Windows audio enhancements are disabled.' }
   $key = Open-Effects $device
-  try { Assert-Effects $key $(if ($repair) { $previous }) }
+  try { $available = @(Get-CompatiblePlacements $key $(if ($repair) { $previous })) }
   finally { if ($key) { $key.Dispose() } }
+  if ($RestorePlacement -and $RestorePlacement -notin $available) { Stop-EffectConflict }
 
   if ($previous) {
     $armed = Read-Setting "$direct\State" 'Armed'
@@ -532,7 +590,7 @@ function Connect-Direct([string]$Id, [string]$Sid, [switch]$AfterRestart, [strin
       Add-EndpointEffect $record
       Restart-WindowsAudio
     } else {
-      Find-DirectPlacement $record $repair $Interactive
+      Find-DirectPlacement $record $repair $Interactive $available
     }
     $record.Phase = 'Active'
     Save-Recovery $record

@@ -22,11 +22,20 @@ describe("Direct setup reports", () => {
     const { reports, describe } = fixture();
     for (const attempt of [
       { result: 0 }, { result: 1223 }, { result: 7 }, { result: 8, stdout: "logs" }, { result: 9 }, { result: 2, stdout: "" },
-      { action: "InstallCable" }, { action: "UseDirect" }, { stdout: "#1\n" }, { stdout: "name#123\n" },
+      { action: "InstallCable" }, { action: "UseDirect" }, { stdout: "#23\n" }, { stdout: "name#123\n" },
       { stdout: "#111\n" }, { stdout: "#456\n" }, { stdout: "#4123\n" }, { result: 12, stdout: "#33\n" }
     ]) expect(reports.capture({ ...failure, ...attempt })).toBeUndefined();
     expect(describe).not.toHaveBeenCalled();
   });
+
+  it.each([[6, "1"], [6, "21"], [2, "45"], [2, "6"], [6, "31"], [6, "113"], [2, "614"]])(
+    "reports a search limited by existing effects (result %i, probes %s)", async (result, trials) => {
+      const { reports } = fixture();
+      const id = reports.capture({ ...failure, result, stdout: "#" + trials + "\n" });
+      const { text } = await reports.report(id, false);
+      expect(text.includes("Retried EFX")).toBe(/1[14]/.test(trials));
+      expect(text.includes("GFX")).toBe(/[25]/.test(trials));
+    });
 
   it("prepares locally, sends once on request and permits no body or URL from the UI", async () => {
     const { reports, request } = fixture();
