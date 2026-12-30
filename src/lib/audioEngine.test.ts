@@ -939,6 +939,8 @@ describe("AudioEngine mic routing", () => {
     const current = { ...settings, micPassthrough: false, cableConflict: conflict };
     const engine = new AudioEngine(current, vi.fn());
     const [monitor, cable] = FakeAudioContext.instances;
+    // Constructing on the default output can lock the cable before configure().
+    expect([monitor.sinkId, cable.sinkId]).toEqual([{ type: "none" }, { type: "none" }]);
     await engine.configure(current, "regular");
     expect(monitor.sinkId).toEqual({ type: "none" });
     expect(cable.sinkId).toBe("regular");
@@ -1375,7 +1377,7 @@ describe("AudioEngine mic routing", () => {
     const virtualContext = FakeAudioContext.instances[1];
     const processingContext = FakeAudioContext.instances[2];
     const processedStream = processingContext.mediaDestinations[0].stream;
-    expect(processingContext.options).toEqual({ latencyHint: "interactive", sampleRate: 48000, sinkId: { type: "none" } });
+    expect(processingContext.options).toEqual({ latencyHint: "interactive", sampleRate: 48000 });
     expect(processingContext.mediaSources.map((source) => source.stream)).toEqual([captured.stream]);
     expect(processingContext.workletNodes).toHaveLength(1);
     expect(FakeWorker.instances).toHaveLength(1);
@@ -1512,7 +1514,7 @@ describe("AudioEngine mic filter chain", () => {
     vi.restoreAllMocks();
   });
 
-  it("releases the default speaker from a running manual filter when switching to VB-CABLE", async () => {
+  it("releases a live filter's speaker only while it conflicts with VB-CABLE", async () => {
     const mic = fakeStream();
     vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn().mockResolvedValue(mic.stream) } });
     const filtered = makeAudioSettings({ micChain: [highPass] });
@@ -1520,8 +1522,12 @@ describe("AudioEngine mic filter chain", () => {
     const engine = new AudioEngine(manual, vi.fn());
     await engine.configure(manual, "saved-output");
     const [, cable, chain] = FakeAudioContext.instances;
-    await engine.configure(filtered, "regular");
+    const conflict = { deviceId: "other", isDefault: true };
+    await engine.configure({ ...filtered, cableConflict: conflict }, "regular");
     expect(chain.sinkId).toEqual({ type: "none" });
+    expect(liveStreams(cable)).toEqual([chain.mediaDestinations[0].stream]);
+    await engine.configure({ ...filtered, cableConflict: { ...conflict, isDefault: false } }, "regular");
+    expect(chain.sinkId).toBe("");
     expect(liveStreams(cable)).toEqual([chain.mediaDestinations[0].stream]);
     await engine.dispose();
   });
@@ -1541,7 +1547,7 @@ describe("AudioEngine mic filter chain", () => {
     await engine.configure({ ...off, micChain: [noiseSlot, highPass] }, "cable-device");
     const chainContext = FakeAudioContext.instances[2];
     const processed = chainContext.mediaDestinations[0].stream;
-    expect(chainContext.options).toEqual({ latencyHint: "interactive", sampleRate: 48000, sinkId: { type: "none" } });
+    expect(chainContext.options).toEqual({ latencyHint: "interactive", sampleRate: 48000 });
     expect(chainContext.mediaSources.map((source) => source.stream)).toEqual([captured.stream]);
     expect(chainContext.biquads.map((filter) => filter.type)).toEqual(["highpass", "highpass"]);
     expect(liveStreams(monitor)).toEqual([processed]);

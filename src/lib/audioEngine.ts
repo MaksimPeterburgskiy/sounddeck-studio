@@ -15,6 +15,10 @@ import { makeWaveform } from "./waveform";
 // The conflict comes from the current Windows scan and is never saved.
 type EngineSettings = AudioSettings & { cableConflict?: CableOutputConflict };
 
+function needsSilentMicSink(settings: EngineSettings) {
+  return isDirectMic(settings) || settings.cableConflict?.isDefault === true;
+}
+
 interface ReverbTap {
   destination: GainNode;
   trimStart: number;
@@ -261,7 +265,13 @@ export class AudioEngine {
         activeDeviceId: ""
       }
     };
-    this.monitorContext = new AudioContext({ latencyHint: "interactive" });
+    // Chromium can hold the default speaker for seconds even if the context
+    // is suspended immediately. Start off that speaker when it blocks the cable.
+    const silent = { sinkId: { type: "none" } };
+    this.monitorContext = new AudioContext({
+      latencyHint: "interactive",
+      ...(settings.cableConflict?.isDefault ? silent : {})
+    });
     const direct = isDirectMic(settings);
     // Keep the same clip graph (including running voices and tails) when
     // switching between the cable and the 48 kHz Windows capture effect.
@@ -269,7 +279,7 @@ export class AudioEngine {
     this.virtualContext = new AudioContext({
       latencyHint: "interactive",
       ...(windows ? { sampleRate: 48000 } : {}),
-      ...(direct ? { sinkId: { type: "none" } } : {})
+      ...(direct || settings.cableConflict?.isDefault ? silent : {})
     });
     this.decodeContext = new OfflineAudioContext(2, 1, this.monitorContext.sampleRate);
     for (const context of [this.monitorContext, this.virtualContext]) {
@@ -310,9 +320,8 @@ export class AudioEngine {
     this.applyBusVolumes();
     this.applyMicVolumes();
     const monitor = this.applyMonitorSink(generation);
-    // A filter started in manual mode can outlive the output change.
-    if (pairedCableOutput && this.micChain) await this.selectSilentSink(this.micChain.context);
-    if (route) await Promise.all([route, monitor]);
+    const filter = this.syncMicChainSink();
+    if (route || filter) await Promise.all([route, monitor, filter]);
     else await monitor;
     if (generation !== this.configureGeneration || this.disposed) {
       await this.restoreLatestSinks();
@@ -1672,7 +1681,6 @@ export class AudioEngine {
       if (direct) this.cableCaptureDemand = null;
     }
     if (endpointId) {
-      if (changedEndpoint && this.micChain) void this.selectSilentSink(this.micChain.context);
       this.disarming = undefined;
       this.direct ??= new DirectMicBridge(endpointId, this.virtualBus,
         () => { void this.syncDirectRoute(); }, () => this.resetDirectFilters(),
@@ -2008,13 +2016,20 @@ export class AudioEngine {
     return this.micChainCreating;
   }
 
+  // A running filter can outlive a change of either the Windows speaker or
+  // the mic route. Keep its hardware clock whenever the speaker is usable.
+  private syncMicChainSink() {
+    const context = this.micChain?.context;
+    if (!context) return;
+    if (needsSilentMicSink(this.settings)) return this.selectSilentSink(context);
+    if (typeof (context as { sinkId?: unknown }).sinkId === "object") return this.setSink(context, "", false);
+  }
+
   private async createMicChain() {
     this.micChainFailed = false;
     let chain: MicChain;
+    const silentSink = needsSilentMicSink(this.settings);
     try {
-      // The chain produces a MediaStream. Opening the default speaker just
-      // to drive its meters can lock the other output of the same VB-CABLE.
-      const silentSink = isDirectMic(this.settings) || Boolean(this.pairedCableOutput);
       chain = await MicChain.create(() => this.refreshChainStatus(), silentSink);
     } catch (error) {
       console.warn("Microphone filters could not be started", error);
@@ -2027,6 +2042,7 @@ export class AudioEngine {
     }
     chain.setMetering(this.meterSubscribers.size > 0);
     this.micChain = chain;
+    if (silentSink !== needsSilentMicSink(this.settings)) await this.syncMicChainSink();
   }
 
   private disposeMicChain() {
