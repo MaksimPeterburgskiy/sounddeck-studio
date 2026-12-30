@@ -74,7 +74,7 @@ import type { AppCapabilities, AudioSettings, CorsairState, HotkeyBinding, Hotke
 import { SoundPlaybackFields, VolumeControl } from "./soundPlaybackFields";
 import { SettingsCard, SettingsNotice, SettingsRow, SettingsRowList, Switch } from "./settingsControls";
 import { DirectMicPicker, WindowsAudioSettings, EchoReference, openMicSettings, type WindowsRoute } from "./windowsAudioSettings";
-import { applyWindowsAudioState, createWindowsCableMatcher, isCableCapture, isDirectMic, managedBackendForPlatform, microphoneEndpointId, windowsCableCandidate, windowsCableStatus, type WindowsAudioScan } from "./lib/windowsAudio";
+import { applyWindowsAudioState, createWindowsCableMatcher, isCableCapture, isDirectMic, managedBackendForPlatform, microphoneEndpointId, shouldPauseCableEcho, windowsCableCandidate, windowsCableStatus, type WindowsAudioScan } from "./lib/windowsAudio";
 import type { WindowsAudioState, WindowsAudioAction, DirectMicStatus } from "./types";
 import "./fonts";
 import "./styles.css";
@@ -183,7 +183,7 @@ function App() {
   const audioConfigurationRef = useRef<Promise<void> | null>(null);
   const pendingAudioSettingsRef = useRef<ReturnType<typeof beginAudioConfiguration>[]>([]);
   const controlRequests = useRef(new Map<string, ReturnType<typeof createControlCancellation>>());
-  const configuredSettingsRef = useRef<SoundLibrary["settings"] | null>(null);
+  const configuredSettingsRef = useRef<{ settings: AudioSettings; echoPaused: boolean } | null>(null);
   const audioControlQueue = useMemo(() => createAudioControlQueue({
     getSettings: () => libraryRef.current?.settings ?? null,
     writeSettings: (settings) => updateLibrary((current) => ({ ...current, settings }), "burst"),
@@ -454,10 +454,12 @@ function App() {
     if (watchedCableLabel) return window.sounddeck.onCableCaptureDemand(watchedCableLabel, applyDemand);
   }, [watchedCableLabel, virtualSinkDeviceId]);
 
-  function configureAudio(settings: SoundLibrary["settings"]) {
-    configuredSettingsRef.current = settings;
+  function configureAudio(settings: AudioSettings) {
+    const echoPaused = shouldPauseCableEcho(settings, scannedDevicesRef.current.list);
+    configuredSettingsRef.current = { settings, echoPaused };
     const engineSettings = {
       ...settings,
+      echoCancellationEnabled: settings.echoCancellationEnabled && !echoPaused,
       monitorDeviceId: normalizeMonitorDeviceId(settings.monitorDeviceId, settings.virtualOutputDeviceId)
     };
     if (!engineRef.current) engineRef.current = new AudioEngine(
@@ -480,9 +482,14 @@ function App() {
     void trackAudioConfiguration(audioConfigurationRef, work).catch(() => undefined);
   }
 
+  // Moving the Windows default back to headphones restores the saved echo
+  // preference even when neither the microphone nor the cable ID changed.
+  const echoPaused = Boolean(library && shouldPauseCableEcho(library.settings, devices));
   useLayoutEffect(() => {
-    if (library && library === libraryRef.current && configuredSettingsRef.current !== library.settings) configureAudio(library.settings);
-  }, [library?.settings]);
+    const configured = configuredSettingsRef.current;
+    if (library && library === libraryRef.current &&
+        (configured?.settings !== library.settings || configured.echoPaused !== echoPaused)) configureAudio(library.settings);
+  }, [library?.settings, echoPaused]);
 
   useEffect(() => {
     if (direct && windowsAudio?.endpointId) {
@@ -1608,7 +1615,7 @@ function App() {
             waitingForRecorder={Boolean(watchedCableLabel) && cableCaptureDemand === false}
             platform={platform}
             candidate={recommendedVirtualAudio}
-            processingStatus={microphoneProcessingStatus}
+            processingStatus={echoPaused ? { ...microphoneProcessingStatus, echoCancellation: "paused" } : microphoneProcessingStatus}
             deviceStatus={deviceStatus}
             preferredMicrophoneLabel={preferredMicrophoneLabel}
             activeMicrophoneLabel={activeMicrophoneLabel}
@@ -3430,6 +3437,13 @@ function micDbText(db: number) {
   return db <= MIC_METER_FLOOR_DB ? "−∞" : formatDb(db, 0).replace(" dB", "");
 }
 
+const echoCancellationStatusText: Record<MicrophoneProcessingStatus["echoCancellation"], string> = {
+  disabled: "Waiting for mic",
+  paused: "Paused",
+  active: "Active",
+  unavailable: "Unavailable"
+};
+
 const noiseSuppressionStatusText: Record<MicrophoneProcessingStatus["noiseSuppression"], string> = {
   disabled: "Off",
   standby: "Waiting for mic",
@@ -3457,7 +3471,7 @@ function MicFilterChain({ settings, processingStatus, engine, onChange }: {
   const editing = chain.find((entry) => entry.id === editingId);
   const nativeEcho = isDirectMic(settings) && Boolean(settings.directMicEndpointId);
   const echoSupported = nativeEcho || navigator.mediaDevices?.getSupportedConstraints?.().echoCancellation === true;
-  const echoStatus = processingStatus.echoCancellation === "active" ? "Active" : processingStatus.echoCancellation === "unavailable" ? "Unavailable" : "Waiting for mic";
+  const echoPaused = processingStatus.echoCancellation === "paused";
   const canBypass = processingStatus.filterChain === "active" && settings.monitorMicToHeadphones && !settings.micMonitorMuted && settings.micMonitorVolume > 0;
   const setChain = (micChain: MicChainEntry[]) => onChange({ micChain });
 
@@ -3589,13 +3603,16 @@ function MicFilterChain({ settings, processingStatus, engine, onChange }: {
         <li className="micFilter">
           <span className="micFilterIndex" title="Echo cancellation always runs first"><Lock size={12} /></span>
           <span />
-          <div className="micFilterCard" data-pinned="true" data-enabled={settings.echoCancellationEnabled && echoSupported}>
+          <div className="micFilterCard" data-pinned="true" data-enabled={echoPaused ? undefined : settings.echoCancellationEnabled && echoSupported}>
             <span className="micLed" />
             <div className="micFilterName">
               <strong>Echo cancellation</strong>
               {!echoSupported && <small>Unavailable on this device</small>}
+              {echoPaused && <small>Set Windows output to speakers or headphones to resume.</small>}
             </div>
-            {settings.echoCancellationEnabled && echoSupported && <StatusBadge state={processingStatus.echoCancellation}>{echoStatus}</StatusBadge>}
+            {settings.echoCancellationEnabled && echoSupported && (
+              <StatusBadge state={processingStatus.echoCancellation}>{echoCancellationStatusText[processingStatus.echoCancellation]}</StatusBadge>
+            )}
             <Switch label="Echo cancellation" checked={settings.echoCancellationEnabled} disabled={!echoSupported} onChange={(echoCancellationEnabled) => onChange({ echoCancellationEnabled })} />
             <span className="micIconSpacer" />
             <span className="micIconSpacer" />

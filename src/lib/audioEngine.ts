@@ -105,7 +105,7 @@ interface MicRoute {
 type EngineStatus = "idle" | "playing";
 
 export interface MicrophoneProcessingStatus {
-  echoCancellation: "disabled" | "active" | "unavailable";
+  echoCancellation: "disabled" | "active" | "unavailable" | "paused";
   noiseSuppression: "disabled" | "standby" | "loading" | "active" | "unavailable";
   /** "disabled" when no filter in the chain is switched on. */
   filterChain: "disabled" | "standby" | "loading" | "active" | "unavailable";
@@ -2002,7 +2002,10 @@ export class AudioEngine {
     this.micChainFailed = false;
     let chain: MicChain;
     try {
-      chain = await MicChain.create(() => this.refreshChainStatus(), isDirectMic(this.settings));
+      // The chain produces a MediaStream. Opening the default speaker just
+      // to drive its meters can lock the other output of the same VB-CABLE.
+      const silentSink = isDirectMic(this.settings) || Boolean(this.pairedCableOutput);
+      chain = await MicChain.create(() => this.refreshChainStatus(), silentSink);
     } catch (error) {
       console.warn("Microphone filters could not be started", error);
       this.micChainFailed = true;

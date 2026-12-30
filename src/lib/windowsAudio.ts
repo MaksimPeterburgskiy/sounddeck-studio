@@ -4,6 +4,20 @@ import { findVirtualAudioCandidates, getDefaultDeviceLabel, normalizeSelectableD
 
 export type WindowsAudioScan = WindowsAudioState & { browserCableLabel?: string };
 
+// Chromium uses the Windows default speaker as its echo reference. VB-CABLE's
+// two playback devices cannot both be open, even when both are listed as ready.
+export function shouldPauseCableEcho(settings: AudioSettings, devices: MediaDeviceInfo[]) {
+  if (!settings.echoCancellationEnabled || settings.virtualOutputMode !== "managed" ||
+      settings.virtualBackend !== "windows-vbcable") return false;
+  const speaker = getDefaultDeviceLabel(devices, "audiooutput");
+  if (vbCableCaptureName(speaker) !== "CABLE Output") return false;
+  // A busy speaker can clear the selected ID. Don't reopen the competing
+  // device while waiting for the next scan to restore the regular cable.
+  return devices.some(d => d.kind === "audiooutput" && normalizeSelectableDeviceId(d.deviceId) &&
+    (!settings.virtualOutputDeviceId || d.deviceId === settings.virtualOutputDeviceId) &&
+    d.label !== speaker && vbCableCaptureName(d.label) === "CABLE Output");
+}
+
 export function windowsCableCandidate(devices: MediaDeviceInfo[], state: WindowsAudioScan) {
   if (state.cableAmbiguous || state.cableOpenFailed) return null;
   const candidates = findVirtualAudioCandidates(devices, "win32");

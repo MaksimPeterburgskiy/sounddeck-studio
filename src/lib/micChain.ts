@@ -98,10 +98,10 @@ export class MicChain {
   private noiseSuppressionUnit?: FilterUnit;
   private applied = false;
 
-  static async create(onChange: () => void, direct = false) {
+  static async create(onChange: () => void, silentSink = false) {
     const context = new AudioContext({
       latencyHint: "interactive", sampleRate: 48000,
-      ...(direct ? { sinkId: { type: "none" } } : {})
+      ...(silentSink ? { sinkId: { type: "none" } } : {})
     });
     try {
       await Promise.all([

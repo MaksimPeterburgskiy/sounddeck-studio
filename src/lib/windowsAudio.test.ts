@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyWindowsAudioState, createWindowsCableMatcher, endpointDisplayName, isDirectMic, managedBackendForPlatform, windowsCableCandidate, windowsCableStatus } from "./windowsAudio";
+import { applyWindowsAudioState, createWindowsCableMatcher, endpointDisplayName, isDirectMic, managedBackendForPlatform, shouldPauseCableEcho, windowsCableCandidate, windowsCableStatus } from "./windowsAudio";
 import type { AudioDeviceStatus } from "./audioEngine";
 import { normalizeLibrary } from "./model";
 import type { SoundLibrary, WindowsAudioState } from "../types";
@@ -15,6 +15,24 @@ const settings = normalizeLibrary({ version: 1, activeBoardId: "", boards: [], s
 } as SoundLibrary["settings"] }).settings;
 
 describe("managed Windows route", () => {
+  it("pauses echo cancellation only when the Windows default speaker conflicts with the managed cable", () => {
+    const output = (deviceId: string, label: string) => ({ kind: "audiooutput", deviceId, label } as MediaDeviceInfo);
+    const regular = output("regular", "Podcast (VB-Audio Virtual Cable)");
+    const other = output("other", "CABLE Input (VB-Audio Virtual Cable)");
+    const devices = (label: string) => [output("default", "Default - " + label), other, regular];
+    const echo = { ...settings, echoCancellationEnabled: true, virtualOutputDeviceId: regular.deviceId };
+    const conflict = devices(other.label);
+    expect(shouldPauseCableEcho(echo, conflict)).toBe(true);
+    // Windows clears the selection while the regular speaker is busy.
+    expect(shouldPauseCableEcho({ ...echo, virtualOutputDeviceId: "" }, conflict)).toBe(true);
+    expect(shouldPauseCableEcho(echo, devices(regular.label))).toBe(false);
+    expect(shouldPauseCableEcho(echo, devices("Headphones (USB)"))).toBe(false);
+    expect(shouldPauseCableEcho(echo, devices("CABLE-A Input (VB-Audio Cable A)"))).toBe(false);
+    expect(shouldPauseCableEcho({ ...echo, virtualOutputMode: "manual" }, conflict)).toBe(false);
+    expect(shouldPauseCableEcho({ ...echo, virtualBackend: "windows-apo" }, conflict)).toBe(false);
+    expect(shouldPauseCableEcho({ ...echo, echoCancellationEnabled: false }, conflict)).toBe(false);
+  });
+
   it("waits for a verified selection on startup even with legacy sends already enabled", () => {
     const legacy = { ...settings, micPassthrough: true, micVirtualMuted: false, soundboardToVirtualMic: true,
       directMicEndpointId: "stale-mic" };

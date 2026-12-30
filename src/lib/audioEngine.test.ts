@@ -1342,7 +1342,7 @@ describe("AudioEngine mic routing", () => {
     const virtualContext = FakeAudioContext.instances[1];
     const processingContext = FakeAudioContext.instances[2];
     const processedStream = processingContext.mediaDestinations[0].stream;
-    expect(processingContext.options).toEqual({ latencyHint: "interactive", sampleRate: 48000 });
+    expect(processingContext.options).toEqual({ latencyHint: "interactive", sampleRate: 48000, sinkId: { type: "none" } });
     expect(processingContext.mediaSources.map((source) => source.stream)).toEqual([captured.stream]);
     expect(processingContext.workletNodes).toHaveLength(1);
     expect(FakeWorker.instances).toHaveLength(1);
@@ -1494,7 +1494,7 @@ describe("AudioEngine mic filter chain", () => {
     await engine.configure({ ...off, micChain: [noiseSlot, highPass] }, "cable-device");
     const chainContext = FakeAudioContext.instances[2];
     const processed = chainContext.mediaDestinations[0].stream;
-    expect(chainContext.options).toEqual({ latencyHint: "interactive", sampleRate: 48000 });
+    expect(chainContext.options).toEqual({ latencyHint: "interactive", sampleRate: 48000, sinkId: { type: "none" } });
     expect(chainContext.mediaSources.map((source) => source.stream)).toEqual([captured.stream]);
     expect(chainContext.biquads.map((filter) => filter.type)).toEqual(["highpass", "highpass"]);
     expect(liveStreams(monitor)).toEqual([processed]);
