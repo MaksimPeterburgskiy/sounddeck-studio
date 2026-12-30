@@ -2441,6 +2441,8 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
 }
 .micModeTitle .settingsBadge {
   padding: 2px 7px;
+}
+.micModeTitle .settingsBadge[data-state="active"] {
   background: var(--accent-soft);
 }
 .micModeGroup .settingsRow + .settingsRow {

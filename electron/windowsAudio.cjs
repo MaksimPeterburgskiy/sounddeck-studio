@@ -96,6 +96,10 @@ function createWindowsAudio({ platform, arch, portable, development = false, exe
         references: endpoints(info.references, renderEndpoint),
         setupAvailable: Boolean(worker && !portable),
         cableInstalled: info.cableInstalled === true, cableReady: info.cableReady === true, armed: info.armed === true,
+        cableInputId: renderEndpoint.test(info.cableInputId) ? info.cableInputId : undefined,
+        cableInputLabel: typeof info.cableInputLabel === "string" ? info.cableInputLabel : undefined,
+        cableAmbiguous: info.cableAmbiguous === true,
+        cableOpenFailed: info.cableOpenFailed === true,
         otherUser: info.otherUser === true, restart: Boolean(restartMessage), restartMessage, cableRestart: pendingCable,
         ...(!worker || portable ? { message: portable || standaloneCable ? "Use the Windows installer to manage audio components." :
           "Run the Windows installer to repair the audio components." } : {})
@@ -166,7 +170,10 @@ function createWindowsAudio({ platform, arch, portable, development = false, exe
         return { ok: false, message: "Refresh devices and try again." };
       }
       if (action === "InstallCable" && initial.cableInstalled && !initial.cableReady) {
-        return { ok: false, message: errors.get(5), state: initial };
+        const message = initial.cableOpenFailed ? "Windows couldn't open VB-CABLE. Close other apps using it, then try again."
+          : initial.cableAmbiguous ? "Give the VB-CABLE playback devices different names in Windows Sound settings, then refresh devices."
+          : errors.get(5);
+        return { ok: false, message, state: initial };
       }
       // Keep the APO's crash latch set until setup has restored the original
       // endpoint. On cancellation or failed setup, restart the previous route.
@@ -220,7 +227,7 @@ function createWindowsAudio({ platform, arch, portable, development = false, exe
         message: state.scanFailed ? state.message : !ok ? setupError(code, state, action, initial, target) :
           restart ? state.restartMessage || "Restart Windows to finish changing audio devices." :
           chooseMicrophone ? "Direct is selected, but your previous mic couldn’t be restored. Choose another mic in Devices or use VB-CABLE." :
-          action === "InstallCable" ? "VB-CABLE selected. Choose CABLE Output in other apps." :
+          action === "InstallCable" ? "VB-CABLE selected." :
           action === "Detach" || action === "Recover" ? "Your original microphone is restored." :
           state.endpointId ? "Direct microphone is set up." :
           "Direct selected. Choose a microphone in Devices."

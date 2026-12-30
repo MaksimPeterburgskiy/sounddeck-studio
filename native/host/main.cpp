@@ -3,6 +3,7 @@
 // or an executable name provided by the renderer.
 #include "devices.h"
 #include "../aec/echo.h"
+#include <audioclient.h>
 #include <initguid.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <shlobj.h>
@@ -115,11 +116,6 @@ struct Device {
   bool communications;
 };
 
-struct CablePins {
-  bool present = false;
-  unsigned active = 0;
-};
-
 std::vector<Device> enumerate(EDataFlow flow, CablePins& cable) {
   std::vector<Device> result;
   auto devices = enumerator();
@@ -139,7 +135,13 @@ std::vector<Device> enumerate(EDataFlow flow, CablePins& cable) {
     const auto adapter = property(store.Get(), PKEY_DeviceInterface_FriendlyName);
     if (!_wcsicmp(adapter.c_str(), L"VB-Audio Virtual Cable")) {
       cable.present = true;
-      if (state == DEVICE_STATE_ACTIVE) ++cable.active;
+      if (state == DEVICE_STATE_ACTIVE) {
+        PROPVARIANT form{};
+        const bool speaker = flow == eRender && SUCCEEDED(store->GetValue(PKEY_AudioEndpoint_FormFactor, &form)) &&
+          form.vt == VT_UI4 && form.ulVal == Speakers;
+        PropVariantClear(&form);
+        cable.active.push_back({deviceId(device.Get()), property(store.Get(), PKEY_Device_FriendlyName), speaker});
+      }
       continue;
     }
     if (state != DEVICE_STATE_ACTIVE || !_wcsnicmp(adapter.c_str(), L"VB-Audio Cable ", 15)) continue;
@@ -161,6 +163,24 @@ std::string serialize(const std::vector<Device>& list) {
   return result + "]";
 }
 
+// Chromium can silently fall back to a different output when another app
+// owns the cable exclusively. Check this exact playback device in shared
+// mode without starting it, opening a microphone or saving a mixer session.
+bool canOpenCable(const std::wstring& id) {
+  auto devices = enumerator();
+  ComPtr<IMMDevice> device;
+  ComPtr<IAudioClient> client;
+  WAVEFORMATEX* format = nullptr;
+  if (!devices || FAILED(devices->GetDevice(id.c_str(), &device)) ||
+      FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, nullptr,
+                              reinterpret_cast<void**>(client.GetAddressOf()))) ||
+      FAILED(client->GetMixFormat(&format)) || !format) return false;
+  const auto result = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_NOPERSIST,
+                                         0, 0, format, nullptr);
+  CoTaskMemFree(format);
+  return SUCCEEDED(result);
+}
+
 int list() {
   const auto root = installPath();
   const auto mic = regText(direct::configKey, L"EndpointId");
@@ -169,6 +189,9 @@ int list() {
   CablePins inputs, renders;
   const auto captures = serialize(enumerate(eCapture, inputs));
   const auto outputs = serialize(enumerate(eRender, renders));
+  const auto* cableInput = renders.playbackPin();
+  const bool paired = inputs.active.size() == 1 && cableInput;
+  const bool openFailed = paired && !canOpenCable(cableInput->id);
   DWORD armed = 0, boot = 0;
   const bool knownBoot = regNumber(L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters", L"BootId", boot);
   const auto pending = [=](const wchar_t* name) {
@@ -181,14 +204,17 @@ int list() {
   const auto boolean = [](bool value) { return value ? "true" : "false"; };
   const auto worker = installed(root) ? root + L"\\SoundDeckHost.exe" : L"";
   std::printf("{\"backend\":\"%s\",\"endpointId\":%s,\"placement\":%s,\"microphones\":%s,\"references\":%s,"
-              "\"worker\":%s,\"cableInstalled\":%s,\"cableReady\":%s,\"otherUser\":%s,\"armed\":%s,\"otherEffects\":%s,"
+              "\"worker\":%s,\"cableInstalled\":%s,\"cableReady\":%s,\"cableInputId\":%s,\"cableInputLabel\":%s,\"cableAmbiguous\":%s,"
+              "\"cableOpenFailed\":%s,\"otherUser\":%s,\"armed\":%s,\"otherEffects\":%s,"
               "\"restart\":%s,\"cableRestart\":%s,\"packageRestart\":%s,\"refreshRestart\":%s,\"audioUnavailable\":%s}\n",
               regText(audioKey, L"Backend") == L"windows-vbcable" ? "windows-vbcable" : "windows-apo",
               json(other ? L"" : mic).c_str(),
               json(other || mic.empty() ? L"" : regText(direct::configKey, L"Placement")).c_str(),
               captures.c_str(), outputs.c_str(),
               json(worker).c_str(), boolean(inputs.present || renders.present),
-              boolean(inputs.active == 1 && renders.active > 0), boolean(other),
+              boolean(paired && !openFailed), json(cableInput ? cableInput->id : L"").c_str(),
+              json(cableInput ? cableInput->label : L"").c_str(), boolean(renders.active.size() > 1 && !cableInput),
+              boolean(openFailed), boolean(other),
               boolean(regNumber(direct::stateKey, L"Armed", armed) && armed == 1),
               json(other || mic.empty() ? L"" : regText(direct::configKey, L"OtherEffects")).c_str(),
               boolean(refresh || packageRestart || cableRestart), boolean(cableRestart), boolean(packageRestart),

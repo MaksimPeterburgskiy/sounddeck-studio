@@ -226,6 +226,71 @@ describe("AudioEngine mic routing", () => {
     await engine.dispose();
   });
 
+  it("reports only an opened virtual output and recovers on a rescan without changing the setting", async () => {
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const virtual = FakeAudioContext.instances[1];
+    const open = deferred<void>();
+    virtual.setSinkId.mockReturnValueOnce(open.promise);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const configuring = engine.configure(playbackSettings, "cable");
+    await waitForMockCalls(virtual.setSinkId, 1);
+    expect(engine.getDeviceStatus().virtualOutput).toEqual({ deviceId: "cable", state: "connecting" });
+    open.reject(new DOMException("No output", "AbortError"));
+    await configuring;
+    expect(engine.getDeviceStatus().virtualOutput?.state).toBe("unavailable");
+    await engine.syncOutputDevices(id => id === "cable");
+    expect(engine.getDeviceStatus().virtualOutput).toEqual({ deviceId: "cable", state: "selected" });
+    virtual.dispatchEvent(new Event("error"));
+    expect(engine.getDeviceStatus().virtualOutput?.state).toBe("unavailable");
+    virtual.setSinkId.mockRejectedValueOnce(new DOMException("Driver busy", "AbortError"));
+    await engine.syncOutputDevices(() => true);
+    expect(engine.getDeviceStatus().virtualOutput?.state).toBe("unavailable");
+    await engine.syncOutputDevices(() => true);
+    expect(virtual.setSinkId.mock.calls.slice(-2)).toEqual([[{ type: "none" }], ["cable"]]);
+    expect(engine.getDeviceStatus().virtualOutput?.state).toBe("selected");
+    await engine.configure(playbackSettings, "");
+    expect(engine.getDeviceStatus().virtualOutput).toBeNull();
+    await engine.dispose();
+  });
+
+  it("keeps VB-CABLE unavailable when another app blocks playback after Windows accepts the selection", async () => {
+    vi.useFakeTimers();
+    const engine = new AudioEngine(playbackSettings, vi.fn());
+    const virtual = FakeAudioContext.instances[1];
+    virtual.currentTime = 1;
+    let played = 0.98;
+    Object.assign(virtual, { getOutputTimestamp: () => ({ contextTime: played }) });
+    try {
+      const opening = engine.configure(playbackSettings, "cable");
+      await vi.advanceTimersByTimeAsync(40);
+      expect(engine.getDeviceStatus().virtualOutput?.state).toBe("connecting");
+      // Chromium can resolve both setSinkId and resume before it emits this error.
+      virtual.dispatchEvent(new Event("error"));
+      await vi.advanceTimersByTimeAsync(40);
+      await opening;
+      expect(engine.getDeviceStatus().virtualOutput?.state).toBe("unavailable");
+
+      // A stuck resume must also finish without waiting forever for the device.
+      virtual.resume.mockReturnValueOnce(new Promise(() => {}));
+      const stalled = engine.syncOutputDevices(() => true);
+      await vi.advanceTimersByTimeAsync(2000);
+      await stalled;
+      expect(engine.getDeviceStatus().virtualOutput?.state).toBe("unavailable");
+
+      const recovery = engine.syncOutputDevices(() => true);
+      await vi.advanceTimersByTimeAsync(40);
+      expect(engine.getDeviceStatus().virtualOutput?.state).toBe("unavailable");
+      played = 1.05;
+      await vi.advanceTimersByTimeAsync(40);
+      await recovery;
+      expect(engine.getDeviceStatus().virtualOutput?.state).toBe("selected");
+      expect(virtual.state).toBe("suspended");
+    } finally {
+      vi.useRealTimers();
+      await engine.dispose();
+    }
+  });
+
   it("routes the microphone to the virtual sink even when soundboard virtual output starts disabled", async () => {
     const captured = fakeStream();
     const getUserMedia = vi.fn().mockResolvedValue(captured.stream);
@@ -574,6 +639,66 @@ describe("AudioEngine mic routing", () => {
       activeDeviceId: "default-device"
     });
 
+    await engine.dispose();
+  });
+
+  it("stops the cable's own return before routing fallback audio and recovers when the mic returns", async () => {
+    const loop = fakeStream({ deviceId: "default" });
+    Object.assign(loop.track, { label: "Default - Chat (VB-Audio Virtual Cable)" });
+    const mic = fakeStream({ deviceId: settings.microphoneDeviceId });
+    const getUserMedia = vi.fn().mockRejectedValueOnce(new DOMException("gone", "NotFoundError"))
+      .mockResolvedValueOnce(loop.stream).mockResolvedValueOnce(mic.stream);
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const engine = new AudioEngine(settings, vi.fn());
+    await engine.configure(settings, "cable");
+    expect(loop.track.stop).toHaveBeenCalledOnce();
+    expect(FakeAudioContext.instances[1].mediaSources).toHaveLength(0);
+    expect(engine.getDeviceStatus()).toMatchObject({
+      microphone: { state: "unavailable", cableLoopback: true }, virtualOutput: { state: "selected" }
+    });
+    await engine.retryPreferredDevices();
+    expect(engine.getDeviceStatus().microphone).toMatchObject({ state: "selected", activeDeviceId: settings.microphoneDeviceId });
+    expect(engine.getDeviceStatus().microphone.cableLoopback).toBeUndefined();
+    expect(liveMediaSources(FakeAudioContext.instances[1])[0]?.stream).toBe(mic.stream);
+    await engine.dispose();
+  });
+
+  it("stops an open cable return when switching from a saved output to managed VB-CABLE on the same device", async () => {
+    const manual = makeAudioSettings({ virtualOutputMode: "manual", virtualBackend: "manual", microphoneDeviceId: "" });
+    const getUserMedia = vi.fn(async () => {
+      const { stream, track } = fakeStream();
+      Object.assign(track, { label: "CABLE Output (VB-Audio Virtual Cable)" });
+      return stream;
+    });
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    const engine = new AudioEngine(manual, vi.fn());
+    await engine.configure(manual, "cable");
+    const virtual = FakeAudioContext.instances[1];
+    expect(liveMediaSources(virtual)).toHaveLength(1);
+
+    await engine.configure(makeAudioSettings({ microphoneDeviceId: "" }), "cable");
+    expect(liveMediaSources(virtual)).toHaveLength(0);
+    expect(engine.getDeviceStatus().microphone.cableLoopback).toBe(true);
+    await engine.dispose();
+  });
+
+  it("rechecks System default when Windows changes it, blocking only the paired adapter", async () => {
+    const independent = fakeStream();
+    const loop = fakeStream();
+    Object.assign(independent.track, { label: "CABLE Output (VB-Audio Virtual Cable)" });
+    Object.assign(loop.track, { label: "CABLE-B Output (VB-Audio Cable B)" });
+    const getUserMedia = vi.fn().mockResolvedValueOnce(independent.stream).mockResolvedValueOnce(loop.stream);
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    const dynamic = makeAudioSettings({ microphoneDeviceId: "" });
+    const engine = new AudioEngine(dynamic, vi.fn());
+    await engine.configure(dynamic, "cable-b", "CABLE-B Output");
+    const virtual = FakeAudioContext.instances[1];
+    expect(liveMediaSources(virtual)[0]?.stream).toBe(independent.stream);
+    await engine.retryPreferredDevices({ defaultMicChanged: true });
+    expect(liveMediaSources(virtual)).toHaveLength(0);
+    expect(loop.track.stop).toHaveBeenCalledOnce();
+    expect(engine.getDeviceStatus().microphone.cableLoopback).toBe(true);
     await engine.dispose();
   });
 

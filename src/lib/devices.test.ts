@@ -42,6 +42,17 @@ describe("virtual audio device detection", () => {
     expect(preferred([multi, device("audiooutput", multi.label, "other-multi")])).toBeNull();
   });
 
+  it("follows the Windows speaker name even when both playback devices are renamed", () => {
+    const speaker = device("audiooutput", "My Mix (VB-Audio Virtual Cable)", "stereo");
+    const multi = device("audiooutput", "CABLE In 16ch (VB-Audio Virtual Cable)", "multi");
+    const renamed = device("audiooutput", "CABLE Input (VB-Audio Virtual Cable)", "multi");
+    const routes = (...outputs: MediaDeviceInfo[]) => findVirtualAudioCandidates(outputs, "win32");
+    expect(preferredBaseCable(routes(multi, speaker))?.outputDeviceId).toBe("stereo");
+    expect(preferredBaseCable(routes(renamed, speaker), speaker.label)?.outputDeviceId).toBe("stereo");
+    expect(preferredBaseCable(routes(renamed, multi), speaker.label)).toBeNull();
+    expect(preferredBaseCable(routes(speaker, { ...renamed, label: speaker.label }), speaker.label)).toBeNull();
+  });
+
   it("pairs lettered VB-Audio endpoints and preserves the standard cable as the first choice", () => {
     const cableB = "CABLE-B Input (VB-Audio Cable B)";
     const standard = "CABLE In 16ch (VB-Audio Virtual Cable)";

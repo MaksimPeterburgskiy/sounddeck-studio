@@ -11,6 +11,10 @@ endif()
 install(TARGETS SoundDeckHost SoundDeckAudioSetup RUNTIME DESTINATION .)
 
 if(BUILD_TESTING)
+  add_executable(CablePinsTests cable-pins-test.cpp)
+  target_link_libraries(CablePinsTests PRIVATE direct_options)
+  add_test(NAME CablePinsTests COMMAND CablePinsTests)
+
   add_executable(DirectAudioBridgeTests audio-bridge-test.cpp)
   target_link_libraries(DirectAudioBridgeTests PRIVATE direct_options)
   add_test(NAME DirectAudioBridgeTests COMMAND DirectAudioBridgeTests)

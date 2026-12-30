@@ -64,6 +64,11 @@ export interface WindowsAudioState {
   setupAvailable: boolean;
   cableInstalled: boolean;
   cableReady?: boolean;
+  /** Windows identity and friendly name of the base cable's preferred playback device. */
+  cableInputId?: string;
+  cableInputLabel?: string;
+  cableAmbiguous?: boolean;
+  cableOpenFailed?: boolean;
   standaloneCable?: boolean;
   armed: boolean;
   otherUser: boolean;
@@ -271,6 +276,8 @@ export interface AudioSettings {
   /** Windows MMDevice IDs. Chromium MediaDeviceInfo IDs are a different namespace. */
   directMicEndpointId?: string;
   directMicReferenceId?: string;
+  /** Stable Windows identity of the browser mic used with VB-CABLE. */
+  microphoneEndpointId?: string;
   microphoneDeviceId: string;
   microphoneDeviceLabel: string;
   stopAllHotkey: string;
