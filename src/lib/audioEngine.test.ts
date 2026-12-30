@@ -934,6 +934,39 @@ describe("AudioEngine mic routing", () => {
     await engine.dispose();
   });
 
+  it("never monitors through the other VB-CABLE output, including after headphones disconnect", async () => {
+    const conflict = { deviceId: "other", isDefault: true };
+    const current = { ...settings, micPassthrough: false, cableConflict: conflict };
+    const engine = new AudioEngine(current, vi.fn());
+    const [monitor, cable] = FakeAudioContext.instances;
+    await engine.configure(current, "regular");
+    expect(monitor.sinkId).toEqual({ type: "none" });
+    expect(cable.sinkId).toBe("regular");
+    expect(engine.getDeviceStatus().monitor).toMatchObject({ state: "unavailable", cableConflict: true });
+
+    const headphones = { ...current, monitorDeviceId: "usb" };
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    monitor.setSinkId.mockRejectedValueOnce(new DOMException("Disconnected", "NotFoundError"));
+    await engine.configure(headphones, "regular");
+    expect(monitor.sinkId).toEqual({ type: "none" });
+    expect(engine.getDeviceStatus().monitor.requestedDeviceId).toBe("usb");
+    await engine.configure(headphones, "regular");
+    expect(monitor.sinkId).toBe("usb");
+    await engine.retryPreferredDevices({ recheckMonitor: true });
+    expect(monitor.sinkId).toEqual({ type: "none" });
+    expect(monitor.setSinkId).not.toHaveBeenCalledWith("");
+    await engine.retryPreferredDevices();
+    expect(monitor.sinkId).toBe("usb");
+
+    const explicit = { ...current, monitorDeviceId: "other", cableConflict: { ...conflict, isDefault: false } };
+    await engine.configure(explicit, "regular");
+    expect(monitor.sinkId).toEqual({ type: "none" });
+    await engine.configure({ ...current, cableConflict: undefined }, "regular");
+    expect(monitor.sinkId).toBe("");
+    expect(engine.getDeviceStatus().monitor.state).toBe("selected");
+    await engine.dispose();
+  });
+
   it("reports monitor fallback when the selected output fails and the system default succeeds", async () => {
     const captured = fakeStream({ deviceId: "device-1" });
     const getUserMedia = vi.fn().mockResolvedValue(captured.stream);
@@ -1477,6 +1510,20 @@ describe("AudioEngine mic filter chain", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("releases the default speaker from a running manual filter when switching to VB-CABLE", async () => {
+    const mic = fakeStream();
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn().mockResolvedValue(mic.stream) } });
+    const filtered = makeAudioSettings({ micChain: [highPass] });
+    const manual = makeAudioSettings({ ...filtered, virtualOutputMode: "manual", virtualBackend: "manual" });
+    const engine = new AudioEngine(manual, vi.fn());
+    await engine.configure(manual, "saved-output");
+    const [, cable, chain] = FakeAudioContext.instances;
+    await engine.configure(filtered, "regular");
+    expect(chain.sinkId).toEqual({ type: "none" });
+    expect(liveStreams(cable)).toEqual([chain.mediaDestinations[0].stream]);
+    await engine.dispose();
   });
 
   it("builds the chain on demand, updates it in place, and drops it when the mic closes", async () => {

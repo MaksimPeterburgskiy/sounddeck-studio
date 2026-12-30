@@ -3,19 +3,21 @@ import type { AudioDeviceStatus } from "./audioEngine";
 import { findVirtualAudioCandidates, getDefaultDeviceLabel, normalizeSelectableDeviceId, preferredBaseCable, vbCableCaptureName, type VirtualAudioCandidate } from "./devices";
 
 export type WindowsAudioScan = WindowsAudioState & { browserCableLabel?: string };
+export type CableOutputConflict = { deviceId: string; isDefault: boolean };
 
-// Chromium uses the Windows default speaker as its echo reference. VB-CABLE's
-// two playback devices cannot both be open, even when both are listed as ready.
-export function shouldPauseCableEcho(settings: AudioSettings, devices: MediaDeviceInfo[]) {
-  if (!settings.echoCancellationEnabled || settings.virtualOutputMode !== "managed" ||
-      settings.virtualBackend !== "windows-vbcable") return false;
-  const speaker = getDefaultDeviceLabel(devices, "audiooutput");
-  if (vbCableCaptureName(speaker) !== "CABLE Output") return false;
-  // A busy speaker can clear the selected ID. Don't reopen the competing
-  // device while waiting for the next scan to restore the regular cable.
-  return devices.some(d => d.kind === "audiooutput" && normalizeSelectableDeviceId(d.deviceId) &&
-    (!settings.virtualOutputDeviceId || d.deviceId === settings.virtualOutputDeviceId) &&
-    d.label !== speaker && vbCableCaptureName(d.label) === "CABLE Output");
+// The two playback devices on the base adapter can't open at the same time.
+// Chromium also uses the Windows default speaker for echo cancellation.
+export function conflictingCableOutput(
+  settings: AudioSettings, devices: MediaDeviceInfo[], cableInputLabel?: string
+): CableOutputConflict | undefined {
+  if (settings.virtualOutputMode !== "managed" || settings.virtualBackend !== "windows-vbcable") return;
+  const outputs = devices.filter(d => d.kind === "audiooutput" && normalizeSelectableDeviceId(d.deviceId));
+  // While the regular speaker is busy, the browser ID can be empty but
+  // the Windows probe still supplies its name.
+  const selected = outputs.find(d => d.deviceId === settings.virtualOutputDeviceId)?.label || cableInputLabel;
+  if (!selected || vbCableCaptureName(selected) !== "CABLE Output") return;
+  const other = outputs.find(d => d.label !== selected && vbCableCaptureName(d.label) === "CABLE Output");
+  if (other) return { deviceId: other.deviceId, isDefault: getDefaultDeviceLabel(devices, "audiooutput") === other.label };
 }
 
 export function windowsCableCandidate(devices: MediaDeviceInfo[], state: WindowsAudioScan) {

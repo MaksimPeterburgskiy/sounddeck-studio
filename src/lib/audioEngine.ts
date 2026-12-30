@@ -9,8 +9,11 @@ import { MicChain, analyserPeakDb, type MicMeterReading } from "./micChain";
 import { activeMicChainCount } from "./micFilters";
 import { DirectMicBridge, directMicConfig } from "./directMic";
 import { analyzePcmWav } from "./pcmWav";
-import { isCableCapture, isDirectMic } from "./windowsAudio";
+import { isCableCapture, isDirectMic, type CableOutputConflict } from "./windowsAudio";
 import { makeWaveform } from "./waveform";
+
+// The conflict comes from the current Windows scan and is never saved.
+type EngineSettings = AudioSettings & { cableConflict?: CableOutputConflict };
 
 interface ReverbTap {
   destination: GainNode;
@@ -126,7 +129,7 @@ export interface DeviceRouteStatus {
 
 export interface AudioDeviceStatus {
   microphone: DeviceRouteStatus & { cableLoopback?: boolean };
-  monitor: DeviceRouteStatus;
+  monitor: DeviceRouteStatus & { cableConflict?: boolean };
   virtualOutput: { deviceId: string; state: "connecting" | "selected" | "unavailable" } | null;
 }
 
@@ -224,7 +227,7 @@ export class AudioEngine {
   private micAppliedVirtualSinkId = "";
   private micAppliedVirtualSinkReady = false;
   private disposed = false;
-  private settings: AudioSettings;
+  private settings: EngineSettings;
   // A new monitor context uses the system default until a sink switch is attempted.
   private monitorSinkReady = true;
   private virtualSinkId = "";
@@ -236,7 +239,7 @@ export class AudioEngine {
   private deviceStatus: AudioDeviceStatus;
 
   constructor(
-    settings: AudioSettings,
+    settings: EngineSettings,
     statusCallback: (status: EngineStatus, activeSoundIds: string[], playback: ControlPlaybackVoice[]) => void,
     processingStatusCallback: (status: MicrophoneProcessingStatus) => void = () => undefined,
     deviceStatusCallback: (status: AudioDeviceStatus) => void = () => undefined
@@ -292,7 +295,7 @@ export class AudioEngine {
     this.applyBusVolumes();
   }
 
-  async configure(settings: AudioSettings, virtualSinkId: string, cableOutput = "CABLE Output") {
+  async configure(settings: EngineSettings, virtualSinkId: string, cableOutput = "CABLE Output") {
     if (this.disposed) return;
     const generation = this.configureGeneration + 1;
     this.configureGeneration = generation;
@@ -307,6 +310,8 @@ export class AudioEngine {
     this.applyBusVolumes();
     this.applyMicVolumes();
     const monitor = this.applyMonitorSink(generation);
+    // A filter started in manual mode can outlive the output change.
+    if (pairedCableOutput && this.micChain) await this.selectSilentSink(this.micChain.context);
     if (route) await Promise.all([route, monitor]);
     else await monitor;
     if (generation !== this.configureGeneration || this.disposed) {
@@ -1518,18 +1523,23 @@ export class AudioEngine {
     // never settles, and selecting the same ID again succeeds without doing
     // anything. Only another sink revives it. Don't try the missing one first:
     // Chromium would then reject it for a few more seconds after it comes back.
-    const result = await this.setSink(this.monitorContext, missing ? "" : requestedDeviceId, !missing);
-    if (missing) {
-      // If even the default is unavailable, keep the other half of a dual
-      // route playing while the headphones are disconnected.
-      if (result === "failed" && generation === this.configureGeneration) await this.selectSilentSink(this.monitorContext);
-      this.resumeRetainedOutput(this.monitorContext);
+    const other = this.settings.cableConflict;
+    const id = missing ? "" : requestedDeviceId;
+    const blocked = id ? id === other?.deviceId : other?.isDefault;
+    const result = blocked ? "failed" : await this.setSink(this.monitorContext, id, !missing && !other?.isDefault);
+    // Monitoring can keep a speaker open even at zero volume. A missing
+    // headset must not fall back to the other half of the same cable.
+    const cableConflict = result === "failed" && (blocked || other?.isDefault);
+    if (result === "failed" && (missing || cableConflict) && generation === this.configureGeneration) {
+      await this.selectSilentSink(this.monitorContext);
     }
+    if (missing) this.resumeRetainedOutput(this.monitorContext);
     if (generation !== this.configureGeneration || this.disposed) return;
     this.monitorSinkReady = result !== "failed";
     const sinkId = (this.monitorContext as { sinkId?: unknown }).sinkId;
     this.setMonitorDeviceStatus({
       state: result === "failed" ? "unavailable" : missing ? "fallback" : result,
+      ...(cableConflict && { cableConflict: true }),
       requestedDeviceId,
       activeDeviceId: typeof sinkId === "string" ? sinkId : ""
     });
@@ -1628,7 +1638,7 @@ export class AudioEngine {
     return this.hasDirectEndpoint() ? this.settings.directMicEndpointId! : normalizeSelectableDeviceId(this.settings.microphoneDeviceId);
   }
 
-  private selectVirtualRoute(settings: AudioSettings, virtualSinkId: string) {
+  private selectVirtualRoute(settings: EngineSettings, virtualSinkId: string) {
     const direct = isDirectMic(settings);
     const changedBackend = direct !== isDirectMic(this.settings);
     const endpointId = direct ? settings.directMicEndpointId || "" : "";
@@ -2155,10 +2165,11 @@ export class AudioEngine {
     this.deviceStatusCallback(this.deviceStatus);
   }
 
-  private setMonitorDeviceStatus(status: DeviceRouteStatus) {
+  private setMonitorDeviceStatus(status: AudioDeviceStatus["monitor"]) {
     const current = this.deviceStatus.monitor;
     if (
       status.state === current.state &&
+      status.cableConflict === current.cableConflict &&
       status.requestedDeviceId === current.requestedDeviceId &&
       status.activeDeviceId === current.activeDeviceId
     ) return;
