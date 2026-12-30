@@ -1555,6 +1555,30 @@ describe("AudioEngine mic filter chain", () => {
     expect(setCableFilterTimers.mock.calls).toEqual([[true], [false], [true], [false]]);
   });
 
+  it("keeps a filter running if Windows reverses a speaker change before audio restarts", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn(async () => fakeStream().stream) } });
+    const filtered = makeAudioSettings({ micChain: [highPass] });
+    const engine = new AudioEngine(filtered, vi.fn());
+    await engine.configure(filtered, "regular");
+    const [, , chain] = FakeAudioContext.instances;
+    // Chromium resolves setSinkId before restoring the previous running state.
+    // Another switch in that interval sees a suspended context and leaves it so.
+    chain.setSinkId.mockImplementation(async (id) => {
+      const wasRunning = chain.state === "running";
+      chain.sinkId = id;
+      await chain.suspend();
+      if (wasRunning) setTimeout(() => { if (chain.sinkId === id) void chain.resume(); }, 5);
+    });
+    await engine.configure({ ...filtered, cableConflict: { deviceId: "other", isDefault: true } }, "regular");
+    const restored = engine.configure(filtered, "regular");
+    await vi.advanceTimersByTimeAsync(100);
+    await restored;
+    expect(chain.sinkId).toBe("");
+    expect(chain.state).toBe("running");
+    await engine.dispose();
+  });
+
   it("builds the chain on demand, updates it in place, and drops it when the mic closes", async () => {
     const captured = fakeStream();
     const getUserMedia = vi.fn().mockResolvedValue(captured.stream);

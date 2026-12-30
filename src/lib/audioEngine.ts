@@ -321,9 +321,7 @@ export class AudioEngine {
     this.applyBusVolumes();
     this.applyMicVolumes();
     const monitor = this.applyMonitorSink(generation);
-    const filter = this.syncMicChainSink();
-    if (route || filter) await Promise.all([route, monitor, filter]);
-    else await monitor;
+    await Promise.all([route, monitor, this.syncMicChainSink()]);
     if (generation !== this.configureGeneration || this.disposed) {
       await this.restoreLatestSinks();
       return;
@@ -2019,10 +2017,20 @@ export class AudioEngine {
 
   // A running filter can outlive a change of either the Windows speaker or
   // the mic route. Keep its hardware clock whenever the speaker is usable.
-  private syncMicChainSink() {
+  private async syncMicChainSink() {
     this.syncCableFilterTimers();
     const context = this.micChain?.context;
     if (!context) return;
+    // Chromium resolves setSinkId before restarting the clock. Another switch
+    // during that gap can leave the filter suspended until the mic is closed.
+    if (context.state === "suspended") {
+      const deadline = performance.now() + 500;
+      while (context.state === "suspended" && performance.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        if (this.disposed || context !== this.micChain?.context) return;
+      }
+      if (context.state === "suspended") void context.resume().catch(() => undefined);
+    }
     if (needsSilentMicSink(this.settings)) return this.selectSilentSink(context);
     if (typeof (context as { sinkId?: unknown }).sinkId === "object") return this.setSink(context, "", false);
   }
