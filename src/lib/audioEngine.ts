@@ -272,7 +272,8 @@ export class AudioEngine {
     for (const context of [this.monitorContext, this.virtualContext]) {
       context.addEventListener("error", () => {
         this.interruptedOutputs.add(context);
-        if (context === this.virtualContext && this.virtualSinkReady && !this.disposed) {
+        // Only managed VB-CABLE schedules a retry for a render error.
+        if (context === this.virtualContext && this.pairedCableOutput && this.virtualSinkReady && !this.disposed) {
           this.setVirtualOutputStatus("unavailable");
           this.applyBusVolumes();
           this.connectMicRoutes();
@@ -295,8 +296,12 @@ export class AudioEngine {
     if (this.disposed) return;
     const generation = this.configureGeneration + 1;
     this.configureGeneration = generation;
-    this.pairedCableOutput = settings.virtualOutputMode === "managed" && settings.virtualBackend === "windows-vbcable"
+    const pairedCableOutput = settings.virtualOutputMode === "managed" && settings.virtualBackend === "windows-vbcable"
       ? cableOutput : "";
+    // A saved manual route can already be using this sink. Recheck its
+    // open microphone against the new cable even if neither device ID changed.
+    if (pairedCableOutput !== this.pairedCableOutput) this.micAppliedSettings = undefined;
+    this.pairedCableOutput = pairedCableOutput;
     // Mutes and bus gains take effect even while asynchronous routes are opening.
     const route = this.selectVirtualRoute(settings, virtualSinkId);
     this.applyBusVolumes();

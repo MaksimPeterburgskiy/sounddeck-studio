@@ -621,6 +621,19 @@ describe("AudioEngine output routing", () => {
     await engine.dispose();
   });
 
+  it("keeps a manual output playable after a transient error without a device change", async () => {
+    const settings = makeAudioSettings({ ...dualRouteSettings, virtualOutputMode: "manual", virtualBackend: "manual" });
+    const engine = new AudioEngine(settings, vi.fn());
+    await engine.configure(settings, "saved-output");
+    virtualContext().dispatchEvent(new Event("error"));
+
+    expect(await engine.play(makeSound({ outputTarget: "virtual" }))).toEqual(expect.any(String));
+    expect(await engine.play(makeSound({ outputTarget: "both" }))).toEqual(expect.any(String));
+    expect(virtualContext().bufferSources).toHaveLength(2);
+    expect(monitorContext().bufferSources).toHaveLength(1);
+    await engine.dispose();
+  });
+
   it("releases a play stuck on an output that returned before the device scan", async () => {
     const settings = { ...dualRouteSettings, monitorDeviceId: "headphones" };
     const engine = new AudioEngine(settings, vi.fn());

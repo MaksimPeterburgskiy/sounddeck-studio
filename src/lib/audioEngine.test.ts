@@ -664,6 +664,25 @@ describe("AudioEngine mic routing", () => {
     await engine.dispose();
   });
 
+  it("stops an open cable return when switching from a saved output to managed VB-CABLE on the same device", async () => {
+    const manual = makeAudioSettings({ virtualOutputMode: "manual", virtualBackend: "manual", microphoneDeviceId: "" });
+    const getUserMedia = vi.fn(async () => {
+      const { stream, track } = fakeStream();
+      Object.assign(track, { label: "CABLE Output (VB-Audio Virtual Cable)" });
+      return stream;
+    });
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    const engine = new AudioEngine(manual, vi.fn());
+    await engine.configure(manual, "cable");
+    const virtual = FakeAudioContext.instances[1];
+    expect(liveMediaSources(virtual)).toHaveLength(1);
+
+    await engine.configure(makeAudioSettings({ microphoneDeviceId: "" }), "cable");
+    expect(liveMediaSources(virtual)).toHaveLength(0);
+    expect(engine.getDeviceStatus().microphone.cableLoopback).toBe(true);
+    await engine.dispose();
+  });
+
   it("rechecks System default when Windows changes it, blocking only the paired adapter", async () => {
     const independent = fakeStream();
     const loop = fakeStream();
