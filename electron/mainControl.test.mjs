@@ -201,6 +201,8 @@ describe("main-process external control lifecycle", () => {
     expect(() => app.invoke("audio:directReport", foreign, 1, true, token)).toThrow("Untrusted IPC sender");
     expect(() => app.invoke("audio:directReporting", app.event, true, "obsolete")).toThrow("Obsolete audio document");
     expect(() => app.invoke("audio:directConfigure", app.event, {}, "obsolete")).toThrow("Obsolete audio document");
+    expect(() => app.invoke("audio:cableFilterTimers", app.event, true, "obsolete")).toThrow("Obsolete audio document");
+    const cableTimers = vi.spyOn(app.mic, "setCableFilterTimers");
     expect(app.onAudio(packet)).toBe(true);
     for (let i = 0; i < 32; i++) app.onAudio(packet);
     expect(app.onAudio(packet)).toBe(false);
@@ -211,6 +213,7 @@ describe("main-process external control lifecycle", () => {
     app.invoke("audio:directMix", app.event, packet, token);
     expect(app.mix).toHaveBeenCalledWith(packet);
     app.window.webContents.emit("render-process-gone");
+    expect(cableTimers).toHaveBeenCalledWith(false);
     expect(app.onAudio(packet)).toBe(false);
     app.documentLoaded();
     expect(app.onAudio(packet)).toBe(true);

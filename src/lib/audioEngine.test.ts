@@ -1481,6 +1481,7 @@ describe("AudioEngine mic routing", () => {
 });
 
 describe("AudioEngine mic filter chain", () => {
+  const setCableFilterTimers = vi.fn(async (_active: boolean) => undefined);
   const highPass: MicFilter = { id: "hp", type: "highPass", enabled: true, params: { frequencyHz: 80, slope: 24 } };
   const gain: MicFilter = { id: "trim", type: "gain", enabled: true, params: { gainDb: 6 } };
   const compressor: MicFilter = {
@@ -1503,8 +1504,9 @@ describe("AudioEngine mic filter chain", () => {
     vi.stubGlobal("OfflineAudioContext", FakeOfflineAudioContext);
     vi.stubGlobal("AudioWorkletNode", FakeAudioWorkletNode);
     vi.stubGlobal("Worker", FakeWorker);
+    setCableFilterTimers.mockClear();
     vi.stubGlobal("window", {
-      sounddeck: { getNoiseSuppressionAssets: vi.fn(async () => ({ wasm: new ArrayBuffer(8), model: new ArrayBuffer(8) })) }
+      sounddeck: { setCableFilterTimers, getNoiseSuppressionAssets: vi.fn(async () => ({ wasm: new ArrayBuffer(8), model: new ArrayBuffer(8) })) }
     });
   });
 
@@ -1523,13 +1525,34 @@ describe("AudioEngine mic filter chain", () => {
     await engine.configure(manual, "saved-output");
     const [, cable, chain] = FakeAudioContext.instances;
     const conflict = { deviceId: "other", isDefault: true };
+    expect(setCableFilterTimers).not.toHaveBeenCalled();
     await engine.configure({ ...filtered, cableConflict: conflict }, "regular");
     expect(chain.sinkId).toEqual({ type: "none" });
+    expect(setCableFilterTimers).toHaveBeenLastCalledWith(true);
     expect(liveStreams(cable)).toEqual([chain.mediaDestinations[0].stream]);
     await engine.configure({ ...filtered, cableConflict: { ...conflict, isDefault: false } }, "regular");
     expect(chain.sinkId).toBe("");
+    expect(setCableFilterTimers).toHaveBeenLastCalledWith(false);
     expect(liveStreams(cable)).toEqual([chain.mediaDestinations[0].stream]);
     await engine.dispose();
+  });
+
+  it("keeps minimized cable filters in time only while the microphone is in use", async () => {
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn(async () => fakeStream().stream) } });
+    const current = { ...makeAudioSettings({ micChain: [highPass] }), cableConflict: { deviceId: "other", isDefault: true } };
+    const engine = new AudioEngine(current, vi.fn());
+    await engine.configure(current, "regular");
+    const [, cable, chain] = FakeAudioContext.instances;
+    expect(chain.sinkId).toEqual({ type: "none" });
+    expect(setCableFilterTimers).toHaveBeenCalledExactlyOnceWith(true);
+    await engine.syncOutputDevices(() => false);
+    await engine.syncOutputDevices(id => id === "regular");
+    expect(chain.state).toBe("running");
+    expect(liveStreams(cable)).toEqual([chain.mediaDestinations[0].stream]);
+    await engine.setCableCaptureDemand(false);
+    await engine.setCableCaptureDemand(true);
+    await engine.dispose();
+    expect(setCableFilterTimers.mock.calls).toEqual([[true], [false], [true], [false]]);
   });
 
   it("builds the chain on demand, updates it in place, and drops it when the mic closes", async () => {

@@ -164,6 +164,7 @@ function resetControlRenderer(restoreMic = false) {
   controlRenderer.cancelPending();
   externalControl.setDocument(null);
   cableCaptureDemandSupervisor.setEndpoint(null);
+  directMic.setCableFilterTimers(false);
   queuedMicInputs = 0;
   return windowsAudio.reset(restoreMic);
 }
@@ -1398,6 +1399,9 @@ handleAudioIpc("audio:directReport", (_, id, send) => windowsAudio.reports?.repo
 handleAudioIpc("audio:directReporting", (_, enabled) => windowsAudio.reports?.reporting(enabled) ?? null);
 handleAudioIpc("audio:cancelEffects", (_, id) => windowsAudio.cancelEffects(id));
 handleAudioIpc("audio:directConfigure", (current, config) => windowsAudio.configure(config, current));
+handleAudioIpc("audio:cableFilterTimers", (_, active) => {
+  if (process.platform === "win32" && typeof active === "boolean") directMic.setCableFilterTimers(active);
+});
 
 ipcMain.on("audio:directReceipt", (event, token) => {
   if (!ownsAudioDocument(token) || !isTrustedIpcSender(event, mainWindow?.webContents, trustedRendererPolicy)) return;

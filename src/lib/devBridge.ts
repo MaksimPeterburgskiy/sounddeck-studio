@@ -104,6 +104,7 @@ export function installDevBridge() {
     async configureDirectMic(config) {
       return { endpointId: config.endpointId, listening: false, state: config.active ? "unavailable" : "off", echoCancellation: "disabled" };
     },
+    async setCableFilterTimers() {},
     onEffectsChoice: () => () => {},
     directReport: async () => null,
     directReporting: async () => null,

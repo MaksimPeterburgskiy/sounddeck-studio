@@ -82,6 +82,7 @@ function createRendererTimers(executable, spawnFn) {
 
 function createDirectMic({ onStatus, onAudio, timerHost, rendererPid = () => 0, spawnFn = spawn }) {
   const setRendererTimers = createRendererTimers(timerHost, spawnFn);
+  let cableFilterTimers = false;
   let workerPath = "";
   let endpoint = "";
   let desired = null;
@@ -105,9 +106,15 @@ function createDirectMic({ onStatus, onAudio, timerHost, rendererPid = () => 0, 
     generation++;
   }
 
-  function update(state, message, bits = 0, problem = 0) {
+  // Direct and VB-CABLE can briefly overlap during a mode change. Both
+  // silent contexts need the same timer policy on the same renderer.
+  function syncRendererTimers(state = status.state) {
     const processing = state === "active" && (desired.capture || desired.clips);
-    setRendererTimers(processing ? rendererPid() : 0);
+    setRendererTimers(processing || cableFilterTimers ? rendererPid() : 0);
+  }
+
+  function update(state, message, bits = 0, problem = 0) {
+    syncRendererTimers(state);
     const next = {
       state, message, endpointId: desired?.endpointId || "", listening: Boolean(bits & 8),
       muted: problem === 4, effectUnverified: problem === 3,
@@ -303,6 +310,10 @@ function createDirectMic({ onStatus, onAudio, timerHost, rendererPid = () => 0, 
   }
 
   return {
+    setCableFilterTimers(active) {
+      cableFilterTimers = active;
+      syncRendererTimers();
+    },
     select(path, id) {
       if (workerPath === path && endpoint === id) return;
       if (desired) stop();

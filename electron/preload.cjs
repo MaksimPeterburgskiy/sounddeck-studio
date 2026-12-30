@@ -85,6 +85,7 @@ contextBridge.exposeInMainWorld("sounddeck", {
   onEffectsChoice: (callback) => audioSubscription("audio:effectsChoice", callback),
   cancelEffectsChoice: (id) => audioRequest("audio:cancelEffects", id),
   configureDirectMic: (config) => audioRequest("audio:directConfigure", config),
+  setCableFilterTimers: (active) => audioRequest("audio:cableFilterTimers", active),
   onDirectMicStatus: (callback) => audioSubscription("audio:directStatus", callback),
   onDirectMicAudio: (callback) => audioSubscription("audio:directInput", callback),
   sendDirectMicAudio: (packet) => { void controlReadyToken.then((token) => ipcRenderer.send("audio:directMix", packet, token)); },

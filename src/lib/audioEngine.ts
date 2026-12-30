@@ -217,6 +217,7 @@ export class AudioEngine {
   private micChain?: MicChain;
   private micChainCreating?: Promise<void>;
   private micChainFailed = false;
+  private cableFilterTimers = false;
   private recorderLeases = 0;
   private cableCaptureDemand: boolean | null = null;
   private monitorBypass = false;
@@ -1620,7 +1621,7 @@ export class AudioEngine {
   private async restoreLatestSinks() {
     while (!this.disposed) {
       const generation = this.configureGeneration;
-      await this.applyMonitorSink(generation);
+      await Promise.all([this.applyMonitorSink(generation), this.syncMicChainSink()]);
       if (this.disposed) return;
       if (generation !== this.configureGeneration) continue;
       if (isDirectMic(this.settings)) {
@@ -2019,10 +2020,20 @@ export class AudioEngine {
   // A running filter can outlive a change of either the Windows speaker or
   // the mic route. Keep its hardware clock whenever the speaker is usable.
   private syncMicChainSink() {
+    this.syncCableFilterTimers();
     const context = this.micChain?.context;
     if (!context) return;
     if (needsSilentMicSink(this.settings)) return this.selectSilentSink(context);
     if (typeof (context as { sinkId?: unknown }).sinkId === "object") return this.setSink(context, "", false);
+  }
+
+  // Windows can throttle a silent context while minimized. A filter chain
+  // stays in the mic path even after the last filter is switched off.
+  private syncCableFilterTimers() {
+    const active = Boolean(this.settings.cableConflict?.isDefault && this.micChain && this.micStream);
+    if (active === this.cableFilterTimers) return;
+    this.cableFilterTimers = active;
+    void window.sounddeck.setCableFilterTimers(active).catch(() => undefined);
   }
 
   private async createMicChain() {
@@ -2052,6 +2063,7 @@ export class AudioEngine {
   }
 
   private refreshChainStatus() {
+    this.syncCableFilterTimers();
     const open = Boolean(this.micStream || this.direct?.wantsCapture);
     const chain = this.direct && this.micChainFailed ? undefined : this.micChain;
     const chainState: MicrophoneProcessingStatus["filterChain"] = !open
