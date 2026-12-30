@@ -43,7 +43,45 @@ function header(kind, revision, epoch = 0, seq = 0, size = HEADER) {
   return packet;
 }
 
-function createDirectMic({ onStatus, onAudio, spawnFn = spawn }) {
+// The streaming worker can be killed without cleanup on a route change. Use
+// the app's bundled host for the timer request so an old installed worker or
+// a worker crash cannot leave the renderer pinned to high resolution.
+function createRendererTimers(executable, spawnFn) {
+  let wanted = 0, release;
+
+  function start() {
+    if (!wanted) return;
+    let timer;
+    try {
+      timer = spawnFn(executable, ["--renderer-timers", String(wanted)],
+        { windowsHide: true, stdio: ["pipe", "ignore", "ignore"] });
+    } catch { return; }
+    let closing = false;
+    release = () => {
+      if (closing) return;
+      closing = true;
+      timer.stdin.end();
+    };
+    // Timing is best effort. Never restart the microphone on a policy error.
+    timer.on("error", () => {});
+    timer.stdin.on("error", () => {});
+    timer.once("close", () => {
+      release = undefined;
+      // Finish restoring the previous request before starting another one.
+      if (closing) start();
+    });
+  }
+
+  return (pid) => {
+    if (wanted === pid) return;
+    wanted = pid;
+    if (release) release();
+    else start();
+  };
+}
+
+function createDirectMic({ onStatus, onAudio, timerHost, rendererPid = () => 0, spawnFn = spawn }) {
+  const setRendererTimers = createRendererTimers(timerHost, spawnFn);
   let workerPath = "";
   let endpoint = "";
   let desired = null;
@@ -68,6 +106,8 @@ function createDirectMic({ onStatus, onAudio, spawnFn = spawn }) {
   }
 
   function update(state, message, bits = 0, problem = 0) {
+    const processing = state === "active" && (desired.capture || desired.clips);
+    setRendererTimers(processing ? rendererPid() : 0);
     const next = {
       state, message, endpointId: desired?.endpointId || "", listening: Boolean(bits & 8),
       muted: problem === 4, effectUnverified: problem === 3,

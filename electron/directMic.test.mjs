@@ -15,7 +15,7 @@ const packet = (kind, revision, epoch, seq) => {
 const status = (revision) => packet(4, revision, 2 | 8 | 16, 0);
 const output = (input) => ({ ...input, voice: new Float32Array(960).fill(.5), clips: new Float32Array(960).fill(.25) });
 
-function fixture() {
+function fixture(options = {}) {
   const children = [], audio = [], states = [];
   const spawnFn = vi.fn(() => {
     const child = Object.assign(new EventEmitter(), {
@@ -26,7 +26,7 @@ function fixture() {
     children.push(child);
     return child;
   });
-  const direct = createDirectMic({ spawnFn, onStatus: (value) => states.push(value), onAudio: (value) => audio.push(value) });
+  const direct = createDirectMic({ ...options, spawnFn, onStatus: (value) => states.push(value), onAudio: (value) => audio.push(value) });
   direct.select("SoundDeckHost.exe", id);
   return { direct, children, audio, states, spawnFn };
 }
@@ -34,6 +34,56 @@ function fixture() {
 describe("Direct microphone host", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  it("keeps renderer timers only while Direct is processing audio", () => {
+    const { direct, children, spawnFn } = fixture({ timerHost: "bundled.exe", rendererPid: () => 42 });
+    direct.configure({ ...config, capture: false, voice: false });
+    const { stdout } = children[0];
+    stdout.emit("data", packet(4, 1, 1, 0)); // waiting for a listener
+    expect(children).toHaveLength(1);
+    stdout.emit("data", status(1));
+    expect(spawnFn).toHaveBeenLastCalledWith("bundled.exe", ["--renderer-timers", "42"], expect.anything());
+    const timers = children[1];
+    direct.configure({ ...config, clips: false });
+    stdout.emit("data", status(2));
+    expect(children).toHaveLength(2);
+    expect(timers.stdin.end).not.toHaveBeenCalled();
+    direct.configure({ ...config, capture: false, voice: false, clips: false });
+    stdout.emit("data", status(3));
+    expect(timers.stdin.end).toHaveBeenCalledOnce();
+    timers.emit("close", 0);
+    expect(children).toHaveLength(2);
+    direct.stop();
+  });
+
+  it("waits for timer restoration before reacquiring on a quick reconnect", () => {
+    const { direct, children } = fixture({ timerHost: "bundled.exe", rendererPid: () => 42 });
+    direct.configure(config);
+    children[0].stdout.emit("data", status(1));
+    children[0].emit("close", 1);
+    expect(children[1].stdin.end).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(250);
+    children[2].stdout.emit("data", status(1));
+    expect(children[1].stdin.end).toHaveBeenCalledOnce();
+    expect(children).toHaveLength(3);
+    children[1].emit("close", 0);
+    expect(children).toHaveLength(4);
+    direct.stop();
+    expect(children[3].stdin.end).toHaveBeenCalledOnce();
+  });
+
+  it("continues mixing without retrying a failed timer request on every status", () => {
+    const { direct, children, audio } = fixture({ timerHost: "bundled.exe", rendererPid: () => 42 });
+    direct.configure(config);
+    const { stdout } = children[0];
+    stdout.emit("data", status(1));
+    children[1].emit("error", new Error("Unavailable"));
+    children[1].emit("close", 1);
+    stdout.emit("data", Buffer.concat([status(1), packet(1, 1, 3, 1)]));
+    expect(children).toHaveLength(2);
+    expect(direct.mix(output(audio[0]))).toBe(true);
+    direct.stop();
+  });
 
   it("reassembles arbitrary pipe fragments and returns just one response per current input", async () => {
     const { direct, audio, children, spawnFn } = fixture();

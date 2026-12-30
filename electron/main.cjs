@@ -231,7 +231,16 @@ const cableCaptureDemandSupervisor = createCableCaptureDemandSupervisor({
 });
 
 let queuedMicInputs = 0;
+const audioHost = app.isPackaged
+  ? path.join(process.resourcesPath, "native-tools", "SoundDeckHost.exe")
+  : path.join(__dirname, "..", "tmp", "native-tools", "win32-x64", "SoundDeckHost.exe");
 const directMic = createDirectMic({
+  timerHost: audioHost,
+  rendererPid: () => {
+    if (!controlRendererToken || !mainWindow || mainWindow.isDestroyed()) return 0;
+    const contents = mainWindow.webContents;
+    return contents.isDestroyed() ? 0 : contents.getOSProcessId();
+  },
   onStatus: (status) => {
     if (controlRendererToken) sendToMainWindow("audio:directStatus", status);
   },
@@ -245,9 +254,7 @@ const directMic = createDirectMic({
 const windowsAudio = createWindowsAudio({
   platform: process.platform, arch: process.arch, portable: Boolean(process.env.PORTABLE_EXECUTABLE_DIR),
   development: !app.isPackaged,
-  executable: app.isPackaged
-    ? path.join(process.resourcesPath, "native-tools", "SoundDeckHost.exe")
-    : path.join(__dirname, "..", "tmp", "native-tools", "win32-x64", "SoundDeckHost.exe"),
+  executable: audioHost,
   direct: directMic,
   reportOptions: {
     app: app.getVersion(), windows: Number(os.release().split(".")[2]),

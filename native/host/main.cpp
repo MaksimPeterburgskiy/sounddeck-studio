@@ -2,6 +2,7 @@
 // uses the protected copy next to the installed effect, never an app path
 // or an executable name provided by the renderer.
 #include "devices.h"
+#include "ipc.h"
 #include "../aec/echo.h"
 #include <audioclient.h>
 #include <initguid.h>
@@ -20,6 +21,32 @@
 namespace sounddeck {
 namespace {
 constexpr wchar_t audioKey[] = L"SOFTWARE\\SoundDeckStudio\\Audio";
+
+// Direct's silent Web Audio sink runs on the renderer's timers. Windows 11
+// can ignore its resolution requests when the window is minimized. Hold only
+// that policy bit while the desktop keeps this pipe open.
+int rendererTimers(const wchar_t* id) {
+  const auto input = GetStdHandle(STD_INPUT_HANDLE);
+  const DWORD pid = std::wcstoul(id, nullptr, 10);
+  if (!pid || std::to_wstring(pid) != id || GetFileType(input) != FILE_TYPE_PIPE) return 1;
+  direct::Handle renderer(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, FALSE, pid));
+  constexpr DWORD timers = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+  PROCESS_POWER_THROTTLING_STATE policy{PROCESS_POWER_THROTTLING_CURRENT_VERSION, 0, 0};
+  if (!renderer || !GetProcessInformation(renderer, ProcessPowerThrottling, &policy, sizeof(policy))) return 1;
+  const auto original = policy;
+  policy.ControlMask |= timers;
+  policy.StateMask &= ~timers;
+  if (!SetProcessInformation(renderer, ProcessPowerThrottling, &policy, sizeof(policy))) return 1;
+
+  char end;
+  DWORD count;
+  ReadFile(input, &end, 1, &count, nullptr);
+  // Chromium may have changed the renderer's CPU policy in the meantime.
+  if (!GetProcessInformation(renderer, ProcessPowerThrottling, &policy, sizeof(policy))) return 1;
+  policy.ControlMask = (policy.ControlMask & ~timers) | (original.ControlMask & timers);
+  policy.StateMask = (policy.StateMask & ~timers) | (original.StateMask & timers);
+  return SetProcessInformation(renderer, ProcessPowerThrottling, &policy, sizeof(policy)) ? 0 : 1;
+}
 
 std::wstring regText(const wchar_t* key, const wchar_t* name) {
   wchar_t value[256]{};
@@ -304,6 +331,7 @@ int wmain(int argc, wchar_t** argv) {
   using namespace sounddeck;
   if (argc < 2) return 1;
   const std::wstring op(argv[1]);
+  if (op == L"--renderer-timers" && argc == 3) return rendererTimers(argv[2]);
   if (FAILED(CoInitializeEx(nullptr, op == L"--setup" ? COINIT_APARTMENTTHREADED : COINIT_MULTITHREADED))) return 1;
   int code = 1;
   if (op == L"--list" && argc == 2) code = list();
