@@ -49,12 +49,12 @@ import { createAudioControlQueue } from "./lib/audioControlQueue";
 import { AudioEngine, disabledMicrophoneProcessingStatus } from "./lib/audioEngine";
 import { boardImportError, boardImportedMessage } from "./lib/boardFiles";
 import { CONTROL_DEFAULT_PORT } from "./lib/controlProtocol";
-import { beginAudioConfiguration, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
+import { beginAudioConfiguration, scheduleCableRetries, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
 import { createControlCancellation } from "./lib/controlCancellation";
 import { createBoardTriggers, SoundTriggers } from "./lib/soundTriggers";
 import type { ControlPlaybackResult, ControlPlaybackVoice, ControlSettingsPatch, ControlStatus } from "./lib/controlProtocol";
 import type { AudioDeviceStatus, MicrophoneProcessingStatus, ProcessedMicLease } from "./lib/audioEngine";
-import { findVirtualAudioCandidates, getDefaultDeviceLabel, isSelectableMediaDevice, normalizeMonitorDeviceId, normalizeSelectableDeviceId, vbCableCaptureName } from "./lib/devices";
+import { enumerateAudioDevices, findVirtualAudioCandidates, getDefaultDeviceLabel, isSelectableMediaDevice, normalizeMonitorDeviceId, normalizeSelectableDeviceId, vbCableCaptureName } from "./lib/devices";
 import type { VirtualAudioCandidate } from "./lib/devices";
 import { acceleratorLooksReserved, applySoundDefault, formatBytes, formatDuration, getDefaultSoundEffects, makeBoard, nextBoard, normalizeLibrary, normalizeSoundEffects, now, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./lib/model";
 import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, getHotkeyBindings, orderTokens, sameHotkeyBindings, shouldRetryHotkeys } from "./lib/hotkeys";
@@ -74,7 +74,7 @@ import type { AppCapabilities, AudioSettings, CorsairState, HotkeyBinding, Hotke
 import { SoundPlaybackFields, VolumeControl } from "./soundPlaybackFields";
 import { SettingsCard, SettingsNotice, SettingsRow, SettingsRowList, Switch } from "./settingsControls";
 import { DirectMicPicker, WindowsAudioSettings, EchoReference, openMicSettings, type WindowsRoute } from "./windowsAudioSettings";
-import { applyWindowsAudioState, createWindowsCableMatcher, isCableCapture, isDirectMic, managedBackendForPlatform, microphoneEndpointId, windowsCableCandidate, windowsCableStatus, type WindowsAudioScan } from "./lib/windowsAudio";
+import { applyWindowsAudioState, conflictingCableOutput, createWindowsCableMatcher, isCableCapture, isDirectMic, managedBackendForPlatform, microphoneEndpointId, windowsCableCandidate, windowsCableStatus, type CableOutputConflict, type WindowsAudioScan } from "./lib/windowsAudio";
 import type { WindowsAudioState, WindowsAudioAction, DirectMicStatus } from "./types";
 import "./fonts";
 import "./styles.css";
@@ -116,19 +116,6 @@ function reorderPad(board: SoundBoard, soundId: string, index: number) {
   const [moved] = sounds.splice(from, 1);
   sounds.splice(dest, 0, moved);
   return { ...board, sounds };
-}
-
-async function enumerateAudioDevices(direct: boolean) {
-  // Browser routes need permission to reveal device labels. A Direct scan
-  // must never briefly open the default browser mic to discover speakers.
-  if (!direct) {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      stream.getTracks().forEach(track => track.stop());
-    } catch { /* Device enumeration can still succeed without labels. */ }
-  }
-  try { return await navigator.mediaDevices.enumerateDevices(); }
-  catch { return undefined; }
 }
 
 // Keep the handler stable for memoized pads, but dispatch to the latest committed state.
@@ -184,7 +171,7 @@ function App() {
   const [audioNotice, setAudioNotice] = useState<WindowsRoute["notice"]>(null);
   const [directStatus, setDirectStatus] = useState<DirectMicStatus | null>(null);
   const audioScan = useRef(0);
-  const scannedDevicesRef = useRef<{ list: MediaDeviceInfo[]; scanFailed: boolean }>({ list: [], scanFailed: false });
+  const scannedDevicesRef = useRef<{ list: MediaDeviceInfo[]; scanFailed: boolean; cableInputLabel?: string }>({ list: [], scanFailed: false });
   const audioSetupPending = useRef(false);
   const scanDelay = useRef(1000);
   const [capabilities, setCapabilities] = useState<AppCapabilities | null>(null);
@@ -196,7 +183,7 @@ function App() {
   const audioConfigurationRef = useRef<Promise<void> | null>(null);
   const pendingAudioSettingsRef = useRef<ReturnType<typeof beginAudioConfiguration>[]>([]);
   const controlRequests = useRef(new Map<string, ReturnType<typeof createControlCancellation>>());
-  const configuredSettingsRef = useRef<SoundLibrary["settings"] | null>(null);
+  const configuredSettingsRef = useRef<{ settings: AudioSettings; conflict?: CableOutputConflict } | null>(null);
   const audioControlQueue = useMemo(() => createAudioControlQueue({
     getSettings: () => libraryRef.current?.settings ?? null,
     writeSettings: (settings) => updateLibrary((current) => ({ ...current, settings }), "burst"),
@@ -347,6 +334,7 @@ function App() {
       if (audio) {
         if (initialDevices) audio = matchWindowsCable(audio, initialDevices);
         library.settings = applyWindowsAudioState(library.settings, audio, "startup", initialDevices);
+        scannedDevicesRef.current.cableInputLabel = audio.cableInputLabel;
         setWindowsAudio(audio);
       } else if (library.settings.virtualOutputMode === "managed") {
         library.settings.virtualBackend = managedBackendForPlatform(platform);
@@ -467,10 +455,17 @@ function App() {
     if (watchedCableLabel) return window.sounddeck.onCableCaptureDemand(watchedCableLabel, applyDemand);
   }, [watchedCableLabel, virtualSinkDeviceId]);
 
-  function configureAudio(settings: SoundLibrary["settings"]) {
-    configuredSettingsRef.current = settings;
+  function configureAudio(settings: AudioSettings) {
+    const { list, cableInputLabel } = scannedDevicesRef.current;
+    const conflict = conflictingCableOutput(settings, list, cableInputLabel);
+    const previous = configuredSettingsRef.current;
+    if (previous?.settings === settings && previous.conflict?.deviceId === conflict?.deviceId &&
+        previous.conflict?.isDefault === conflict?.isDefault) return;
+    configuredSettingsRef.current = { settings, conflict };
     const engineSettings = {
       ...settings,
+      cableConflict: conflict,
+      echoCancellationEnabled: settings.echoCancellationEnabled && !conflict?.isDefault,
       monitorDeviceId: normalizeMonitorDeviceId(settings.monitorDeviceId, settings.virtualOutputDeviceId)
     };
     if (!engineRef.current) engineRef.current = new AudioEngine(
@@ -486,15 +481,19 @@ function App() {
         setDeviceStatus(status);
       }
     );
-    const output = scannedDevicesRef.current.list.find(d => d.kind === "audiooutput" && d.deviceId === settings.virtualOutputDeviceId);
+    const output = list.find(d => d.kind === "audiooutput" && d.deviceId === settings.virtualOutputDeviceId);
     const work = engineRef.current.configure(engineSettings, settings.virtualOutputDeviceId, vbCableCaptureName(output?.label || "") ?? undefined);
     for (const complete of pendingAudioSettingsRef.current.splice(0)) complete(work);
     // Retain overlapping device retries and keep failures observable to commands.
     void trackAudioConfiguration(audioConfigurationRef, work).catch(() => undefined);
+    // A device refresh is itself tracked. Await only the engine work here.
+    return work;
   }
 
+  const echoPaused = library?.settings.echoCancellationEnabled &&
+    conflictingCableOutput(library.settings, devices, windowsAudio?.cableInputLabel)?.isDefault;
   useLayoutEffect(() => {
-    if (library && library === libraryRef.current && configuredSettingsRef.current !== library.settings) configureAudio(library.settings);
+    if (library && library === libraryRef.current) void configureAudio(library.settings);
   }, [library?.settings]);
 
   useEffect(() => {
@@ -555,7 +554,7 @@ function App() {
     ) {
       setMessage(`Switched back to ${preferredMonitorLabel}.`);
     } else if (
-      monitorDeviceStatus.state === "unavailable" &&
+      monitorDeviceStatus.state === "unavailable" && !monitorDeviceStatus.cableConflict &&
       (previous.state !== "unavailable" || previous.requestedDeviceId !== monitorDeviceStatus.requestedDeviceId)
     ) {
       setMessage("Can't switch outputs. Check Devices.");
@@ -645,17 +644,13 @@ function App() {
     }
   }, [platform]);
 
-  // AudioSrv may still be making the endpoints available when setup returns.
-  // Retry once per failed route. A persistent failure stays visible until a
-  // device change or an explicit refresh.
+  // A failed Windows probe can clear the sink ID during the same outage.
+  // Keep the retry schedule until the route recovers or setup takes over.
   const needsCableRetry = cableStatus?.state === "retry";
   useEffect(() => {
     if (audioSetup || !needsCableRetry) return;
-    const timer = setTimeout(() => {
-      void trackAudioConfiguration(audioConfigurationRef, refreshDevicesAndRetryPreferredDevices()).catch(() => undefined);
-    }, 1000);
-    return () => clearTimeout(timer);
-  }, [audioSetup, needsCableRetry, virtualSinkDeviceId, refreshDevicesAndRetryPreferredDevices]);
+    return scheduleCableRetries(audioConfigurationRef, refreshDevicesAndRetryPreferredDevices);
+  }, [audioSetup, needsCableRetry, refreshDevicesAndRetryPreferredDevices]);
 
   useEffect(() => {
     if (!windowsAudio?.scanFailed) {
@@ -672,7 +667,7 @@ function App() {
 
   useEffect(() => {
     // After a failed Windows scan the next one can still move the route.
-    scannedDevicesRef.current = { list: devices, scanFailed: Boolean(windowsAudio?.scanFailed) };
+    scannedDevicesRef.current = { list: devices, scanFailed: Boolean(windowsAudio?.scanFailed), cableInputLabel: windowsAudio?.cableInputLabel };
   }, [devices, windowsAudio]);
 
   useEffect(() => {
@@ -843,7 +838,7 @@ function App() {
     const next = updater(current);
     libraryRef.current = next;
     if (next.settings !== current.settings) {
-      configureAudio(next.settings);
+      void configureAudio(next.settings);
       void window.sounddeck.pushControlAudio(next.settings).catch(() => undefined);
     }
     setLibrary(next);
@@ -1289,6 +1284,7 @@ function App() {
     }
     if (!state) return list;
     if (list) state = matchWindowsCable(state, list);
+    scannedDevicesRef.current.cableInputLabel = state.cableInputLabel;
     setWindowsAudio(state);
     const previous = libraryRef.current?.settings;
     if (!previous) return list;
@@ -1296,7 +1292,12 @@ function App() {
     const routeChanged = next.virtualBackend !== previous.virtualBackend || next.virtualOutputMode !== previous.virtualOutputMode ||
       next.directMicEndpointId !== previous.directMicEndpointId || next.virtualOutputDeviceId !== previous.virtualOutputDeviceId;
     if (!routeChanged && next.microphoneDeviceId === previous.microphoneDeviceId &&
-        next.microphoneDeviceLabel === previous.microphoneDeviceLabel && next.microphoneEndpointId === previous.microphoneEndpointId) return list;
+        next.microphoneDeviceLabel === previous.microphoneDeviceLabel && next.microphoneEndpointId === previous.microphoneEndpointId) {
+      // A Windows speaker change can pause or restore monitoring and echo
+      // cancellation without changing the saved microphone or cable.
+      await configureAudio(previous);
+      return list;
+    }
     if (routeChanged) stopAllSounds();
     changeSettings({
       virtualBackend: next.virtualBackend, virtualOutputMode: next.virtualOutputMode,
@@ -1625,7 +1626,7 @@ function App() {
             waitingForRecorder={Boolean(watchedCableLabel) && cableCaptureDemand === false}
             platform={platform}
             candidate={recommendedVirtualAudio}
-            processingStatus={microphoneProcessingStatus}
+            processingStatus={echoPaused ? { ...microphoneProcessingStatus, echoCancellation: "paused" } : microphoneProcessingStatus}
             deviceStatus={deviceStatus}
             preferredMicrophoneLabel={preferredMicrophoneLabel}
             activeMicrophoneLabel={activeMicrophoneLabel}
@@ -3447,6 +3448,13 @@ function micDbText(db: number) {
   return db <= MIC_METER_FLOOR_DB ? "−∞" : formatDb(db, 0).replace(" dB", "");
 }
 
+const echoCancellationStatusText: Record<MicrophoneProcessingStatus["echoCancellation"], string> = {
+  disabled: "Waiting for mic",
+  paused: "Paused",
+  active: "Active",
+  unavailable: "Unavailable"
+};
+
 const noiseSuppressionStatusText: Record<MicrophoneProcessingStatus["noiseSuppression"], string> = {
   disabled: "Off",
   standby: "Waiting for mic",
@@ -3474,7 +3482,7 @@ function MicFilterChain({ settings, processingStatus, engine, onChange }: {
   const editing = chain.find((entry) => entry.id === editingId);
   const nativeEcho = isDirectMic(settings) && Boolean(settings.directMicEndpointId);
   const echoSupported = nativeEcho || navigator.mediaDevices?.getSupportedConstraints?.().echoCancellation === true;
-  const echoStatus = processingStatus.echoCancellation === "active" ? "Active" : processingStatus.echoCancellation === "unavailable" ? "Unavailable" : "Waiting for mic";
+  const echoPaused = processingStatus.echoCancellation === "paused";
   const canBypass = processingStatus.filterChain === "active" && settings.monitorMicToHeadphones && !settings.micMonitorMuted && settings.micMonitorVolume > 0;
   const setChain = (micChain: MicChainEntry[]) => onChange({ micChain });
 
@@ -3606,13 +3614,16 @@ function MicFilterChain({ settings, processingStatus, engine, onChange }: {
         <li className="micFilter">
           <span className="micFilterIndex" title="Echo cancellation always runs first"><Lock size={12} /></span>
           <span />
-          <div className="micFilterCard" data-pinned="true" data-enabled={settings.echoCancellationEnabled && echoSupported}>
+          <div className="micFilterCard" data-pinned="true" data-enabled={echoPaused ? undefined : settings.echoCancellationEnabled && echoSupported}>
             <span className="micLed" />
             <div className="micFilterName">
               <strong>Echo cancellation</strong>
               {!echoSupported && <small>Unavailable on this device</small>}
+              {echoPaused && <small>Set Windows output to speakers or headphones to resume.</small>}
             </div>
-            {settings.echoCancellationEnabled && echoSupported && <StatusBadge state={processingStatus.echoCancellation}>{echoStatus}</StatusBadge>}
+            {settings.echoCancellationEnabled && echoSupported && (
+              <StatusBadge state={processingStatus.echoCancellation}>{echoCancellationStatusText[processingStatus.echoCancellation]}</StatusBadge>
+            )}
             <Switch label="Echo cancellation" checked={settings.echoCancellationEnabled} disabled={!echoSupported} onChange={(echoCancellationEnabled) => onChange({ echoCancellationEnabled })} />
             <span className="micIconSpacer" />
             <span className="micIconSpacer" />
@@ -4313,8 +4324,10 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
         <SettingsRow
           icon={<Headphones size={16} />}
           title="Headphone output"
-          description={defaultOutputIsVirtual && (!settings.monitorDeviceId || deviceStatus.monitor.state === "fallback") &&
-            <span className="deviceWarning">Your default output is the virtual cable. Select headphones to avoid feedback.</span>}
+          description={deviceStatus.monitor.cableConflict
+            ? <span className="deviceWarning">VB-CABLE is in use. Choose speakers or headphones for playback.</span>
+            : defaultOutputIsVirtual && (!settings.monitorDeviceId || deviceStatus.monitor.state === "fallback") &&
+              <span className="deviceWarning">Your default output is the virtual cable. Select headphones to avoid feedback.</span>}
         >
           <select className="settingsSelect" aria-label="Headphone output" value={settings.monitorDeviceId} onChange={handleMonitorChange}>
             <option value="" data-device-label="">{defaultOutputOption}</option>
@@ -4334,7 +4347,7 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
             Playing through {activeMonitorLabel} until {preferredMonitorLabel} is available again.
           </SettingsNotice>
         )}
-        {deviceStatus.monitor.state === "unavailable" && (
+        {deviceStatus.monitor.state === "unavailable" && !deviceStatus.monitor.cableConflict && (
           <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="No output available" action={refreshButton}>
             {deviceStatus.monitor.requestedDeviceId
               ? `Can't use ${preferredMonitorLabel} or the system default. Check your output, then refresh.`

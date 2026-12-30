@@ -3,6 +3,22 @@ import type { AudioDeviceStatus } from "./audioEngine";
 import { findVirtualAudioCandidates, getDefaultDeviceLabel, normalizeSelectableDeviceId, preferredBaseCable, vbCableCaptureName, type VirtualAudioCandidate } from "./devices";
 
 export type WindowsAudioScan = WindowsAudioState & { browserCableLabel?: string };
+export type CableOutputConflict = { deviceId: string; isDefault: boolean };
+
+// The two playback devices on the base adapter can't open at the same time.
+// Chromium also uses the Windows default speaker for echo cancellation.
+export function conflictingCableOutput(
+  settings: AudioSettings, devices: MediaDeviceInfo[], cableInputLabel?: string
+): CableOutputConflict | undefined {
+  if (settings.virtualOutputMode !== "managed" || settings.virtualBackend !== "windows-vbcable") return;
+  const outputs = devices.filter(d => d.kind === "audiooutput" && normalizeSelectableDeviceId(d.deviceId));
+  // While the regular speaker is busy, the browser ID can be empty but
+  // the Windows probe still supplies its name.
+  const selected = outputs.find(d => d.deviceId === settings.virtualOutputDeviceId)?.label || cableInputLabel;
+  if (!selected || vbCableCaptureName(selected) !== "CABLE Output") return;
+  const other = outputs.find(d => d.label !== selected && vbCableCaptureName(d.label) === "CABLE Output");
+  if (other) return { deviceId: other.deviceId, isDefault: getDefaultDeviceLabel(devices, "audiooutput") === other.label };
+}
 
 export function windowsCableCandidate(devices: MediaDeviceInfo[], state: WindowsAudioScan) {
   if (state.cableAmbiguous || state.cableOpenFailed) return null;

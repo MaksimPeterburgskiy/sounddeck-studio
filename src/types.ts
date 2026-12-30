@@ -429,6 +429,7 @@ declare global {
       onEffectsChoice: (callback: (endpointId: string) => void) => () => void;
       cancelEffectsChoice: (endpointId: string) => Promise<boolean>;
       configureDirectMic: (config: DirectMicConfig) => Promise<DirectMicStatus>;
+      setCableFilterTimers: (active: boolean) => Promise<void>;
       onDirectMicStatus: (callback: (status: DirectMicStatus) => void) => () => void;
       onDirectMicAudio: (callback: (packet: DirectMicInput) => void) => () => void;
       sendDirectMicAudio: (packet: DirectMicOutput) => void;

@@ -1,9 +1,42 @@
-import { describe, expect, it } from "vitest";
-import { findCableInputDeviceId, findVirtualAudioCandidates, getDefaultDeviceLabel, isRoleDeviceId, isSelectableMediaDevice, makeMicrophoneConstraints, normalizeMonitorDeviceId, preferredBaseCable, vbCableCaptureName } from "./devices";
+import { describe, expect, it, vi } from "vitest";
+import { enumerateAudioDevices, findCableInputDeviceId, findVirtualAudioCandidates, getDefaultDeviceLabel, isRoleDeviceId, isSelectableMediaDevice, makeMicrophoneConstraints, normalizeMonitorDeviceId, preferredBaseCable, vbCableCaptureName } from "./devices";
 
 function device(kind: MediaDeviceKind, label: string, deviceId = label): MediaDeviceInfo {
   return { kind, label, deviceId, groupId: "", toJSON: () => ({}) } as MediaDeviceInfo;
 }
+
+describe("audio device discovery", () => {
+  const visible = [
+    device("audioinput", "CABLE Output (VB-Audio Virtual Cable)"),
+    device("audiooutput", "Default - CABLE In 16ch (VB-Audio Virtual Cable)", "default"),
+    device("audiooutput", "Podcast (VB-Audio Virtual Cable)"),
+    device("videoinput", "")
+  ];
+  const hidden = [device("audioinput", ""), device("audiooutput", "")];
+
+  it("does not open the default mic for visible devices or for a Direct scan", async () => {
+    const enumerateDevices = vi.fn().mockResolvedValueOnce(visible).mockResolvedValueOnce(hidden);
+    const getUserMedia = vi.fn();
+    expect(await enumerateAudioDevices(false, { enumerateDevices, getUserMedia })).toEqual(visible);
+    expect(await enumerateAudioDevices(true, { enumerateDevices, getUserMedia })).toEqual(hidden);
+    expect(getUserMedia).not.toHaveBeenCalled();
+  });
+
+  it("reveals hidden device names without opening the default speaker for echo cancellation", async () => {
+    const stop = vi.fn();
+    const getUserMedia = vi.fn().mockResolvedValue({ getTracks: () => [{ stop }] });
+    const enumerateDevices = vi.fn().mockResolvedValueOnce(hidden).mockResolvedValueOnce(visible);
+    expect(await enumerateAudioDevices(false, { enumerateDevices, getUserMedia })).toEqual(visible);
+    expect(getUserMedia).toHaveBeenCalledWith({ audio: expect.objectContaining({ echoCancellation: false }) });
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the available outputs when microphone permission is denied", async () => {
+    const partial = [device("audioinput", ""), device("audiooutput", "Headphones")];
+    const media = { enumerateDevices: async () => partial, getUserMedia: async () => { throw new Error("Permission denied"); } };
+    expect(await enumerateAudioDevices(false, media)).toEqual(partial);
+  });
+});
 
 describe("microphone constraints", () => {
   it("omits deviceId for role and empty ids while disabling browser processing", () => {

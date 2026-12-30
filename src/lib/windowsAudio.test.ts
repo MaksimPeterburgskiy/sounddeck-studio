@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyWindowsAudioState, createWindowsCableMatcher, endpointDisplayName, isDirectMic, managedBackendForPlatform, windowsCableCandidate, windowsCableStatus } from "./windowsAudio";
+import { applyWindowsAudioState, conflictingCableOutput, createWindowsCableMatcher, endpointDisplayName, isDirectMic, managedBackendForPlatform, windowsCableCandidate, windowsCableStatus } from "./windowsAudio";
 import type { AudioDeviceStatus } from "./audioEngine";
 import { normalizeLibrary } from "./model";
 import type { SoundLibrary, WindowsAudioState } from "../types";
@@ -15,6 +15,23 @@ const settings = normalizeLibrary({ version: 1, activeBoardId: "", boards: [], s
 } as SoundLibrary["settings"] }).settings;
 
 describe("managed Windows route", () => {
+  it("identifies the competing playback device even when a busy cable has no browser ID", () => {
+    const output = (deviceId: string, label: string) => ({ kind: "audiooutput", deviceId, label } as MediaDeviceInfo);
+    const regular = output("regular", "Podcast (VB-Audio Virtual Cable)");
+    const other = output("other", "CABLE Input (VB-Audio Virtual Cable)");
+    const devices = (label: string) => [output("default", "Default - " + label), other, regular];
+    const active = { ...settings, virtualOutputDeviceId: regular.deviceId };
+    const busy = { ...settings, virtualOutputDeviceId: "" };
+    const conflict = devices(other.label);
+    expect(conflictingCableOutput(active, conflict)).toEqual({ deviceId: "other", isDefault: true });
+    expect(conflictingCableOutput(busy, conflict, regular.label)?.isDefault).toBe(true);
+    expect(conflictingCableOutput(busy, devices(regular.label), regular.label)?.isDefault).toBe(false);
+    expect(conflictingCableOutput(active, devices("Headphones (USB)"))?.isDefault).toBe(false);
+    expect(conflictingCableOutput(active, devices("CABLE-A Input (VB-Audio Cable A)"))?.isDefault).toBe(false);
+    expect(conflictingCableOutput({ ...active, virtualOutputMode: "manual" }, conflict)).toBeUndefined();
+    expect(conflictingCableOutput({ ...active, virtualBackend: "windows-apo" }, conflict)).toBeUndefined();
+  });
+
   it("waits for a verified selection on startup even with legacy sends already enabled", () => {
     const legacy = { ...settings, micPassthrough: true, micVirtualMuted: false, soundboardToVirtualMic: true,
       directMicEndpointId: "stale-mic" };

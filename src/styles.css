@@ -1814,6 +1814,7 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
   white-space: nowrap;
 }
 .settingsBadge[data-state="active"] { border-color: var(--accent); color: var(--accent); }
+.settingsBadge[data-state="paused"] { border-color: var(--warn); color: var(--warn); }
 .settingsBadge[data-state="unavailable"] { border-color: var(--danger); color: var(--danger); }
 
 .settingsSlider {

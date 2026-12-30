@@ -35,6 +35,23 @@ describe("Direct microphone host", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
+  it("shares one timer request when switching between cable filters and Direct", () => {
+    const { direct, children, spawnFn } = fixture({ timerHost: "bundled.exe", rendererPid: () => 42 });
+    direct.setCableFilterTimers(true);
+    expect(spawnFn).toHaveBeenCalledExactlyOnceWith("bundled.exe", ["--renderer-timers", "42"], expect.anything());
+    const timers = children[0];
+    direct.configure(config);
+    children[1].stdout.emit("data", status(1));
+    direct.setCableFilterTimers(false);
+    expect(children).toHaveLength(2);
+    expect(timers.stdin.end).not.toHaveBeenCalled();
+    direct.setCableFilterTimers(true);
+    direct.stop();
+    expect(timers.stdin.end).not.toHaveBeenCalled();
+    direct.setCableFilterTimers(false);
+    expect(timers.stdin.end).toHaveBeenCalledOnce();
+  });
+
   it("keeps renderer timers only while Direct is processing audio", () => {
     const { direct, children, spawnFn } = fixture({ timerHost: "bundled.exe", rendererPid: () => 42 });
     direct.configure({ ...config, capture: false, voice: false });
