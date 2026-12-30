@@ -73,6 +73,24 @@ export function beginAudioConfiguration(configuration: { current: Promise<void> 
   return complete;
 }
 
+export function scheduleCableRetries(
+  configuration: { current: Promise<void> | null },
+  refresh: () => Promise<void>
+) {
+  // Retry quickly after Windows audio restarts, then once more after
+  // Chromium's five-second idle timeout for a recently used speaker.
+  const retry = () => trackAudioConfiguration(configuration, refresh()).catch(() => undefined);
+  let cancelled = false;
+  let timer = setTimeout(async () => {
+    await retry();
+    if (!cancelled) timer = setTimeout(retry, 6000);
+  }, 1000);
+  return () => {
+    cancelled = true;
+    clearTimeout(timer);
+  };
+}
+
 // Routing is pending from the first event, before enumeration or sink work
 // starts. Repeated events extend that wait. It ends early only if a quick look
 // at the devices shows that no sound output is involved; the retry still runs.

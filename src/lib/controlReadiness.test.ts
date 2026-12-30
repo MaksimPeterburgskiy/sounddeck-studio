@@ -1,9 +1,45 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { beginAudioConfiguration, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./controlReadiness";
+import { beginAudioConfiguration, scheduleCableRetries, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./controlReadiness";
 import { deferred } from "./testing/webAudioFakes";
 
 describe("external control audio readiness", () => {
   afterEach(() => vi.useRealTimers());
+
+  it("makes one later attempt after a busy cable, without holding up controls between scans", async () => {
+    vi.useFakeTimers();
+    const configuration = { current: null };
+    const first = deferred<void>();
+    const refresh = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue(undefined);
+    scheduleCableRetries(configuration, refresh);
+    expect(configuration.current).toBeNull();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(refresh).toHaveBeenCalledOnce();
+    const ready = vi.fn();
+    void waitForAudioConfiguration(() => configuration.current).then(ready);
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(ready).not.toHaveBeenCalled();
+    expect(refresh).toHaveBeenCalledOnce();
+    first.resolve();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(ready).toHaveBeenCalledOnce();
+    expect(refresh).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels the late retry when the first cable scan reconnects or the user changes mode", async () => {
+    vi.useFakeTimers();
+    const first = deferred<void>();
+    const refresh = vi.fn(() => first.promise);
+    const stop = scheduleCableRetries({ current: null }, refresh);
+    await vi.advanceTimersByTimeAsync(1000);
+    stop();
+    first.resolve();
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(refresh).toHaveBeenCalledOnce();
+  });
 
   it("marks settings pending before configuration starts and waits for its outcome", async () => {
     const configuration = { current: Promise.resolve() };

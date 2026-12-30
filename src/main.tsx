@@ -49,12 +49,12 @@ import { createAudioControlQueue } from "./lib/audioControlQueue";
 import { AudioEngine, disabledMicrophoneProcessingStatus } from "./lib/audioEngine";
 import { boardImportError, boardImportedMessage } from "./lib/boardFiles";
 import { CONTROL_DEFAULT_PORT } from "./lib/controlProtocol";
-import { beginAudioConfiguration, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
+import { beginAudioConfiguration, scheduleCableRetries, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
 import { createControlCancellation } from "./lib/controlCancellation";
 import { createBoardTriggers, SoundTriggers } from "./lib/soundTriggers";
 import type { ControlPlaybackResult, ControlPlaybackVoice, ControlSettingsPatch, ControlStatus } from "./lib/controlProtocol";
 import type { AudioDeviceStatus, MicrophoneProcessingStatus, ProcessedMicLease } from "./lib/audioEngine";
-import { findVirtualAudioCandidates, getDefaultDeviceLabel, isSelectableMediaDevice, normalizeMonitorDeviceId, normalizeSelectableDeviceId, vbCableCaptureName } from "./lib/devices";
+import { enumerateAudioDevices, findVirtualAudioCandidates, getDefaultDeviceLabel, isSelectableMediaDevice, normalizeMonitorDeviceId, normalizeSelectableDeviceId, vbCableCaptureName } from "./lib/devices";
 import type { VirtualAudioCandidate } from "./lib/devices";
 import { acceleratorLooksReserved, applySoundDefault, formatBytes, formatDuration, getDefaultSoundEffects, makeBoard, nextBoard, normalizeLibrary, normalizeSoundEffects, now, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./lib/model";
 import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, getHotkeyBindings, orderTokens, sameHotkeyBindings, shouldRetryHotkeys } from "./lib/hotkeys";
@@ -116,19 +116,6 @@ function reorderPad(board: SoundBoard, soundId: string, index: number) {
   const [moved] = sounds.splice(from, 1);
   sounds.splice(dest, 0, moved);
   return { ...board, sounds };
-}
-
-async function enumerateAudioDevices(direct: boolean) {
-  // Browser routes need permission to reveal device labels. A Direct scan
-  // must never briefly open the default browser mic to discover speakers.
-  if (!direct) {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      stream.getTracks().forEach(track => track.stop());
-    } catch { /* Device enumeration can still succeed without labels. */ }
-  }
-  try { return await navigator.mediaDevices.enumerateDevices(); }
-  catch { return undefined; }
 }
 
 // Keep the handler stable for memoized pads, but dispatch to the latest committed state.
@@ -645,17 +632,13 @@ function App() {
     }
   }, [platform]);
 
-  // AudioSrv may still be making the endpoints available when setup returns.
-  // Retry once per failed route. A persistent failure stays visible until a
-  // device change or an explicit refresh.
+  // A failed Windows probe can clear the sink ID during the same outage.
+  // Keep the retry schedule until the route recovers or setup takes over.
   const needsCableRetry = cableStatus?.state === "retry";
   useEffect(() => {
     if (audioSetup || !needsCableRetry) return;
-    const timer = setTimeout(() => {
-      void trackAudioConfiguration(audioConfigurationRef, refreshDevicesAndRetryPreferredDevices()).catch(() => undefined);
-    }, 1000);
-    return () => clearTimeout(timer);
-  }, [audioSetup, needsCableRetry, virtualSinkDeviceId, refreshDevicesAndRetryPreferredDevices]);
+    return scheduleCableRetries(audioConfigurationRef, refreshDevicesAndRetryPreferredDevices);
+  }, [audioSetup, needsCableRetry, refreshDevicesAndRetryPreferredDevices]);
 
   useEffect(() => {
     if (!windowsAudio?.scanFailed) {

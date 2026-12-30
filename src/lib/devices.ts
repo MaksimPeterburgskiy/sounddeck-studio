@@ -1,6 +1,26 @@
 const roleDeviceIds = new Set(["default", "communications"]);
 const macBlackHole2chPattern = /^blackhole\s+2ch(?:\s+\(virtual\))?$/i;
 
+export async function enumerateAudioDevices(
+  direct: boolean,
+  media: Pick<MediaDevices, "enumerateDevices" | "getUserMedia"> = navigator.mediaDevices
+) {
+  let devices: MediaDeviceInfo[] | undefined;
+  try {
+    devices = await media.enumerateDevices();
+    // A Direct scan must never open a microphone, even if names are hidden.
+    if (direct || devices.every(d => d.kind === "videoinput" || (d.deviceId && d.label))) return devices;
+
+    // Chromium's echo cancellation can open the default speaker. When that's
+    // VB-CABLE's 16-channel output, it blocks the regular cable for seconds.
+    const stream = await media.getUserMedia({ audio: makeMicrophoneConstraints("") });
+    stream.getTracks().forEach(track => track.stop());
+    return await media.enumerateDevices();
+  } catch {
+    return devices;
+  }
+}
+
 export interface VirtualAudioCandidate {
   platform: "win32" | "darwin" | "linux";
   backend: string;
