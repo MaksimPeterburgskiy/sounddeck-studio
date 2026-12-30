@@ -46,12 +46,20 @@ export function findCableInputDeviceId(devices: MediaDeviceInfo[]) {
 // The Settings backup installs only the base adapter. Never redirect a call
 // to a user's separate A–D cable or to a similarly named USB device. Windows
 // may put the 16-channel pin before the standard stereo pin in the list.
-export function preferredBaseCable(candidates: VirtualAudioCandidate[]) {
+export function preferredBaseCable(candidates: VirtualAudioCandidate[], inputLabel?: string) {
   const base = candidates.filter(item => vbCableCaptureName(item.outputLabel) === "CABLE Output");
+  // The Windows host identifies the speaker by its form factor. Its current
+  // name is the only common key with Chromium, which may still have old names.
+  if (inputLabel !== undefined) {
+    const matches = base.filter(item => item.outputLabel === inputLabel);
+    return matches.length === 1 ? matches[0] : null;
+  }
+  // Older hosts and standalone builds may only have browser labels.
   const stereo = base.filter(item => /^CABLE Input\s*\(/i.test(item.outputLabel));
+  const standard = base.filter(item => !/^CABLE In 16\s*Ch\s*\(/i.test(item.outputLabel));
   // Enumeration order can change on each boot. Never pick an arbitrary
   // adapter when two cables have the same preferred pin.
-  const preferred = stereo.length ? stereo : base;
+  const preferred = stereo.length ? stereo : standard.length ? standard : base;
   return preferred.length === 1 ? preferred[0] : null;
 }
 

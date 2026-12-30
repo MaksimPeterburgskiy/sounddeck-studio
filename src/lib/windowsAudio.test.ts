@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { applyWindowsAudioState, endpointDisplayName, isDirectMic, managedBackendForPlatform } from "./windowsAudio";
+import { applyWindowsAudioState, createWindowsCableMatcher, endpointDisplayName, isDirectMic, managedBackendForPlatform, windowsCableCandidate, windowsCableStatus } from "./windowsAudio";
+import type { AudioDeviceStatus } from "./audioEngine";
 import { normalizeLibrary } from "./model";
 import type { SoundLibrary, WindowsAudioState } from "../types";
 
@@ -83,5 +84,84 @@ describe("managed Windows route", () => {
     const b = { ...a, id: "{def666}" };
     expect(endpointDisplayName([a], a)).toBe(a.label);
     expect(endpointDisplayName([a, b], a)).not.toEqual(endpointDisplayName([a, b], b));
+  });
+});
+
+describe("switching back to VB-CABLE", () => {
+  const mic = { id: "windows-mic", label: "Mic (USB)", communications: false };
+  const cable = { ...state, backend: "windows-vbcable" as const, cableReady: true, microphones: [mic] };
+  const input = (deviceId: string, label: string) => ({ deviceId, kind: "audioinput", label, groupId: "shared" } as MediaDeviceInfo);
+  const physical = input("new", mic.label + " (1234:abcd)");
+  const capture = input("capture", "Voice chat (VB-Audio Virtual Cable)");
+  const devices = [input("default", "Default - " + capture.label), input("communications", physical.label), capture, physical,
+    { kind: "audiooutput", deviceId: "cable", label: "CABLE Input (VB-Audio Virtual Cable)" } as MediaDeviceInfo];
+  const saved = { ...settings, microphoneDeviceLabel: physical.label };
+
+  it.each(["startup", "InstallCable", "refresh"] as const)("recovers the unique legacy mic on %s without changing send or mute settings", source => {
+    const restored = applyWindowsAudioState(saved, cable, source, devices);
+    expect(restored).toEqual({ ...saved, directMicEndpointId: "", virtualOutputDeviceId: "cable",
+      microphoneDeviceId: physical.deviceId, microphoneEndpointId: mic.id });
+    const renamed = { ...mic, label: "Desk (USB)" };
+    const refreshed = applyWindowsAudioState(restored, { ...cable, microphones: [renamed] }, "refresh",
+      [input("third", renamed.label), input("other", physical.label)]);
+    expect(refreshed).toMatchObject({ microphoneDeviceId: "third", microphoneDeviceLabel: renamed.label, microphoneEndpointId: mic.id });
+  });
+
+  it("leaves default, disconnected and ambiguous choices alone instead of guessing from a shared group or a reused name", () => {
+    expect(applyWindowsAudioState({ ...saved, microphoneDeviceId: "" }, cable, "startup", devices).microphoneDeviceId).toBe("");
+    const duplicates = [...devices, input("duplicate", physical.label)];
+    const pinned = { ...saved, microphoneEndpointId: mic.id };
+    for (const choice of [saved, pinned]) {
+      expect(applyWindowsAudioState(choice, cable, "refresh", duplicates).microphoneDeviceId).toBe(saved.microphoneDeviceId);
+    }
+    const another = { ...mic, id: "other" };
+    for (const microphones of [[another], [mic, another]]) {
+      expect(applyWindowsAudioState(pinned, { ...cable, microphones }, "refresh", devices).microphoneDeviceId).toBe(saved.microphoneDeviceId);
+    }
+    expect(applyWindowsAudioState(saved, state, "startup", devices).microphoneDeviceId).toBe(saved.microphoneDeviceId);
+  });
+
+  it("keeps a verified cable through a live rename while Chromium still reports its previous name", () => {
+    const match = createWindowsCableMatcher();
+    const original = { ...cable, cableInputId: "speaker", cableInputLabel: devices.at(-1)!.label };
+    const renamed = { ...original, cableInputLabel: "My Mix (VB-Audio Virtual Cable)" };
+    const resolve = (state: WindowsAudioState, list = devices) => windowsCableCandidate(list, match(state, list))?.outputDeviceId;
+    expect(resolve(original)).toBe("cable");
+    expect(resolve(renamed)).toBe("cable");
+    expect(resolve({ ...renamed, cableInputId: "reinstalled" })).toBeUndefined();
+    expect(resolve(renamed, [...devices.slice(0, -1), { ...devices.at(-1)!, deviceId: "replacement" }])).toBeUndefined();
+  });
+
+  it("only reports ready for the selected, open playback device paired with a visible recording device", () => {
+    const candidate = windowsCableCandidate(devices, cable);
+    const selected = { deviceId: "cable", state: "selected" as const };
+    const route = { ...saved, virtualOutputDeviceId: "cable", microphoneDeviceId: physical.deviceId, micPassthrough: true };
+    const closed = { state: "closed" as const, requestedDeviceId: "", activeDeviceId: "" };
+    const audio = { microphone: closed, monitor: closed, virtualOutput: selected };
+    const status = (virtualOutput: AudioDeviceStatus["virtualOutput"], list = devices) =>
+      windowsCableStatus(cable, candidate, list, route, { ...audio, virtualOutput });
+    expect(status(null).state).toBe("connecting");
+    expect(status({ ...selected, deviceId: "previous" }).state).toBe("connecting");
+    expect(status({ ...selected, state: "unavailable" }).state).toBe("retry");
+    expect(status(selected, devices.filter(d => d !== capture)).state).toBe("retry");
+    expect(status(selected, devices.filter(d => d !== physical)).state).toBe("loopback");
+    expect(status(selected)).toMatchObject({ state: "ready", message: expect.stringContaining("Voice chat") });
+    expect(status(selected).message).not.toContain("rejoin");
+    const afterSwitch = windowsCableStatus(cable, candidate, devices, route, audio, true);
+    expect(afterSwitch.message).toMatch(/Voice chat.*reselect the mic or rejoin/);
+    const pendingRestart = { ...cable, cableRestart: true };
+    expect(windowsCableCandidate(devices, pendingRestart)).toEqual(candidate);
+    expect(windowsCableStatus(pendingRestart, candidate, devices, route, audio)).toMatchObject({
+      state: "blocked", message: expect.stringMatching(/Restart Windows/)
+    });
+    for (const unavailable of [{ ...pendingRestart, cableReady: false }, { ...cable, cableAmbiguous: true }]) {
+      expect(windowsCableCandidate(devices, unavailable)).toBeNull();
+      expect(windowsCableStatus(unavailable, candidate, devices, route, audio).state).toBe("blocked");
+    }
+    const busy = { ...cable, cableReady: false, cableOpenFailed: true };
+    expect(applyWindowsAudioState(route, busy, "refresh", devices).virtualOutputDeviceId).toBe("");
+    expect(windowsCableStatus(busy, null, devices, route, audio)).toMatchObject({
+      state: "retry", message: expect.stringMatching(/Close other apps/)
+    });
   });
 });

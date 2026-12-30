@@ -9,7 +9,7 @@ import { MicChain, analyserPeakDb, type MicMeterReading } from "./micChain";
 import { activeMicChainCount } from "./micFilters";
 import { DirectMicBridge, directMicConfig } from "./directMic";
 import { analyzePcmWav } from "./pcmWav";
-import { isDirectMic } from "./windowsAudio";
+import { isCableCapture, isDirectMic } from "./windowsAudio";
 import { makeWaveform } from "./waveform";
 
 interface ReverbTap {
@@ -125,8 +125,9 @@ export interface DeviceRouteStatus {
 }
 
 export interface AudioDeviceStatus {
-  microphone: DeviceRouteStatus;
+  microphone: DeviceRouteStatus & { cableLoopback?: boolean };
   monitor: DeviceRouteStatus;
+  virtualOutput: { deviceId: string; state: "connecting" | "selected" | "unavailable" } | null;
 }
 
 export const disabledMicrophoneProcessingStatus: MicrophoneProcessingStatus = {
@@ -227,7 +228,7 @@ export class AudioEngine {
   // A new monitor context uses the system default until a sink switch is attempted.
   private monitorSinkReady = true;
   private virtualSinkId = "";
-  private virtualSinkReady = false;
+  private pairedCableOutput = "";
   private statusCallback: (status: EngineStatus, activeSoundIds: string[], playback: ControlPlaybackVoice[]) => void;
   private processingStatusCallback: (status: MicrophoneProcessingStatus) => void;
   private processingStatus: MicrophoneProcessingStatus = disabledMicrophoneProcessingStatus;
@@ -245,6 +246,7 @@ export class AudioEngine {
     this.processingStatusCallback = processingStatusCallback;
     this.deviceStatusCallback = deviceStatusCallback;
     this.deviceStatus = {
+      virtualOutput: null,
       microphone: {
         state: "closed",
         requestedDeviceId: this.microphoneId(),
@@ -268,7 +270,14 @@ export class AudioEngine {
     });
     this.decodeContext = new OfflineAudioContext(2, 1, this.monitorContext.sampleRate);
     for (const context of [this.monitorContext, this.virtualContext]) {
-      context.addEventListener("error", () => this.interruptedOutputs.add(context));
+      context.addEventListener("error", () => {
+        this.interruptedOutputs.add(context);
+        if (context === this.virtualContext && this.virtualSinkReady && !this.disposed) {
+          this.setVirtualOutputStatus("unavailable");
+          this.applyBusVolumes();
+          this.connectMicRoutes();
+        }
+      });
     }
     this.hotkeyPreloader = new HotkeyPreloader(this.cache, this.monitorContext.sampleRate);
     this.suspendUnusedOutput(this.monitorContext);
@@ -282,10 +291,12 @@ export class AudioEngine {
     this.applyBusVolumes();
   }
 
-  async configure(settings: AudioSettings, virtualSinkId: string) {
+  async configure(settings: AudioSettings, virtualSinkId: string, cableOutput = "CABLE Output") {
     if (this.disposed) return;
     const generation = this.configureGeneration + 1;
     this.configureGeneration = generation;
+    this.pairedCableOutput = settings.virtualOutputMode === "managed" && settings.virtualBackend === "windows-vbcable"
+      ? cableOutput : "";
     // Mutes and bus gains take effect even while asynchronous routes are opening.
     const route = this.selectVirtualRoute(settings, virtualSinkId);
     this.applyBusVolumes();
@@ -306,12 +317,12 @@ export class AudioEngine {
       applied?.noiseSuppressionEnabled !== settings.noiseSuppressionEnabled ||
       applied?.noiseSuppressionAttenuationDb !== settings.noiseSuppressionAttenuationDb;
     const shouldConfigureMicForSettings = this.shouldConfigureMic(settings);
-    const virtualSinkResult = this.virtualSinkId ? await this.setSink(this.virtualContext, this.virtualSinkId, false) : "failed";
+    const virtualSinkResult = await this.openVirtualSink();
     if (generation !== this.configureGeneration || this.disposed) {
       await this.restoreLatestSinks();
       return;
     }
-    this.virtualSinkReady = virtualSinkResult === "selected";
+    this.setVirtualOutputStatus(virtualSinkResult === "selected" ? "selected" : "unavailable");
     const shouldConfigureMic =
       shouldConfigureMicForSettings ||
       this.micAppliedVirtualSinkId !== this.virtualSinkId ||
@@ -864,9 +875,9 @@ export class AudioEngine {
   }
 
   /** recheckMonitor: the preferred output is missing from the device list. */
-  async retryPreferredDevices(options: { recheckMonitor?: boolean } = {}): Promise<void> {
+  async retryPreferredDevices(options: { recheckMonitor?: boolean; defaultMicChanged?: boolean } = {}): Promise<void> {
     if (this.disposed) return;
-    if (this.disarming === "required") return this.configure(this.settings, this.virtualSinkId);
+    if (this.disarming === "required") return this.configure(this.settings, this.virtualSinkId, this.pairedCableOutput);
     const generation = this.configureGeneration;
     const { state: monitorState, requestedDeviceId } = this.deviceStatus.monitor;
     const shouldReapplyMonitor =
@@ -882,7 +893,7 @@ export class AudioEngine {
       }
     }
     if (this.direct) await this.configureDirect();
-    else if (!this.disarming) await this.retryPreferredMicrophone();
+    else if (!this.disarming) await this.retryPreferredMicrophone(options.defaultMicChanged);
   }
 
   async syncOutputDevices(isAvailable: (deviceId: string) => boolean) {
@@ -904,17 +915,19 @@ export class AudioEngine {
     const { sinkId } = this.virtualContext as AudioContext & { sinkId?: unknown };
     const missing = typeof sinkId === "string" && sinkId !== "" && !isAvailable(sinkId);
     if (missing) {
-      this.virtualSinkReady = false;
+      this.setVirtualOutputStatus("unavailable");
       this.applyBusVolumes();
+      this.connectMicRoutes();
       await this.selectSilentSink();
       this.resumeRetainedOutput(this.virtualContext);
       if (generation !== this.configureGeneration || this.disposed) return this.restoreLatestSinks();
     }
     // The old sink may have disappeared while a different cable was being selected.
-    if (!this.direct && !this.disarming && this.virtualSinkId && (missing || !this.virtualSinkReady) && isAvailable(this.virtualSinkId)) {
-      const result = await this.setSink(this.virtualContext, this.virtualSinkId, false);
+    if (!this.direct && !this.disarming && this.virtualSinkId &&
+        this.deviceStatus.virtualOutput?.state === "unavailable" && isAvailable(this.virtualSinkId)) {
+      const result = await this.openVirtualSink();
       if (generation !== this.configureGeneration || this.disposed) return this.restoreLatestSinks();
-      this.virtualSinkReady = result === "selected";
+      this.setVirtualOutputStatus(result === "selected" ? "selected" : "unavailable");
       this.applyBusVolumes();
       // Opening meters or recording while the cable was gone can remove this
       // route. Reconnect the live stream without interrupting capture.
@@ -924,6 +937,18 @@ export class AudioEngine {
 
   getDeviceStatus(): AudioDeviceStatus {
     return this.deviceStatus;
+  }
+
+  private get virtualSinkReady() {
+    return this.deviceStatus.virtualOutput?.state === "selected" && this.deviceStatus.virtualOutput.deviceId === this.virtualSinkId;
+  }
+
+  private setVirtualOutputStatus(state: "connecting" | "selected" | "unavailable") {
+    const current = this.deviceStatus.virtualOutput;
+    const deviceId = this.virtualSinkId;
+    if (!deviceId ? !current : current?.deviceId === deviceId && current.state === state) return;
+    this.deviceStatus = { ...this.deviceStatus, virtualOutput: deviceId ? { deviceId, state } : null };
+    this.deviceStatusCallback(this.deviceStatus);
   }
 
   hasPreferredOutputs() {
@@ -1505,6 +1530,57 @@ export class AudioEngine {
     });
   }
 
+  private async openVirtualSink() {
+    const id = this.virtualSinkId;
+    const generation = this.configureGeneration;
+    const context = this.virtualContext as AudioContext & { sinkId?: unknown };
+    if (!id) {
+      if (this.pairedCableOutput && context.sinkId) await this.selectSilentSink();
+      return "failed";
+    }
+    // After a render error Chromium may still list the endpoint and report
+    // its old sinkId. Selecting that same ID succeeds without reopening it.
+    if (!this.virtualSinkReady && context.sinkId === id) {
+      await this.selectSilentSink();
+      if (this.disposed || this.virtualSinkId !== id || context.sinkId === id) return "failed";
+    }
+    const result = await this.setSink(context, id, false);
+    if (result !== "selected" || !this.pairedCableOutput || this.virtualSinkReady || !context.getOutputTimestamp ||
+        this.disposed || generation !== this.configureGeneration) return result;
+    if (await this.confirmCablePlayback(generation)) return "selected";
+    if (!this.disposed && generation === this.configureGeneration) {
+      // A blocked device can leave resume() pending for a sound sent to both
+      // outputs. Let its headphone copy keep playing on the other context.
+      await this.selectSilentSink();
+      this.resumeRetainedOutput(context);
+    }
+    return "failed";
+  }
+
+  // In exclusive mode another app can own the device even after Chromium
+  // resolves setSinkId and resume. Keep the bus muted until Windows has
+  // played a frame from this selection. Only do this on open and recovery.
+  private async confirmCablePlayback(generation: number) {
+    const context = this.virtualContext;
+    const start = context.currentTime;
+    const deadline = performance.now() + 1000;
+    let failed = false;
+    const fail = () => { failed = true; };
+    context.addEventListener("error", fail);
+    try {
+      void this.retainOutput(context).catch(fail);
+      while (!failed && !this.disposed && generation === this.configureGeneration) {
+        if (context.state === "running" && (context.getOutputTimestamp().contextTime ?? 0) > start) return true;
+        if (performance.now() >= deadline) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      return false;
+    } finally {
+      context.removeEventListener("error", fail);
+      this.releaseOutput(context);
+    }
+  }
+
   private async selectSilentSink(audio = this.virtualContext) {
     // AudioContext.setSinkId is Chromium-specific. The direct graph also has
     // no edge to the destination, even if a driver rejects the silent sink.
@@ -1529,11 +1605,12 @@ export class AudioEngine {
         return;
       }
       if (this.disarming) return;
-      const virtualSinkResult = this.virtualSinkId ? await this.setSink(this.virtualContext, this.virtualSinkId, false) : "failed";
+      const virtualSinkResult = await this.openVirtualSink();
       if (this.disposed) return;
       if (generation !== this.configureGeneration) continue;
-      this.virtualSinkReady = virtualSinkResult === "selected";
+      this.setVirtualOutputStatus(virtualSinkResult === "selected" ? "selected" : "unavailable");
       this.applyBusVolumes();
+      this.connectMicRoutes();
       return;
     }
   }
@@ -1553,8 +1630,11 @@ export class AudioEngine {
     const changedEndpoint = endpointId !== (this.direct?.endpointId ?? "");
     this.settings = settings;
     this.virtualSinkId = direct ? "" : virtualSinkId;
+    if (this.virtualSinkId !== (this.deviceStatus.virtualOutput?.deviceId ?? "")) {
+      this.setVirtualOutputStatus("connecting");
+      if (!changedBackend && this.micStream) this.connectMicRoutes();
+    }
     if (changedBackend || changedEndpoint) {
-      this.virtualSinkReady = false;
       this.micAppliedSettings = undefined;
       this.micConfigureGeneration++;
       this.pendingMicConfiguration = undefined;
@@ -1610,6 +1690,7 @@ export class AudioEngine {
     }).catch((error) => {
       if (this.disarming === work && !this.disposed) {
         this.disarming = "required";
+        this.setVirtualOutputStatus("unavailable");
         this.setMicrophoneDeviceStatus({ state: "unavailable", requestedDeviceId: this.microphoneId(), activeDeviceId: "" });
       }
       throw error;
@@ -1751,8 +1832,17 @@ export class AudioEngine {
       stream.getTracks().forEach((track) => track.stop());
       return;
     }
-    this.micStream = stream;
     const track = stream.getAudioTracks?.()[0] ?? stream.getTracks()[0];
+    // An unconstrained capture can resolve to the recording end of the
+    // cable we're feeding. Check the actual track, including retries.
+    if (this.pairedCableOutput && isCableCapture(track?.label || "", this.pairedCableOutput)) {
+      stream.getTracks().forEach(item => item.stop());
+      this.setMicrophoneDeviceStatus({
+        state: "unavailable", requestedDeviceId: microphoneDeviceId, activeDeviceId: "", cableLoopback: true
+      });
+      return;
+    }
+    this.micStream = stream;
     track?.addEventListener?.("ended", () => {
       if (generation !== this.micConfigureGeneration || this.disposed || !this.needsMicrophone()) return;
       void this.configureMic(this.configureGeneration);
@@ -1779,10 +1869,11 @@ export class AudioEngine {
     this.markMicApplied(configureGeneration);
   }
 
-  private async retryPreferredMicrophone() {
+  private async retryPreferredMicrophone(defaultChanged = false) {
     if (this.disposed || !this.needsMicrophone()) return;
     const microphoneState = this.deviceStatus.microphone.state;
-    if (microphoneState === "unavailable") {
+    if (microphoneState === "unavailable" ||
+        (defaultChanged && (microphoneState === "fallback" || !this.deviceStatus.microphone.requestedDeviceId))) {
       await this.configureMic(this.configureGeneration);
       return;
     }
@@ -2044,10 +2135,11 @@ export class AudioEngine {
     this.processingStatusCallback(next);
   }
 
-  private setMicrophoneDeviceStatus(status: DeviceRouteStatus) {
+  private setMicrophoneDeviceStatus(status: AudioDeviceStatus["microphone"]) {
     const current = this.deviceStatus.microphone;
     if (
       status.state === current.state &&
+      status.cableLoopback === current.cableLoopback &&
       status.requestedDeviceId === current.requestedDeviceId &&
       status.activeDeviceId === current.activeDeviceId
     ) return;

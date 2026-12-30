@@ -312,6 +312,34 @@ describe("Windows route ownership and consent", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  it("leaves Direct attached when another program owns the cable, then allows another attempt", async () => {
+    const { host, run, direct } = fixture();
+    const available = { ...state, cableInstalled: true, cableReady: true };
+    run.mockResolvedValueOnce(result({ ...available, cableReady: false, cableOpenFailed: true }));
+    expect(await host.change("InstallCable", "", valid)).toMatchObject({
+      ok: false, state: { backend: "windows-apo", cableOpenFailed: true }, message: expect.stringMatching(/Close other apps/)
+    });
+    expect(direct.stop).not.toHaveBeenCalled();
+    run.mockResolvedValueOnce(result(available)).mockResolvedValueOnce(result()).mockResolvedValueOnce(result(cable));
+    expect(await host.change("InstallCable", "", valid)).toMatchObject({
+      ok: true, state: { backend: "windows-vbcable", cableOpenFailed: false }
+    });
+  });
+
+  it("passes through a renamed cable and keeps Direct running when playback names collide", async () => {
+    const { host, run, direct } = fixture();
+    const cableInputLabel = "My Mix (VB-Audio Virtual Cable)";
+    const cableInputId = id.replace("0.0.1.", "0.0.0.");
+    run.mockResolvedValueOnce(result({ ...cable, cableInputLabel, cableInputId }));
+    expect(await host.inspect()).toMatchObject({ cableReady: true, cableInputLabel, cableInputId });
+    run.mockResolvedValueOnce(result({ ...state, cableInstalled: true, cableReady: false, cableAmbiguous: true }));
+    expect(await host.change("InstallCable", "", valid)).toMatchObject({
+      ok: false, state: { backend: "windows-apo", cableAmbiguous: true }, message: expect.stringMatching(/different names/)
+    });
+    expect(direct.stop).not.toHaveBeenCalled();
+    expect(run.mock.calls.every(([, args]) => args[0] === "--list")).toBe(true);
+  });
+
   it("leaves other platforms and portable installs out of elevated setup", async () => {
     const { host, run } = fixture({ platform: "linux" });
     expect((await host.inspect()).setupAvailable).toBe(false);

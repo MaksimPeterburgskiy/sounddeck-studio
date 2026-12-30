@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { AlertCircle, ArrowRightLeft, ChevronDown, Copy, Download, FileText, Mic, Radio, RefreshCcw, RotateCcw, Send, Speaker, Trash2 } from "lucide-react";
 import { SettingsCard, SettingsNotice, SettingsRow, Switch } from "./settingsControls";
-import { endpointDisplayName } from "./lib/windowsAudio";
+import { endpointDisplayName, type WindowsCableStatus } from "./lib/windowsAudio";
 import type { AudioSettings, DirectMicStatus, DirectReport, WindowsAudioAction, WindowsAudioResult, WindowsAudioState } from "./types";
 
 const placements = { EFX: "Endpoint (EFX)", GFX: "Legacy (GFX)", MFX: "Per mode (MFX)" };
@@ -10,6 +10,7 @@ export interface WindowsRoute {
   state: WindowsAudioState;
   manual: boolean;
   status: DirectMicStatus | null;
+  cableStatus: WindowsCableStatus | null;
   busy: WindowsAudioAction | null;
   effectsChoice: string;
   notice: Pick<WindowsAudioResult, "message" | "offerCable" | "reportId"> | null;
@@ -146,7 +147,7 @@ function Result({ route, inDevices = false }: { route: WindowsRoute; inDevices?:
   const message = [...new Set([
     notice?.message,
     state.message,
-    state.restart && (state.restartMessage || "Restart Windows to finish changing audio devices.")
+    state.restart && !(route.cableStatus && state.cableRestart) && (state.restartMessage || "Restart Windows to finish changing audio devices.")
   ].filter(Boolean))].join(" ");
   if (!message || busy) return null;
   const offer = inDevices && notice?.offerCable && state.setupAvailable && !state.restart;
@@ -266,11 +267,11 @@ export function EchoReference({ route, settings, onChange }: {
   );
 }
 
-function ModeTitle({ name, selected }: { name: string; selected: boolean }) {
+function ModeTitle({ name, selected, active = true }: { name: string; selected: boolean; active?: boolean }) {
   return (
     <span className="micModeTitle">
       {name}
-      {selected && <span className="settingsBadge" data-state="active">Selected</span>}
+      {selected && <span className="settingsBadge" data-state={active ? "active" : undefined}>Selected</span>}
     </span>
   );
 }
@@ -289,17 +290,20 @@ function directDescription(state: WindowsAudioState, selected: boolean) {
 }
 
 export function WindowsAudioSettings({ route }: { route: WindowsRoute }) {
-  const { state, manual } = route;
+  const { state, manual, cableStatus } = route;
   const cable = state.backend === "windows-vbcable";
   const directSelected = !manual && !cable;
   const cableSelected = !manual && cable;
+  const cableReady = cableStatus?.state === "ready";
+  const cableIssue = cableStatus && !cableReady && cableStatus.state !== "connecting" && cableStatus.message;
   const openDevices = <button type="button" className="settingsButton" onClick={route.goToDevices}>Open Devices</button>;
   if (!state.setupAvailable) {
     const mode = manual ? "Manual output" : state.scanFailed ? "Checking audio devices…" : cable ? "VB-CABLE" : "Direct";
     return (
       <SettingsCard title="Microphone mode" id="microphone-mode">
-        <SettingsRow icon={<Mic size={16} />} title={<ModeTitle name={mode} selected={!state.scanFailed} />}
-          description={state.message || "Use the Windows installer to manage audio components."}>
+        <SettingsRow icon={<Mic size={16} />} title={<ModeTitle name={mode} selected={!state.scanFailed} active={!cableSelected || cableReady} />}
+          description={state.message || "Use the Windows installer to manage audio components."}
+          issue={!state.scanFailed && cableIssue}>
           {openDevices}
         </SettingsRow>
         <ReportPreference />
@@ -307,11 +311,11 @@ export function WindowsAudioSettings({ route }: { route: WindowsRoute }) {
     );
   }
 
-  const incompleteCable = state.cableInstalled && !state.cableReady;
+  // A busy output can be retried directly once the other app lets go.
+  const incompleteCable = state.cableInstalled && !state.cableReady && !state.cableOpenFailed;
   const missingCable = cableSelected && !state.cableInstalled && !state.restart;
   const cableDescription = !cableSelected && state.cableRestart ? "Restart Windows to finish setup. You can keep using Direct until then."
-    : missingCable ? "The driver is missing. Reinstall it or switch to Direct."
-    : cableSelected ? "Select CABLE Output as the microphone in your call app."
+    : cableSelected ? cableStatus?.message
     : "Try this if your app can’t hear Direct. Switching restores your original mic.";
 
   return (
@@ -336,7 +340,8 @@ export function WindowsAudioSettings({ route }: { route: WindowsRoute }) {
         <ReportPreference />
       </div>
       <div className="micModeGroup" role="group" aria-label="VB-CABLE">
-        <SettingsRow icon={<ArrowRightLeft size={16} />} title={<ModeTitle name="VB-CABLE" selected={cableSelected} />} description={cableDescription}>
+        <SettingsRow icon={<ArrowRightLeft size={16} />} title={<ModeTitle name="VB-CABLE" selected={cableSelected} active={cableReady} />}
+          description={!cableIssue && cableDescription} issue={cableIssue}>
           {cableSelected && !missingCable ? openDevices :
             <Action route={route} name="InstallCable" disabled={incompleteCable}>
               {state.cableInstalled ? "Switch to VB-CABLE" :
@@ -350,9 +355,11 @@ export function WindowsAudioSettings({ route }: { route: WindowsRoute }) {
               : "Removes the driver for all Windows users and switches SoundDeck to Direct."}>
             <Action route={route} name="RemoveCable"><Trash2 size={14} /> Uninstall VB-CABLE</Action>
           </SettingsRow>}
-        {incompleteCable && !state.restart && !state.cableRestart &&
+        {incompleteCable && !cableSelected && !state.restart && !state.cableRestart &&
           <SettingsNotice tone="warning" icon={<AlertCircle size={16} />}>
-            Enable CABLE Input and CABLE Output in Windows Sound settings, then refresh Devices.
+            {state.cableAmbiguous
+              ? "Give the VB-CABLE playback devices different names in Windows Sound settings, then refresh devices."
+              : "Enable CABLE Input and CABLE Output in Windows Sound settings, then refresh devices."}
           </SettingsNotice>}
       </div>
       {!route.effectsChoice && <Result route={route} />}
