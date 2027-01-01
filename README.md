@@ -57,7 +57,7 @@ No. The Windows **Setup** installer includes Direct, which sends clips through y
 
 ### How do I use the soundboard in Discord on a Mac?
 
-The [macOS installer](docs/mac-soundboard.md) includes BlackHole 2ch. Choose your built-in or external mic in SoundDeck and **BlackHole 2ch** in Discord’s **Voice & Video** settings. [Run a mic test](docs/discord-soundboard.md#test-what-others-hear) to check both your voice and the clip.
+The [macOS installer](docs/mac-soundboard.md) includes BlackHole 2ch. Choose your mic in SoundDeck and **BlackHole 2ch** in Discord’s **Voice & Video** settings. [Run a mic test](docs/discord-soundboard.md#test-what-others-hear) to check both your voice and the clip.
 
 ### Can I use SoundDeck Studio as a free Soundpad alternative?
 

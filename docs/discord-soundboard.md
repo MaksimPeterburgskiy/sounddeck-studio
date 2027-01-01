@@ -16,7 +16,7 @@ SoundDeck mixes your voice and clips into one input for Discord. Start with the 
 
 ## Test what others hear
 
-1. In SoundDeck, drag an audio file onto a board. Under **Devices → Headphones**, temporarily turn off **Hear soundboard in headphones** so you only hear Discord’s playback.
+1. In SoundDeck, drag an audio file onto a board if you haven’t added one yet. Under **Devices → Headphones**, temporarily turn off **Hear soundboard in headphones** so you only hear Discord’s playback.
 2. In Discord, go to **Voice & Video → Voice → Mic Test** and click **Let’s Check**.
 3. Say a few words, then play the clip. Listen for your voice and the clip, then click **Stop Testing**.
 4. Turn **Hear soundboard in headphones** back on if you want to hear your clips during calls.

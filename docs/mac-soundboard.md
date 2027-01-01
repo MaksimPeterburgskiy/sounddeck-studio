@@ -14,7 +14,12 @@ SoundDeck Studio runs on Apple silicon and Intel Macs with macOS 13 Ventura or l
 2. Under **Virtual mic**, turn on **Send microphone to virtual mic** and **Send soundboard to virtual mic**.
 3. In your call app or game, select **BlackHole 2ch** as the input. Leave the output set to your headphones or speakers.
 
-Drag an audio file onto a board. Start a [Discord mic test](discord-soundboard.md#test-what-others-hear) or [make a short recording in OBS](obs-soundboard.md). Say a few words, then play the clip. Listen for both in the playback.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/04fcdc83-bb8d-451a-a204-07389a69b760" />
+  <img src="https://github.com/user-attachments/assets/b9acae47-6cb3-4608-8bca-d4c15ec323cf" alt="macOS Virtual mic settings with both sends on and BlackHole 2ch selected for other apps" width="640" />
+</picture>
+
+Drag an audio file onto a board. Start a [Discord mic test](discord-soundboard.md) or [make a short recording in OBS](obs-soundboard.md). Say a few words, then play the clip. Listen for both in the playback.
 
 ## Troubleshooting
 
