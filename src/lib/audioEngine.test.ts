@@ -65,6 +65,29 @@ describe("AudioEngine mic routing", () => {
     await engine.dispose();
   });
 
+  it("recovers a failed Linux monitor without redirecting audio or exhausting worklet credits", async () => {
+    const selectLinuxMonitor = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue("phones");
+    const sendLinuxMix = vi.fn().mockRejectedValueOnce(new Error("disconnected")).mockResolvedValue(undefined);
+    vi.stubGlobal("window", { sounddeck: { selectLinuxMonitor, sendLinuxMix } });
+    vi.stubGlobal("AudioWorkletNode", FakeAudioWorkletNode);
+    const config = { ...playbackSettings, linux: { input: "", output: "usb", outputLabel: "Headphones" } };
+    const engine = new AudioEngine(config, vi.fn());
+    const [monitor] = FakeAudioContext.instances;
+    await engine.configure(config, "");
+    expect(engine.getDeviceStatus().monitor.state).toBe("unavailable");
+    await engine.retryPreferredDevices();
+    expect(engine.getDeviceStatus().monitor.state).toBe("selected");
+    expect(monitor.setSinkId).not.toHaveBeenCalled();
+    const { port } = monitor.workletNodes[0];
+    port.onmessage!(new MessageEvent("message", { data: new Float32Array(960) }));
+    await waitForMockCalls(port.postMessage, 1);
+    port.onmessage!(new MessageEvent("message", { data: new Float32Array(960) }));
+    await waitForMockCalls(port.postMessage, 2);
+    expect(sendLinuxMix).toHaveBeenCalledTimes(2);
+    expect(port.postMessage).toHaveBeenCalledTimes(2);
+    await engine.dispose();
+  });
+
   it("opens passthrough for an active cable recorder and releases it when the recorder stops", async () => {
     const first = fakeStream();
     const fallback = fakeStream();

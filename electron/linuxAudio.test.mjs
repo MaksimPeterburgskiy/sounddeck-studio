@@ -96,6 +96,26 @@ describe("Linux virtual mic", () => {
     expect(status.message).toMatch(/pactl|desktop account/);
   });
 
+  it("releases the setup queue when a server accepts a connection but never replies", async () => {
+    const { audio, client, load } = await desktop();
+    const connecting = Promise.withResolvers();
+    client.connect = vi.fn().mockImplementationOnce(() => {
+      connecting.resolve();
+      return new Promise(() => {});
+    });
+    vi.useFakeTimers();
+    try {
+      const check = audio.sync("check");
+      await connecting.promise;
+      await vi.advanceTimersByTimeAsync(4000);
+      expect((await check).message).toContain("audio service");
+      expect(load).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect((await audio.sync("repair")).token).toBeTruthy();
+  });
+
   it("preserves system defaults, monitor recordings and active playback until removal is safe", async () => {
     const { audio, start, client, info, sources, outputs } = await desktop();
     await audio.sync("check");
