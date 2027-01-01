@@ -4,14 +4,15 @@
 
 # SoundDeck Studio
 
-A soundboard for Windows and macOS. Play clips in Discord, OBS, and games without switching apps.
+SoundDeck Studio is a free, open-source soundboard for Windows and macOS.<br>
+Use global hotkeys to play clips through your microphone in Discord, OBS Studio, and game voice chat.
 
 [![Latest release](https://img.shields.io/github/v/release/MaksimPeterburgskiy/sounddeck-studio?label=download&color=1db7a6)](https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases/latest)
 [![CI](https://github.com/MaksimPeterburgskiy/sounddeck-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/MaksimPeterburgskiy/sounddeck-studio/actions/workflows/ci.yml)
 [![Latest downloads](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FMaksimPeterburgskiy%2Fsounddeck-studio%2Fmain%2Fdocs%2Fdownloads-badge.json)](https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases/latest)
 [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 
-[Download](https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases/latest) · [Beta builds](https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases?q=beta+prerelease%3Atrue+draft%3Afalse) · [Quick start](#quick-start) · [Audio setup](#play-sounds-in-a-call) · [Feature requests](#feature-requests)
+[Download for Windows and macOS](https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases/latest) · [Beta builds](https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases?q=beta+prerelease%3Atrue+draft%3Afalse) · [Quick start](#quick-start) · [Audio setup](#play-sounds-through-your-microphone) · [FAQ](#faq)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/a45f3eec-d4c5-451d-97a9-62407d88d205" />
@@ -22,9 +23,23 @@ A soundboard for Windows and macOS. Play clips in Discord, OBS, and games withou
 
 ## Quick start
 
-1. [Install SoundDeck](https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases/latest). Choose the **Setup** `.exe` for Windows 10 or 11 (64-bit) or the `.pkg` for macOS 13 or later.
-2. Drag an audio file onto a board. Click **▶** on the pad to play it.
-3. Click the hotkey field at the bottom of the pad, then press the keys you want to use.
+1. [Download SoundDeck Studio](https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases/latest). Choose the **Setup** `.exe` for [Windows 10 or 11](docs/windows-soundboard.md) (64-bit) or the `.pkg` for [macOS 13 or later](docs/mac-soundboard.md).
+2. Drag an audio file onto a board. Click **▶** on the pad to hear it.
+3. Click the hotkey field at the bottom of the pad and press the keys you want to use.
+
+## Play sounds through your microphone
+
+Open **Devices** and choose your microphone. Turn on both **Send microphone** and **Send soundboard** so people can hear your voice and your clips.
+
+| Your setup | Input to select in Discord, OBS, or your game |
+| --- | --- |
+| [Windows with Direct](docs/windows-soundboard.md) (default on new installs) | The same microphone you chose in SoundDeck |
+| [Windows with VB-CABLE](docs/windows-soundboard.md#use-vb-cable-instead) | **CABLE Output** |
+| [macOS](docs/mac-soundboard.md) | **BlackHole 2ch** |
+
+With Direct, quitting SoundDeck or switching mics restores the original input, even if you muted it in SoundDeck. Use your mic’s hardware mute for privacy.
+
+[Set up Discord and test your mic](docs/discord-soundboard.md) · [Record a test clip in OBS Studio](docs/obs-soundboard.md)
 
 ## Features
 
@@ -34,32 +49,23 @@ A soundboard for Windows and macOS. Play clips in Discord, OBS, and games withou
 - **Share a board** and all its audio in one `.sdboard` file. Importing replaces the active board.
 - **Automate playback** with the [HTTP and WebSocket API](docs/control-api.md).
 
-## Play sounds in a call
+## FAQ
 
-In **Devices**, turn on the soundboard and your microphone. Then choose the matching input in Discord, OBS, or your game.
+### Do I need VB-CABLE on Windows?
 
-| Your setup | Microphone in the other app |
-| --- | --- |
-| Windows with Direct (beta) | The same mic you selected in **Devices** |
-| Windows with VB-CABLE | **CABLE Output** |
-| macOS | **BlackHole 2ch** |
+No. The Windows **Setup** installer includes Direct, which sends clips through your usual mic. If your game or call app can’t hear them, [try VB-CABLE](docs/windows-soundboard.md#use-vb-cable-instead).
 
-With Direct, quitting SoundDeck restores your original mic. Use your mic’s hardware mute for privacy.
+### How do I use the soundboard in Discord on a Mac?
 
-<details>
-<summary>Audio setup and troubleshooting</summary>
+The [macOS installer](docs/mac-soundboard.md) includes BlackHole 2ch. Choose your built-in or external mic in SoundDeck and **BlackHole 2ch** in Discord’s **Voice & Video** settings. [Run a mic test](docs/discord-soundboard.md#test-what-others-hear) to check both your voice and the clip.
 
-- In the Windows beta, choose **Direct** or **VB-CABLE** under **Settings → Microphone mode**. For Direct, select your mic in **Devices** and approve setup.
-- To send only clips through **Direct**, turn off the mic in SoundDeck and keep it unmuted in Windows.
-- After installing **VB-CABLE**, restart Windows. Click **Refresh devices** in SoundDeck and reselect **CABLE Output** in your call app.
-- On **macOS**, open **System Settings → Privacy & Security**. Allow **Microphone** for recording and **Input Monitoring** for global hotkeys.
-- To hear your own clips, choose your headphones under **Devices → Headphones** and turn on soundboard playback.
+### Can I use SoundDeck Studio as a free Soundpad alternative?
 
-</details>
+Yes. You can assign hotkeys to your own audio files, play them in voice chat, and trim or adjust each clip on Windows and macOS.
 
 ## Feature requests
 
-Have an idea? [Open an issue](https://github.com/MaksimPeterburgskiy/sounddeck-studio/issues/new?template=feature_request.yml) and tell us what you’d like to do and how it should work. We can’t promise to take on every request.
+[Open an issue](https://github.com/MaksimPeterburgskiy/sounddeck-studio/issues/new?template=feature_request.yml) and tell us what you’d like to do.
 
 ---
 
