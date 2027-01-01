@@ -136,7 +136,7 @@ describe.each(formats)("board files in %s", (format, version1MaxBytes) => {
     }
     // In the last clip, after the first was written.
     const corrupt = Buffer.from(valid);
-    corrupt[valid.length - 100] = 0;
+    corrupt[valid.length - 100] ^= 0x80; // Always changes the byte and invalidates version 1 base64.
     await expectRejected(corrupt, "damaged-file");
   });
 

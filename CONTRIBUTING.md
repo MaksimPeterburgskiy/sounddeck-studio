@@ -58,6 +58,8 @@ scripts/    Build helper scripts for Windows and macOS packaging
 
 ## Releases
 
+The installed Windows app can send Direct setup reports to a private tracker. See the [reporting service guide](services/reports/README.md) for deployment, verification and the release URL.
+
 Target `main` for pull requests. Maintainers start the [Release workflow](.github/workflows/release.yml) to bump the version on `main` and fast-forward `prod`. The workflow creates a draft, builds the packages, and publishes automatically after checking the assets and update feeds. If validation fails, the release stays in draft.
 
 The [Beta workflow](.github/workflows/beta.yml) publishes a prerelease each night if `main` has changed since the last build. Maintainers can also run it manually. It sets the version only in the build, leaving `prod` and `package.json` on `main` unchanged.
