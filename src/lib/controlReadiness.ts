@@ -8,6 +8,11 @@ function describeDevices(devices: MediaDeviceInfo[]) {
   return JSON.stringify(devices.map(({ kind, deviceId, groupId, label }) => [kind, deviceId, groupId, label].join("\n")).sort());
 }
 
+export function audioDevicesChanged(before: MediaDeviceInfo[], after: MediaDeviceInfo[]) {
+  const audio = (device: MediaDeviceInfo) => device.kind !== "videoinput";
+  return describeDevices(before.filter(audio)) !== describeDevices(after.filter(audio));
+}
+
 // "Default - Headset (Jabra Link) (0b0e:0422)" and "Microphone (Jabra Link)"
 // are both on "jabra link". Some Bluetooth and Linux names also end in a profile.
 function physicalName(label: string) {
@@ -98,7 +103,8 @@ export function watchAudioDeviceChanges(
   mediaDevices: Pick<MediaDevices, "addEventListener" | "removeEventListener">,
   configuration: { current: Promise<void> | null },
   retry: () => Promise<void>,
-  quickCheck?: { outputsUnchanged: () => Promise<boolean>; outputsReady: () => boolean }
+  quickCheck?: { outputsUnchanged: () => Promise<boolean>; outputsReady: () => boolean },
+  pollForChange?: () => Promise<boolean>
 ) {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let scheduled: ReturnType<typeof beginAudioConfiguration> | null = null;
@@ -137,7 +143,22 @@ export function watchAudioDeviceChanges(
     void check(change);
   };
   mediaDevices.addEventListener("devicechange", changed);
+  // Chromium's PulseAudio backend can miss devicechange events on Linux.
+  // The scan itself does not open a mic or delay playback.
+  let stopped = false;
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  if (pollForChange) {
+    const poll = async () => {
+      const different = await pollForChange().catch(() => false);
+      if (stopped) return;
+      if (different) changed();
+      pollTimer = setTimeout(poll, 3000);
+    };
+    pollTimer = setTimeout(poll, 3000);
+  }
   return () => {
+    stopped = true;
+    clearTimeout(pollTimer);
     mediaDevices.removeEventListener("devicechange", changed);
     if (timer !== null) clearTimeout(timer);
     change = { outputsAffected: false, pendingChecks: 0 };

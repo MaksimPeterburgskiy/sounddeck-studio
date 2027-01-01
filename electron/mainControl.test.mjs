@@ -9,6 +9,7 @@ import controlModule from "./externalControl.cjs";
 import corsairModule from "./corsair.cjs";
 import ffmpegArgs from "./ffmpegArgs.cjs";
 import mediaFiles from "./mediaFiles.cjs";
+import linuxStartup from "./linuxStartup.cjs";
 import processTree from "./processTree.cjs";
 import security from "./security.cjs";
 import shutdownLifecycle from "./shutdownLifecycle.cjs";
@@ -26,6 +27,7 @@ const helperModules = {
   "./windowsAudio.cjs": windowsAudio,
   "./ffmpegArgs.cjs": ffmpegArgs,
   "./mediaFiles.cjs": mediaFiles,
+  "./linuxStartup.cjs": linuxStartup,
   "./processTree.cjs": processTree,
   "./security.cjs": security,
   "./shutdownLifecycle.cjs": shutdownLifecycle,
@@ -33,6 +35,8 @@ const helperModules = {
   "./updateChannel.cjs": updateChannel,
   "./updateInstallLifecycle.cjs": updateInstallLifecycle
 };
+
+const requestSingleInstanceLock = vi.fn(() => true);
 
 function deferred() {
   let resolve;
@@ -77,6 +81,8 @@ async function boot(storageError, soundImages, startupArguments = []) {
     }
     isDestroyed() { return false; }
     isMinimized() { return false; }
+    isVisible() { return this.show.mock.calls.length > 0; }
+    minimize = vi.fn();
     show = vi.fn();
     hide = vi.fn();
     focus = vi.fn();
@@ -90,6 +96,7 @@ async function boot(storageError, soundImages, startupArguments = []) {
     requestSingleInstanceLock: () => true, quit: vi.fn(), setDesktopName: vi.fn(),
     whenReady: () => ({ then: (callback) => { startup = callback(); } })
   });
+  app.requestSingleInstanceLock = requestSingleInstanceLock;
   const icon = { isEmpty: () => false, resize: () => icon };
   const electron = {
     app, BrowserWindow: Window, powerMonitor: new EventEmitter(), dialog: {}, ipcMain: {
@@ -103,6 +110,14 @@ async function boot(storageError, soundImages, startupArguments = []) {
   };
   const overrides = {
     ...helperModules,
+    ...(startupArguments.includes(startupSettings.STARTUP_ARG) && {
+      "./linuxStartup.cjs": {
+        ...linuxStartup,
+        createLinuxStartup: () => ({ get: async () => ({
+          supported: true, enabled: true, hideOnStartup: true, wasOpenedAtLogin: true
+        }) })
+      }
+    }),
     "./directMic.cjs": { createDirectMic(options) {
       onAudio = options.onAudio;
       mic = { ...directMic.createDirectMic(options), mix,
@@ -125,6 +140,7 @@ async function boot(storageError, soundImages, startupArguments = []) {
     process: { platform: "linux", execPath: "/app", argv: startupArguments, resourcesPath: "/resources", env: {} },
     URL, console, Buffer, setTimeout, clearTimeout, setInterval, clearInterval
   });
+  if (app.quit.mock.calls.length) return { startup, application: app };
   await vi.waitFor(() => expect(finishLoading).toBeTypeOf("function"));
   const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame };
   const token = () => window.webContents.send.mock.calls.findLast(([channel]) => channel === "control-ready-token")?.[1];
@@ -155,6 +171,22 @@ it("starts packaged Linux with its desktop identity, a sandboxed renderer and pa
 });
 
 describe("main-process external control lifecycle", () => {
+  it("quits a secondary process without scheduling app initialization", async () => {
+    requestSingleInstanceLock.mockReturnValueOnce(false);
+    const app = await boot();
+    expect(app.application.quit).toHaveBeenCalledOnce();
+    expect(app.startup).toBeUndefined();
+  });
+
+  it.each([false, true])("starts minimized at Linux sign-in unless the user opens a second instance (%s)", async (reopened) => {
+    const app = await boot(undefined, undefined, [startupSettings.STARTUP_ARG]);
+    if (reopened) app.application.emit("second-instance", {}, ["/app"]);
+    await app.loaded();
+    expect(app.window.show).toHaveBeenCalledOnce();
+    expect(app.window.minimize).toHaveBeenCalledTimes(reopened ? 0 : 1);
+    await app.bridge.stop();
+  });
+
   it("surfaces external relaunches when control is unavailable and keeps healthy relaunches hidden", async () => {
     const app = await boot();
     await app.loaded();
@@ -748,15 +780,16 @@ describe("main-process external control lifecycle", () => {
     await app.bridge.stop();
   });
 
-  it("requests the latest edit on suspend, close to tray and session end", async () => {
+  it("flushes on suspend, Linux window close, and session end", async () => {
     const app = await boot();
     await app.loaded();
     const flushes = () => app.window.webContents.send.mock.calls.filter(([name]) => name === "library:flush").length;
     app.powerMonitor.emit("suspend");
     expect(flushes()).toBe(1);
     app.window.emit("close", { preventDefault: vi.fn() });
-    expect(app.window.hide).toHaveBeenCalled();
     expect(flushes()).toBe(2);
+    expect(app.window.hide).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(app.application.quit).toHaveBeenCalledOnce());
     app.window.emit("query-session-end");
     expect(flushes()).toBe(3);
     app.window.emit("session-end");

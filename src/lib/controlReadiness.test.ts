@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { beginAudioConfiguration, scheduleCableRetries, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./controlReadiness";
+import { audioDevicesChanged, beginAudioConfiguration, scheduleCableRetries, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./controlReadiness";
 import { deferred } from "./testing/webAudioFakes";
 
 describe("external control audio readiness", () => {
@@ -108,6 +108,37 @@ describe("external control audio readiness", () => {
     expect(retry).toHaveBeenCalledOnce();
     await waitForAudioConfiguration(() => configuration.current);
     cleanup();
+  });
+
+  it("retries a detected hotplug without a devicechange event and cancels the poll on disposal", async () => {
+    vi.useFakeTimers();
+    const configuration = { current: null };
+    const retry = vi.fn(async () => undefined);
+    const lastScan = deferred<boolean>();
+    const poll = vi.fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true)
+      .mockReturnValueOnce(lastScan.promise);
+    const stop = watchAudioDeviceChanges(new EventTarget(), configuration, retry, undefined, poll);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(configuration.current).toBeNull();
+    await vi.advanceTimersByTimeAsync(3600);
+    expect(retry).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(2400);
+    stop();
+    lastScan.resolve(true);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(retry).toHaveBeenCalledOnce();
+    expect(poll).toHaveBeenCalledTimes(3);
+  });
+
+  it("detects a missing or renamed audio device and ignores enumeration order and cameras", () => {
+    const mic = { kind: "audioinput", deviceId: "mic", groupId: "headset", label: "Microphone" } as MediaDeviceInfo;
+    const headphones = { kind: "audiooutput", deviceId: "output", groupId: "headset", label: "Headphones" } as MediaDeviceInfo;
+    const camera = { kind: "videoinput", deviceId: "camera", groupId: "camera", label: "Camera" } as MediaDeviceInfo;
+    expect(audioDevicesChanged([mic, headphones], [camera, headphones, mic])).toBe(false);
+    expect(audioDevicesChanged([mic, headphones], [headphones])).toBe(true);
+    expect(audioDevicesChanged([mic, headphones], [mic, { ...headphones, label: "Renamed headphones" }])).toBe(true);
   });
 
   it.each(["unchanged", "missing", "unknown"])("waits for a slower first device check when the second finds no change (first output: %s)", async (result) => {

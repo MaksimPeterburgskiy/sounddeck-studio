@@ -5,6 +5,7 @@ import { HotkeyPreloader } from "./hotkeyPreloader";
 import { DecodedAudioCache } from "./decodedAudioCache";
 import { ClipStream, ClipStreamNode, ClipStreams } from "./clipStream";
 import { normalizeSoundEffects } from "./model";
+import { isMicrophonePermissionError } from "./devices";
 import { MicChain, analyserPeakDb, type MicMeterReading } from "./micChain";
 import { activeMicChainCount } from "./micFilters";
 import { DirectMicBridge, directMicConfig } from "./directMic";
@@ -132,7 +133,7 @@ export interface DeviceRouteStatus {
 }
 
 export interface AudioDeviceStatus {
-  microphone: DeviceRouteStatus & { cableLoopback?: boolean };
+  microphone: DeviceRouteStatus & { cableLoopback?: boolean; permissionDenied?: boolean };
   monitor: DeviceRouteStatus & { cableConflict?: boolean };
   virtualOutput: { deviceId: string; state: "connecting" | "selected" | "unavailable" } | null;
 }
@@ -1016,6 +1017,9 @@ export class AudioEngine {
         throw new Error("Direct microphone is unavailable. Check the selected microphone in Devices.");
       }
       const stream = (this.micStream || this.direct?.micReady) && this.micChain?.destination.stream;
+      if (!stream && this.deviceStatus.microphone.permissionDenied) {
+        throw new DOMException("Microphone access was denied.", "NotAllowedError");
+      }
       if (!stream) throw new Error("The microphone could not be opened.");
       return { stream, release };
     } catch (error) {
@@ -1832,7 +1836,7 @@ export class AudioEngine {
         if (generation !== this.micConfigureGeneration || !this.needsMicrophone()) return;
         if (!microphoneDeviceId) {
           console.warn("Microphone passthrough failed", error);
-          this.setMicrophoneDeviceStatus({ state: "unavailable", requestedDeviceId: microphoneDeviceId, activeDeviceId: "" });
+          this.setMicrophoneOpenFailure(microphoneDeviceId, error);
           return;
         }
         console.warn("Selected microphone failed; retrying with system default", error);
@@ -1844,7 +1848,7 @@ export class AudioEngine {
         } catch (fallbackError) {
           if (generation !== this.micConfigureGeneration || !this.needsMicrophone()) return;
           console.warn("Microphone passthrough fallback failed", fallbackError);
-          this.setMicrophoneDeviceStatus({ state: "unavailable", requestedDeviceId: microphoneDeviceId, activeDeviceId: "" });
+          this.setMicrophoneOpenFailure(microphoneDeviceId, fallbackError);
           return;
         }
       }
@@ -2189,11 +2193,21 @@ export class AudioEngine {
     this.processingStatusCallback(next);
   }
 
+  private setMicrophoneOpenFailure(requestedDeviceId: string, error: unknown) {
+    this.setMicrophoneDeviceStatus({
+      state: "unavailable",
+      requestedDeviceId,
+      activeDeviceId: "",
+      ...(isMicrophonePermissionError(error) ? { permissionDenied: true } : {})
+    });
+  }
+
   private setMicrophoneDeviceStatus(status: AudioDeviceStatus["microphone"]) {
     const current = this.deviceStatus.microphone;
     if (
       status.state === current.state &&
       status.cableLoopback === current.cableLoopback &&
+      status.permissionDenied === current.permissionDenied &&
       status.requestedDeviceId === current.requestedDeviceId &&
       status.activeDeviceId === current.activeDeviceId
     ) return;
