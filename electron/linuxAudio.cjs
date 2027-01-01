@@ -1,6 +1,7 @@
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const net = require("node:net");
+const { userInfo } = require("node:os");
 const { randomUUID } = require("node:crypto");
 const { promisify } = require("node:util");
 const execFile = promisify(require("node:child_process").execFile);
@@ -33,10 +34,11 @@ async function pactl(...args) {
 // The Electron singleton is per profile. A second profile must never race a
 // load, remove another live mix, or send a second copy of the microphone.
 async function claimSession() {
-  const server = net.createServer(socket => socket.destroy());
+  const server = net.createServer();
+  server.maxConnections = 0; // Node 21+ drops all connections. Only the bind matters.
   return new Promise((resolve, reject) => {
     server.once("error", () => reject(new SetupError("Another SoundDeck window is managing the virtual mic. Close it, then repair.")));
-    server.listen("\0sounddeck-mic-" + process.getuid(), () => resolve(server.unref()));
+    server.listen("\0sounddeck-mic-" + userInfo().uid, () => resolve(server.unref()));
   });
 }
 
@@ -85,13 +87,15 @@ function inspect({ sinks, sources, outputs, modules }) {
   return { sink, mic, link };
 }
 
-async function snapshot(client, run) {
+async function snapshot(client, run, status) {
   // pactl 17 omits module indices even in JSON. Its tab-separated short
   // listing has them. Device and stream indices come from the live connection.
-  const [sinks, sources, outputs, lines, info] = await Promise.all([
-    client.getAllSinks(), client.getAllSources(), client.getSourceOutputList(),
-    run("list", "short", "modules"), client.getServerInfo()
+  const [sinks, sources, outputs, info] = await Promise.all([
+    client.getAllSinks(), client.getAllSources(), client.getSourceOutputList(), client.getServerInfo()
   ]);
+  // Local playback and recording still work when pactl is missing.
+  Object.assign(status, defaults({ sinks, sources, info }));
+  const lines = await run("list", "short", "modules");
   const modules = new Map();
   for (const line of lines.split("\n")) {
     const [index, name, args = ""] = line.split("\t");
@@ -120,11 +124,21 @@ async function bounded(work, timeout = 4000) {
 }
 
 async function localClient(run) {
-  if (process.getuid() === 0) throw new SetupError("Open SoundDeck from your desktop account to set up the virtual mic.");
-  const info = JSON.parse(await run("-f", "json", "info"));
-  const socket = info.server_string?.replace(/^unix:/, "");
+  const uid = userInfo().uid;
+  if (uid === 0) throw new SetupError("Open SoundDeck from your desktop account to set up the virtual mic.");
+  let address;
+  try {
+    // The JSON format was added in pactl 16. LC_ALL=C also works on 15.
+    const info = await run("info");
+    address = /^Server String: (.+)$/m.exec(info)?.[1];
+  } catch (error) {
+    if (error.message !== missing) throw error;
+    address = process.env.PULSE_SERVER || path.join(process.env.XDG_RUNTIME_DIR || "/run/user/" + uid, "pulse/native");
+    if (!await fs.stat(address.replace(/^unix:/, "")).catch(() => null)) throw error;
+  }
+  const socket = address?.replace(/^unix:/, "");
   const stat = socket?.startsWith("/") && await fs.stat(socket);
-  if (info.is_local !== "yes" || !stat || !stat.isSocket() || stat.uid !== process.getuid()) {
+  if (!stat || !stat.isSocket() || stat.uid !== uid) {
     throw new SetupError("Use your local desktop audio service, then repair.");
   }
   // This dependency uses process.getuid() at import time. Never import it on Windows.
@@ -162,7 +176,7 @@ async function remove(session, scan, state, kind) {
 function createLinuxAudio({ userData, changed, reconnect, run = pactl, claim = claimSession, connect = localClient }) {
   const file = path.join(userData, "linux-audio.json");
   let queue = Promise.resolve();
-  let lock, client, playback, watch;
+  let lock, client, playback, monitor, watch;
   let serverCookie;
   let state = {};
 
@@ -174,30 +188,82 @@ function createLinuxAudio({ userData, changed, reconnect, run = pactl, claim = c
   function close() {
     clearTimeout(watch);
     const previous = client;
-    client = playback = undefined;
+    client = playback = monitor = undefined;
     previous?.sock?.destroy();
   }
 
-  function invalidate(connection) {
-    if (connection !== client) return;
-    close();
-    changed();
-  }
-
-  function observe(connection) {
+  async function openSession() {
+    const connection = await connect(run);
+    client = connection;
+    connection.on("error", () => {
+      if (connection !== client) return;
+      // A pipewire-pulse restart leaves the core cookie unchanged but
+      // disconnects Chromium just like a full server restart.
+      serverCookie = null;
+      close();
+      changed();
+    });
+    await bounded(connection.connect());
     connection.on("event", ({ facility, operation, index }) => {
       if (client !== connection) return;
-      // Chromium on Linux can miss default changes entirely. Pause writes
-      // until the renderer has revalidated both sides of the graph.
-      // A manually installed remap can also be moved without adding or
-      // removing any devices. Recheck its actual monitor before continuing.
-      if (facility === "server" || (facility === "source_output" && index === playback?.link) || (operation === "remove" &&
-          ((facility === "sink" && index === playback?.sink) || (facility === "source" && index === playback?.mic)))) {
+      // Chromium can miss hotplug events and migrate a live capture to
+      // SoundDeck Mic. Invalidate old packets before rechecking the graph.
+      const hotplug = (facility === "sink" || facility === "source") && operation !== "change";
+      if (hotplug || facility === "server" || (facility === "source_output" && index === playback?.link)) {
         if (playback) playback.paused = true;
+        if (operation === "remove" || facility === "server") {
+          if (playback) playback.token = randomUUID();
+          if (monitor) monitor.token = randomUUID();
+        }
         clearTimeout(watch);
         watch = setTimeout(changed, 60);
       }
     });
+  }
+
+  // Chromium does not request PA_STREAM_DONT_MOVE. Both a virtual send
+  // and live headphone monitoring can otherwise move to speakers on loss.
+  async function openPinned(session, sink, name, current) {
+    const stream = await bounded(session.createPlaybackStream({
+      index: sink.index, noMove: true, adjustLatency: true,
+      sampleSpec: { format: FLOAT32LE, channels: 2, rate: 48000 },
+      targetLength: 15360, minimumRequest: 3840,
+      properties: { "media.name": name, "node.dont-fallback": "true", "node.dont-reconnect": "true" }
+    }));
+    // pulseaudio.js 1.3.4 also applies the default buffer limit as a
+    // lifetime byte limit. null means continuous playback (otherwise ~3h).
+    stream.left = null;
+    const lost = () => {
+      if (session !== client) return;
+      if (playback?.stream === stream) playback = undefined;
+      else if (monitor?.stream === stream) monitor = undefined;
+      else return;
+      changed();
+    };
+    stream.on("error", lost).on("moved", lost).on("killed", lost);
+    if (!current() || client !== session || stream.sink.name !== sink.name || stream.sink.index !== sink.index) {
+      stream.destroy();
+      throw new SetupError(conflict);
+    }
+    return { stream, sink: sink.index, token: randomUUID() };
+  }
+
+  async function selectMonitor(label, current) {
+    const session = client;
+    if (!session || !current()) return;
+    try {
+      if (label && monitor?.label === label) return monitor.token;
+      const old = monitor;
+      monitor = undefined;
+      old?.stream.destroy();
+      if (!label || typeof label !== "string" || label === "SoundDeck Sink") return;
+      const matches = (await bounded(session.getAllSinks())).filter(s => s.description === label);
+      if (matches.length !== 1 || matches[0].name === SINK) return;
+      monitor = { ...await openPinned(session, matches[0], "SoundDeck Monitor", current), label };
+      return monitor.token;
+    } catch {
+      return undefined;
+    }
   }
 
   async function setup(action, current) {
@@ -205,32 +271,29 @@ function createLinuxAudio({ userData, changed, reconnect, run = pactl, claim = c
     if (disabling || action === "repair") close();
     const status = {};
     try {
-      lock ??= await claim();
-      state = await fs.readFile(file, "utf8").then(JSON.parse, error => {
-        if (error.code !== "ENOENT") throw error;
-        return {};
+      state = await fs.readFile(file, "utf8").then(JSON.parse).catch(error => {
+        if (error.code === "ENOENT") return {};
+        if (error instanceof SyntaxError && (action === "repair" || disabling)) return {};
+        throw error;
       });
-      if (!state || typeof state !== "object" || Array.isArray(state)) throw new SetupError(failed);
+      if (!state || typeof state !== "object" || Array.isArray(state)) {
+        if (action !== "repair" && !disabling) throw new SetupError(failed);
+        state = {};
+      }
       if (!current()) throw new SetupError(offline);
-      if (disabling || action === "enable") {
-        state.disabled = disabling;
+      if (disabling || action === "enable" || action === "repair") {
+        if (action !== "repair") state.disabled = disabling;
         await save();
       }
-      if (!client) {
-        const connection = await connect(run);
-        client = connection;
-        connection.on("error", () => invalidate(connection));
-        await bounded(connection.connect());
-        observe(connection);
-      }
+      if (!client) await openSession();
       const session = client;
       const command = (...args) => run("--server=" + session.sockPath, ...args);
-      const scan = () => bounded(snapshot(session, command));
+      const scan = () => bounded(snapshot(session, command, status));
       let graph = await scan();
       if (serverCookie !== undefined && serverCookie !== graph.info.cookie && current()) reconnect?.();
       serverCookie = graph.info.cookie;
       const pipewire = graph.info.name.includes("PipeWire");
-      Object.assign(status, defaults(graph));
+      lock ??= await claim();
 
       const removeOwned = kind => remove(session, scan, state, kind);
       if (state.disabled) {
@@ -281,35 +344,26 @@ function createLinuxAudio({ userData, changed, reconnect, run = pactl, claim = c
       } catch (error) {
         // Roll back only this attempt. In particular, never tear down a
         // pre-existing sink if the server refuses the second module.
-        if (!pair.mic && client === session) await removeOwned("mic").catch(() => {});
-        if (!pair.sink && client === session) await removeOwned("sink").catch(() => {});
+        try {
+          if (!pair.mic && client === session) await removeOwned("mic");
+          if (!pair.sink && client === session) await removeOwned("sink");
+        } catch { /* Leave busy or unverifiable devices in place. */ }
         throw error;
       }
       pair = inspect(graph);
-      Object.assign(status, defaults(graph));
       if (!pair.mic || !pair.sink || !current() || client !== session) throw new SetupError(failed);
       if (playback && (playback.sink !== pair.sink.index || playback.mic !== pair.mic.index || playback.link !== pair.link)) {
         close();
         return setup("check", current);
       }
       if (!playback) {
-        // Chromium never requests PA_STREAM_DONT_MOVE. Both servers otherwise
-        // rescue a live Web Audio send onto the default speakers on removal.
-        const stream = await bounded(session.createPlaybackStream({
-          index: pair.sink.index, noMove: true, adjustLatency: true,
-          sampleSpec: { format: FLOAT32LE, channels: 2, rate: 48000 },
-          targetLength: 15360, minimumRequest: 3840,
-          properties: { "media.name": "SoundDeck Mix", "node.dont-fallback": "true", "node.dont-reconnect": "true" }
-        }));
-        const lost = () => invalidate(session);
-        stream.on("error", lost).on("moved", lost).on("killed", lost);
-        if (!current() || client !== session || stream.sink.name !== SINK || stream.sink.index !== pair.sink.index) throw new SetupError(conflict);
-        playback = { stream, sink: pair.sink.index, mic: pair.mic.index, link: pair.link, token: randomUUID() };
+        const output = await openPinned(session, pair.sink, "SoundDeck Mix", current);
+        playback = { ...output, mic: pair.mic.index, link: pair.link };
       }
       playback.paused = false;
       return { ...status, token: playback.token };
     } catch (error) {
-      close();
+      if (playback || !("defaultInput" in status)) close();
       if (error?.message === offline && serverCookie === undefined) serverCookie = null;
       const message = error instanceof SetupError ? error.message : failed;
       return { ...status, disabled: state?.disabled === true, message };
@@ -322,9 +376,14 @@ function createLinuxAudio({ userData, changed, reconnect, run = pactl, claim = c
       queue = queue.then(() => setup(action, current));
       return queue;
     },
+    monitor(label, current = () => true) {
+      queue = queue.then(() => selectMonitor(label, current));
+      return queue;
+    },
     write(token, samples) {
-      if (!playback || playback.paused || token !== playback.token || !(samples instanceof Float32Array) || samples.length !== 960) return;
-      const { stream } = playback;
+      const output = monitor?.token === token ? monitor : playback;
+      if (!output || output.paused || token !== output.token || !(samples instanceof Float32Array) || samples.length !== 960) return;
+      const { stream } = output;
       // At most 40 ms in Node in addition to the server buffer.
       if (!stream.destroyed && stream.writableLength < 4 * samples.byteLength) {
         stream.write(Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength));

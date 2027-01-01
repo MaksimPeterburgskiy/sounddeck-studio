@@ -437,6 +437,7 @@ declare global {
       onCableCaptureDemand: (outputLabel: string, callback: (demand: boolean | null) => void) => () => void;
       syncLinuxAudio: (action: LinuxAudioAction) => Promise<LinuxAudioState>;
       onLinuxAudioChange: (callback: () => void) => () => void;
+      selectLinuxMonitor: (label: string) => Promise<string | undefined>;
       sendLinuxMix: (token: string, samples: Float32Array) => Promise<void>;
       getWindowsAudio: () => Promise<WindowsAudioState>;
       changeWindowsAudio: (action: WindowsAudioAction, endpointId?: string) => Promise<WindowsAudioResult>;

@@ -502,14 +502,15 @@ function App() {
         previous.conflict?.isDefault === conflict?.isDefault) return;
     configuredSettingsRef.current = { settings, conflict };
     const linux = linuxAudioRef.current;
+    const monitorOutput = linux ? linuxDevice(list, "audiooutput", settings.monitorDeviceId, linux.defaultOutput) : "";
     const engineSettings = {
       ...settings,
       linux: linux && {
         token: linux.token,
         defaultInput: linux.defaultInput,
-        defaultOutput: linux.defaultOutput,
-        input: linuxDevice(list, "audioinput", settings.microphoneDeviceId, linux.defaultInput),
-        output: linuxDevice(list, "audiooutput", settings.monitorDeviceId, linux.defaultOutput)
+        output: monitorOutput,
+        outputLabel: monitorOutput ? list.find(d => d.kind === "audiooutput" && d.deviceId === monitorOutput)?.label : undefined,
+        input: linuxDevice(list, "audioinput", settings.microphoneDeviceId, linux.defaultInput)
       },
       cableConflict: conflict,
       echoCancellationEnabled: settings.echoCancellationEnabled && !conflict?.isDefault,
@@ -712,15 +713,33 @@ function App() {
     }
   }
 
+  const pendingLinuxChange = useRef(false);
+  const refreshLinux = useCallback(() => {
+    if (!linuxAudioRef.current) {
+      pendingLinuxChange.current = true;
+      return;
+    }
+    void trackAudioConfiguration(audioConfigurationRef, refreshDevicesAndRetryPreferredDevices()).catch(() => {});
+  }, [refreshDevicesAndRetryPreferredDevices]);
+
   useEffect(() => {
-    if (!linuxAudio) return;
-    const refresh = () => void trackAudioConfiguration(audioConfigurationRef, refreshDevicesAndRetryPreferredDevices()).catch(() => {});
-    const unsubscribe = window.sounddeck.onLinuxAudioChange(refresh);
+    if (platform === "linux") return window.sounddeck.onLinuxAudioChange(refreshLinux);
+  }, [platform, refreshLinux]);
+
+  useEffect(() => {
+    if (!linuxAudio || linuxBusy) return;
+    if (pendingLinuxChange.current) {
+      pendingLinuxChange.current = false;
+      refreshLinux();
+      return;
+    }
     // Device changes can be missed while the audio service itself is down.
-    const retry = !linuxBusy && !linuxAudio.disabled && (!recommendedVirtualAudio || deviceStatus.virtualOutput?.state === "unavailable");
-    const timer = retry ? setTimeout(refresh, 5000) : undefined;
-    return () => { unsubscribe(); clearTimeout(timer); };
-  }, [linuxAudio, linuxBusy, recommendedVirtualAudio, deviceStatus.virtualOutput?.state, refreshDevicesAndRetryPreferredDevices]);
+    if ((!linuxAudio.disabled && (!recommendedVirtualAudio || deviceStatus.virtualOutput?.state === "unavailable")) ||
+        (linuxAudio.message && !linuxAudio.defaultOutput)) {
+      const timer = setTimeout(refreshLinux, 5000);
+      return () => clearTimeout(timer);
+    }
+  }, [linuxAudio, linuxBusy, recommendedVirtualAudio, deviceStatus.virtualOutput?.state, refreshLinux]);
 
   // A failed Windows probe can clear the sink ID during the same outage.
   // Keep the retry schedule until the route recovers or setup takes over.
@@ -4461,8 +4480,10 @@ function DevicePanel({ windowsRoute, linux, library, engine, inputDevices, outpu
         )}
         {!microphoneDenied && !cableLoopback && (!direct || localInput) && deviceStatus.microphone.state === "unavailable" && (
           <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="No microphone available" action={refreshButton}>
-            {linux ? "Select a connected microphone and check microphone access." : deviceStatus.microphone.requestedDeviceId
-              ? `Can't open ${preferredMicrophoneLabel} or the system default. Check your mic, then refresh.`
+            {deviceStatus.microphone.requestedDeviceId
+              ? linux
+                ? `Can't open ${preferredMicrophoneLabel}. Select a connected microphone, then refresh.`
+                : `Can't open ${preferredMicrophoneLabel} or the system default. Check your mic, then refresh.`
               : "Can't open the default microphone. Check your mic, then refresh."}
           </SettingsNotice>
         )}

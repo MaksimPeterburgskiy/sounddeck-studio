@@ -1450,6 +1450,7 @@ handleAudioIpc("audio:linux", (current, action) => {
   });
   return linuxAudio.sync(action, current);
 });
+handleAudioIpc("audio:linuxMonitor", (current, label) => linuxAudio?.monitor(label, current));
 handleAudioIpc("audio:linuxMix", (_, token, samples) => linuxAudio?.write(token, samples));
 
 handleAudioIpc("audio:windowsState", () => windowsAudio.inspect());
