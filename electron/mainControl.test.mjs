@@ -66,8 +66,9 @@ async function boot(storageError, soundImages) {
     unlink: async (file) => { files.delete(file); }
   };
   class Window extends EventEmitter {
-    constructor() {
+    constructor(options) {
       super();
+      this.options = options;
       window = this;
       this.webContents = Object.assign(new EventEmitter(), {
         isDestroyed: () => false, send: vi.fn(), setWindowOpenHandler: () => {},
@@ -86,7 +87,7 @@ async function boot(storageError, soundImages) {
   }
   const app = Object.assign(new EventEmitter(), {
     isPackaged: true, getPath: () => "/test/userData", getVersion: () => "0.1.22",
-    requestSingleInstanceLock: () => true, quit: vi.fn(),
+    requestSingleInstanceLock: () => true, quit: vi.fn(), setDesktopName: vi.fn(),
     whenReady: () => ({ then: (callback) => { startup = callback(); } })
   });
   const icon = { isEmpty: () => false, resize: () => icon };
@@ -121,7 +122,7 @@ async function boot(storageError, soundImages) {
   };
   runInNewContext(readFileSync(mainFile, "utf8"), {
     require: (name) => overrides[name] || require(name), __dirname: path.dirname(mainFile),
-    process: { platform: "linux", execPath: "/app", argv: [], resourcesPath: "/resources", env: { PORTABLE_EXECUTABLE_DIR: "/app" } },
+    process: { platform: "linux", execPath: "/app", argv: [], resourcesPath: "/resources", env: {} },
     URL, console, Buffer, setTimeout, clearTimeout, setInterval, clearInterval
   });
   await vi.waitFor(() => expect(finishLoading).toBeTypeOf("function"));
@@ -144,6 +145,14 @@ async function boot(storageError, soundImages) {
       await startup;
     } };
 }
+
+it("starts packaged Linux with its desktop identity, a sandboxed renderer and package-managed updates", async () => {
+  const app = await boot();
+  await app.loaded();
+  expect(app.application.setDesktopName).toHaveBeenCalledWith("com.sounddeck.studio.desktop");
+  expect(app.window.options.webPreferences.sandbox).toBe(true);
+  expect(await app.invoke("app:getCapabilities")).toMatchObject({ platform: "linux", updateChecksSupported: false });
+});
 
 describe("main-process external control lifecycle", () => {
   it("surfaces external relaunches when control is unavailable and keeps healthy relaunches hidden", async () => {

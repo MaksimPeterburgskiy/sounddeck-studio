@@ -8,6 +8,13 @@ const require = createRequire(import.meta.url);
 const { packagedNativeToolPath, developmentNativeToolCandidates } = require("./nativeTools.cjs");
 
 describe("packaged native tool discovery", () => {
+  it("uses the Linux runtime's FFmpeg and the verified yt-dlp executable", () => {
+    const linux = { resourcesPath: "/app/resources", platform: "linux", arch: "x64" };
+    expect(packagedNativeToolPath({ ...linux, tool: "ffmpeg" })).toBe("/usr/bin/ffmpeg");
+    expect(packagedNativeToolPath({ ...linux, tool: "yt-dlp" })).toBe(path.join(linux.resourcesPath, "native-tools", "yt-dlp"));
+    expect(packagedNativeToolPath({ ...linux, arch: "arm64", tool: "yt-dlp" })).toBe("");
+  });
+
   it("uses only project-managed macOS resources selected for the running architecture", () => {
     expect(packagedNativeToolPath({
       resourcesPath: "/Applications/SoundDeck Studio.app/Contents/Resources",

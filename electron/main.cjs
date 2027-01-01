@@ -60,6 +60,8 @@ if (process.platform === "win32") {
 }
 
 const isDev = !app.isPackaged;
+const updateChecksSupported = app.isPackaged && process.platform !== "linux" && !process.env.PORTABLE_EXECUTABLE_DIR;
+if (process.platform === "linux" && app.isPackaged) app.setDesktopName("com.sounddeck.studio.desktop");
 const builtIndex = path.join(__dirname, "../dist/index.html");
 const devServerUrl = process.env.VITE_DEV_SERVER_URL || "http://127.0.0.1:5173";
 let trustedRendererPolicy;
@@ -357,7 +359,7 @@ function appCapabilities() {
       lastFailureReason,
       ...(process.platform === "darwin" ? { permissionHelpUrl: macOSHotkeyPermissionHelpUrl() } : {})
     },
-    updateChecksSupported: app.isPackaged && !process.env.PORTABLE_EXECUTABLE_DIR,
+    updateChecksSupported,
     corsairAvailable: isCorsairSupportedPlatform()
   };
 }
@@ -830,12 +832,13 @@ async function createWindow() {
     show: !startHidden,
     backgroundColor: "#101114",
     title: "SoundDeck Studio",
+    ...(process.platform === "linux" ? { icon: trayIconPath() } : {}),
     ...windowChromeOptions(),
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: process.platform === "linux",
       navigateOnDragDrop: false
     }
   });
@@ -972,7 +975,7 @@ function setupAutoUpdates() {
   };
   // Portable Windows builds have no installer to hand updates to. Installed
   // Windows and signed/notarized macOS packages can use electron-updater.
-  if (!app.isPackaged || process.env.PORTABLE_EXECUTABLE_DIR) {
+  if (!updateChecksSupported) {
     registerUnsupportedUpdateHandlers();
     return;
   }

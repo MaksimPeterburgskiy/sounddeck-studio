@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SoundDeck Studio
+Comment=Play soundboard clips and mix them with your microphone
+Exec=sounddeck-studio
+Icon=com.sounddeck.studio
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupWMClass=com.sounddeck.studio

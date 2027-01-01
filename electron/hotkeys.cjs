@@ -13,7 +13,10 @@ let UiohookKey = null;
 let loadError = "";
 let globalShortcut = null;
 try {
-  ({ uIOhook, UiohookKey } = require("uiohook-napi"));
+  // libuiohook opens X11 in its native constructor, even before start().
+  if (process.platform !== "linux" || process.env.DISPLAY) {
+    ({ uIOhook, UiohookKey } = require("uiohook-napi"));
+  }
 } catch (error) {
   loadError = error?.message || String(error);
   console.error("uiohook-napi unavailable, global hotkeys disabled:", error);

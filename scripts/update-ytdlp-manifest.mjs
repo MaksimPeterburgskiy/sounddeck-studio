@@ -19,9 +19,10 @@ const manifestPath = path.join(repoRoot, "config", "native-tools.json");
 const signingKeyPath = path.join(repoRoot, "config", "yt-dlp-signing-keys.asc");
 const pinnedFingerprint = "AC0CBBE6848D6A873464AF4E57CF65933B5A7581";
 
-// Asset names per manifest target; both use the same release and sums file.
+// Asset names per manifest target; all use the same release and sums file.
 const ytDlpAssets = {
   darwin: "yt-dlp_macos",
+  "linux-x64": "yt-dlp_linux",
   "win32-x64": "yt-dlp.exe"
 };
 

@@ -25,12 +25,12 @@ export function targetName(platform, arch) {
   if (!hasNativeToolsManifestTarget(platform, arch)) {
     throw new Error(`No native-tool manifest is defined for ${platform}-${arch}.`);
   }
-  return platform === "darwin" ? "darwin" : "win32-x64";
+  return platform === "darwin" ? "darwin" : `${platform}-${arch}`;
 }
 
 export function hasNativeToolsManifestTarget(platform, arch) {
   return (platform === "darwin" && (arch === "x64" || arch === "arm64" || arch === "universal")) ||
-    (platform === "win32" && arch === "x64");
+    ((platform === "win32" || platform === "linux") && arch === "x64");
 }
 
 export async function prepareNativeTools({
@@ -96,7 +96,7 @@ export async function prepareNativeTools({
 export async function installNativeTools(context, options = {}) {
   const platform = context.electronPlatformName;
   const arch = normalizeArch(context.arch);
-  if (platform !== "darwin" && platform !== "win32") return [];
+  if (platform !== "darwin" && platform !== "win32" && platform !== "linux") return [];
 
   const prepared = await prepareNativeTools({ platform, arch, ...options });
   const destination = platform === "darwin"

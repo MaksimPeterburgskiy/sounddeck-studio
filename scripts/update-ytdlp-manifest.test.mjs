@@ -22,17 +22,18 @@ test("signed sums parsing matches whole asset names only", () => {
   assert.throws(() => parseSha256Sums(sums, "yt-dlp"), /Could not find a SHA-256 entry/);
 });
 
-test("a yt-dlp bump rewrites both targets and still satisfies the manifest policy", async () => {
+test("a yt-dlp bump rewrites all targets and still satisfies the manifest policy", async () => {
   const manifest = await readNativeToolsManifest();
   const version = "2099.01.01";
   const hashes = {
     "yt-dlp_macos": "a".repeat(64),
-    "yt-dlp.exe": "b".repeat(64)
+    "yt-dlp.exe": "b".repeat(64),
+    "yt-dlp_linux": "c".repeat(64)
   };
   const updated = withUpdatedYtDlp(manifest, { version, hashes });
 
   assert.doesNotThrow(() => validateManifest(updated));
-  for (const [target, assetName] of [["darwin", "yt-dlp_macos"], ["win32-x64", "yt-dlp.exe"]]) {
+  for (const [target, assetName] of [["darwin", "yt-dlp_macos"], ["win32-x64", "yt-dlp.exe"], ["linux-x64", "yt-dlp_linux"]]) {
     const entry = updated.targets[target]["yt-dlp"];
     assert.equal(entry.version, version);
     assert.equal(entry.url, `https://github.com/yt-dlp/yt-dlp/releases/download/${version}/${assetName}`);

@@ -14,6 +14,7 @@
     "build": "tsc && vite build",
     "clean:release": "node scripts/clean-release.mjs",
     "dist": "pnpm run dist:win",
+    "dist:linux": "bash scripts/dist-linux.sh",
     "dist:win": "node scripts/dist-win.mjs",
     "dist:mac": "node scripts/dist-mac.mjs",
     "dist:mac:unsigned": "node scripts/dist-mac.mjs --unsigned",
