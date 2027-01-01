@@ -54,6 +54,16 @@ export interface WindowsEndpoint {
   communications: boolean;
 }
 
+export type LinuxAudioAction = "check" | "enable" | "disable" | "repair";
+
+export interface LinuxAudioState {
+  token?: string;
+  disabled?: boolean;
+  message?: string;
+  defaultInput?: string;
+  defaultOutput?: string;
+}
+
 export interface WindowsAudioState {
   backend: WindowsBackend;
   endpointId: string;
@@ -425,6 +435,9 @@ declare global {
       /** Bytes [start, end) of a media file. */
       readMediaRange: (mediaPath: string, start: number, end: number) => Promise<ArrayBuffer>;
       onCableCaptureDemand: (outputLabel: string, callback: (demand: boolean | null) => void) => () => void;
+      syncLinuxAudio: (action: LinuxAudioAction) => Promise<LinuxAudioState>;
+      onLinuxAudioChange: (callback: () => void) => () => void;
+      sendLinuxMix: (token: string, samples: Float32Array) => Promise<void>;
       getWindowsAudio: () => Promise<WindowsAudioState>;
       changeWindowsAudio: (action: WindowsAudioAction, endpointId?: string) => Promise<WindowsAudioResult>;
       directReport: (id: number, send?: boolean) => Promise<DirectReport | null>;

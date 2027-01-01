@@ -209,6 +209,9 @@ importers:
       electron-updater:
         specifier: ^6.8.11
         version: 6.8.11(supports-color@11.0.0)
+      pulseaudio.js:
+        specifier: 1.3.4
+        version: 1.3.4(supports-color@11.0.0)
       uiohook-napi:
         specifier: ^1.5.5
         version: 1.5.5
@@ -2314,6 +2317,9 @@ packages:
   protobufjs@7.6.6:
     resolution: {integrity: sha512-dYDWdjSl5RNb7SgPxGQcRU+GtvP7s2fpkrY0r432PcOIaZ0/rBcxEZnQN67iJhFuQiVw754JDoPruPCNdGsbjg==}
     engines: {node: '>=12.0.0'}
+
+  pulseaudio.js@1.3.4:
+    resolution: {integrity: sha512-0KbS6qTXXBOBVYl1m3xODB+ykN4+Ty8uuzQaxukUDIc8YxRZ+6F1wdKI9Ae0Ca4LXMmnU4VKvrg8qsU84z2xrw==}
 
   pump@3.0.4:
     resolution: {integrity: sha512-VS7sjc6KR7e1ukRFhQSY5LM2uBWAUPiOPa/A3mkKmiMwSmRFUITt0xuj+/lesgnCv+dPIEYlkzrcyXgquIHMcA==}
@@ -4674,6 +4680,12 @@ snapshots:
       '@protobufjs/utf8': 1.1.2
       '@types/node': 26.6.12
       long: 5.3.2
+
+  pulseaudio.js@1.3.4(supports-color@11.0.0):
+    dependencies:
+      debug: 4.4.3(supports-color@11.0.0)
+    transitivePeerDependencies:
+      - supports-color
 
   pump@3.0.4:
     dependencies:

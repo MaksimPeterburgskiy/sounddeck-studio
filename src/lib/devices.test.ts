@@ -1,6 +1,6 @@
 import { watchMicrophonePermission } from "./devices";
 import { describe, expect, it, vi } from "vitest";
-import { enumerateAudioDevices, findCableInputDeviceId, findVirtualAudioCandidates, getDefaultDeviceLabel, isRoleDeviceId, isSelectableMediaDevice, makeMicrophoneConstraints, normalizeMonitorDeviceId, preferredBaseCable, vbCableCaptureName } from "./devices";
+import { enumerateAudioDevices, findCableInputDeviceId, findVirtualAudioCandidates, getDefaultDeviceLabel, linuxDevice, linuxVirtualOutput, isRoleDeviceId, isSelectableMediaDevice, makeMicrophoneConstraints, normalizeMonitorDeviceId, preferredBaseCable, vbCableCaptureName } from "./devices";
 
 function device(kind: MediaDeviceKind, label: string, deviceId = label): MediaDeviceInfo {
   return { kind, label, deviceId, groupId: "", toJSON: () => ({}) } as MediaDeviceInfo;
@@ -273,5 +273,27 @@ describe("device labels and role ids", () => {
     expect(isSelectableMediaDevice(device("audiooutput", "Default", "DEFAULT"))).toBe(false);
     expect(isSelectableMediaDevice(device("audioinput", "Communications", "communications"))).toBe(false);
     expect(isSelectableMediaDevice(device("audioinput", "Mic", "abc"))).toBe(true);
+  });
+});
+
+describe("Linux mixer device selection", () => {
+  const sink = device("audiooutput", "SoundDeck Sink", "send");
+  const mic = device("audioinput", "SoundDeck Mic", "return");
+  const voice = device("audioinput", "Headset", "voice");
+
+  it("requires an unambiguous visible pair, ignoring default aliases", () => {
+    expect(linuxVirtualOutput([sink, mic, device("audioinput", "SoundDeck Mic", "default")])?.outputDeviceId).toBe("send");
+    for (const list of [[sink], [mic], [sink, sink, mic], [sink, mic, mic], [sink, { ...mic, deviceId: "" }]]) {
+      expect(linuxVirtualOutput(list)).toBeNull();
+    }
+  });
+
+  it("pins a unique default, respects explicit devices and excludes the return path", () => {
+    const list = [sink, mic, voice, device("audioinput", "Monitor of SoundDeck Sink", "monitor")];
+    expect(linuxDevice(list, "audioinput", "", "Headset")).toBe("voice");
+    expect(linuxDevice(list, "audioinput", "voice", "SoundDeck Mic")).toBe("voice");
+    expect(linuxDevice([...list, voice], "audioinput", "", "Headset")).toBe("");
+    for (const id of ["return", "monitor", "absent", ""]) expect(linuxDevice(list, "audioinput", id, "SoundDeck Mic")).toBe("");
+    expect(linuxDevice(list, "audiooutput", "", "SoundDeck Sink")).toBe("");
   });
 });

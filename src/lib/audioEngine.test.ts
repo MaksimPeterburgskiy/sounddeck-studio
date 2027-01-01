@@ -30,6 +30,29 @@ describe("AudioEngine mic routing", () => {
     vi.restoreAllMocks();
   });
 
+  it("keeps the Linux mix off speakers and rejects a live virtual mic track", async () => {
+    const mic = fakeStream();
+    Object.assign(mic.track, { label: "SoundDeck Mic" });
+    const getUserMedia = vi.fn().mockResolvedValue(mic.stream);
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    vi.stubGlobal("AudioWorkletNode", FakeAudioWorkletNode);
+    const linux = { token: "route", input: "usb", output: "" };
+    const config = { ...makeAudioSettings({ virtualBackend: "linux-managed-pactl", microphoneDeviceId: "" }), linux };
+    const engine = new AudioEngine(config, vi.fn());
+    await engine.configure(config, "sink");
+    const [monitor, virtual] = FakeAudioContext.instances;
+    expect(virtual.sinkId).toEqual({ type: "none" });
+    expect(monitor.sinkId).toEqual({ type: "none" });
+    expect(virtual.gains.some(gain => gain.connections.includes(virtual.destination))).toBe(false);
+    expect(getUserMedia).toHaveBeenCalledWith({ audio: expect.objectContaining({ deviceId: { exact: "usb" } }) });
+    expect(mic.track.stop).toHaveBeenCalledOnce();
+    expect(engine.getDeviceStatus().microphone.cableLoopback).toBe(true);
+    await engine.configure({ ...config, linux: { ...linux, token: undefined } }, "");
+    expect(engine.getDeviceStatus().virtualOutput).toBeNull();
+    expect(getUserMedia).toHaveBeenCalledOnce();
+    await engine.dispose();
+  });
+
   it("opens passthrough for an active cable recorder and releases it when the recorder stops", async () => {
     const first = fakeStream();
     const fallback = fakeStream();
