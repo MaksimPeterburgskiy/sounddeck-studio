@@ -19,6 +19,7 @@ A maintainer reviews each pull request before merging. Use a descriptive title b
 - Windows 10/11 (64-bit), macOS 13 Ventura or later, or [x86-64 Linux](docs/linux-packaging.md)
 - Node.js 24+
 - pnpm 12.26.0 (pinned in `package.json`)
+- On Linux, install FFmpeg, pactl and the [Electron libraries](packaging/linux/control). Use `pnpm install --frozen-lockfile --ignore-scripts` in place of `pnpm install` below to skip building the unused Corsair SDK.
 - For Windows packaging, CMake 3.15+ and a Windows x64 toolchain with C and C++17 support. For local development, CMake and C++17 are optional and enable cable detection.
 
 ```bash
@@ -43,7 +44,7 @@ pnpm start
 
 Windows and macOS builds bundle the Stream Deck plugin. Packing stages its manifest in the ignored `streamdeck-plugin/dist/` directory and leaves tracked files unchanged. Stable versions map to `x.y.z.99999` and betas to `x.y.z.n`.
 
-Test hardware keys on the matching device. Test NSIS and [VB-CABLE](docs/windows-vbcable-provenance.md) on Windows, and BlackHole and notarized packages on macOS.
+On Linux, [build and check the packages](docs/linux-packaging.md#build-from-source) in a disposable environment. Test hardware keys on the matching device. Test NSIS and [VB-CABLE](docs/windows-vbcable-provenance.md) on Windows, and BlackHole and notarized packages on macOS.
 
 ## Project layout
 
@@ -65,6 +66,12 @@ The installed Windows app can send Direct setup reports to a private tracker. Se
 Target `main` for pull requests. Maintainers start the [Release workflow](.github/workflows/release.yml) to bump the version on `main` and fast-forward `prod`. The workflow creates a draft, builds the packages, and publishes automatically after checking the assets and update feeds. If validation fails, the release stays in draft.
 
 The [Beta workflow](.github/workflows/beta.yml) publishes a prerelease each night if `main` has changed since the last build. Maintainers can also run it manually. It sets the version only in the build, leaving `prod` and `package.json` on `main` unchanged.
+
+### Linux packages
+
+Pull requests run Linux tests and build all four formats with a temporary beta version. Stable and beta jobs build the same formats from the version job’s commit. They check the embedded app version, package metadata and resources, then upload only the four installers and `linux-SHA256SUMS`. Publication requires all five GitHub asset digests to match the local files. A name collision fails the upload. If an upload stops partway, verify that the release is still a draft and remove just its Linux packages and checksum file before rerunning the failed job.
+
+Windows and macOS keep their updater feeds. Linux uses local package installs. The beta workflow skips already published builds, ignores release and badge commits for nightly freshness, and keeps five published betas.
 
 ### macOS compatibility
 

@@ -4,7 +4,7 @@ export function validateBuilderPublishing(source, name) {
   for (const line of joined.split("\n")) {
     if (/^\s*#/.test(line)) continue;
     const command = line.replace(/\s+#.*$/, "");
-    const invocations = [...command.matchAll(/\belectron-builder\b/g)];
+    const invocations = [...command.matchAll(/\belectron-builder\b(?!\.cjs\b)/g)];
     for (const [invocationIndex, match] of invocations.entries()) {
       const args = command.slice(match.index + match[0].length, invocations[invocationIndex + 1]?.index)
         .split(/[;&|]/, 1)[0].trim().split(/\s+/).map((arg) => arg.replace(/^['"]|['"]$/g, ""));

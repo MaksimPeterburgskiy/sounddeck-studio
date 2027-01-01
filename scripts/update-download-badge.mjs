@@ -43,7 +43,12 @@ function isAppDownload(name) {
   const isWindowsInstaller = name.startsWith("SoundDeck-Studio") && name.endsWith(".exe");
   const isMacInstaller = ["SoundDeck Studio", "SoundDeck.Studio", "SoundDeck-Studio"].some((prefix) => name.startsWith(prefix)) && name.endsWith(".pkg");
 
-  return isWindowsInstaller || isMacInstaller;
+  const isLinuxInstaller =
+    (name.startsWith("sounddeck-studio_") && name.endsWith("_amd64.deb")) ||
+    (name.startsWith("sounddeck-studio-") && name.endsWith(".x86_64.rpm")) ||
+    (name.startsWith("sounddeck-studio-bin-") && name.endsWith("-x86_64.pkg.tar.zst")) ||
+    (name.startsWith("com.sounddeck.studio-") && name.endsWith(".flatpak"));
+  return isWindowsInstaller || isMacInstaller || isLinuxInstaller;
 }
 
 function formatBadgeNumber(value) {

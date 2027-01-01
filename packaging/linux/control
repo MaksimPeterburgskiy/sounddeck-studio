@@ -1,5 +1,5 @@
 Package: sounddeck-studio
-Version: @VERSION@-@RELEASE@
+Version: @NATIVE_VERSION@-@RELEASE@
 Architecture: amd64
 Section: sound
 Priority: optional

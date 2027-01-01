@@ -102,3 +102,41 @@ jobs:
       - name: Build unsigned macOS release artifact
         if: runner.os == 'macOS'
         run: pnpm run dist:mac:unsigned
+
+  linux-package:
+    name: release-build (ubuntu-latest)
+    if: github.event_name == 'pull_request'
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder dbus-daemon \
+            libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxt6t64 libxtst6 libxrandr2 libcups2t64 libatomic1
+          # The Linux hook ships prebuilt. Skip the unsupported Corsair build.
+          pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Run Linux tests
+        run: pnpm test
+
+      - name: Build and smoke-test Linux packages with a beta version
+        run: |
+          version="$(node -p "require('./package.json').version")-beta.10"
+          npm version "$version" --no-git-tag-version
+          dbus-run-session -- bash scripts/build-linux-release.sh "$version"

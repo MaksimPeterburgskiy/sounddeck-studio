@@ -10,6 +10,10 @@ const modules = join(resources, "app.asar", "node_modules");
 assert.equal(process.platform, "linux");
 assert.equal(process.arch, "x64");
 assert.ok(process.versions.electron);
+if (process.argv[2]) {
+  const pkg = JSON.parse(readFileSync(join(resources, "app.asar", "package.json")));
+  assert.equal(pkg.version, process.argv[2]);
+}
 assert.ok(existsSync(join(resources, "app.asar", "dist", "index.html")));
 assert.ok(!existsSync(join(resources, "app-update.yml")));
 assert.ok(!existsSync(join(resources, "streamdeck")));

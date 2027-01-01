@@ -1,6 +1,6 @@
 # Play sounds through your microphone in Discord
 
-SoundDeck mixes your voice and clips into one input for Discord. Start with the [Windows](windows-soundboard.md) or [macOS](mac-soundboard.md) setup guide if you haven’t connected your mic yet.
+SoundDeck mixes your voice and clips into one input for Discord. Start with the [Windows](windows-soundboard.md), [macOS](mac-soundboard.md) or [Linux](linux-packaging.md#desktop-and-audio) setup guide if you haven’t connected your mic yet.
 
 ## Choose the input in Discord
 
@@ -13,6 +13,7 @@ SoundDeck mixes your voice and clips into one input for Discord. Start with the 
 | Windows with Direct | The same microphone you selected in SoundDeck |
 | Windows with VB-CABLE | **CABLE Output** |
 | macOS | **BlackHole 2ch** |
+| Linux with PipeWire-Pulse or PulseAudio | **SoundDeck Mic** |
 
 ## Test what others hear
 
