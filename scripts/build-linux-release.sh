@@ -53,9 +53,11 @@ docker run --rm "${mounts[@]}" -e "arch=$arch" \
     cp "$arch" /packages/
   '
 
-# A private install keeps the test away from any existing app or profile.
-export HOME=$out/home XDG_RUNTIME_DIR=$out/run FLATPAK_USER_DIR=$out/flatpak
-mkdir -m700 "$HOME" "$XDG_RUNTIME_DIR"
+# Flatpak's Unix socket paths can overflow sun_path under long checkouts or TMPDIR.
+runtime=$(mktemp -d /tmp/sd-run.XXXXXXXX)
+trap 'rm -rf -- "$runtime"' EXIT
+export XDG_RUNTIME_DIR=$runtime HOME=$out/home FLATPAK_USER_DIR=$out/flatpak
+mkdir -m700 "$HOME"
 flatpak remote-add --user flathub https://flathub.org/repo/flathub.flatpakrepo
 flatpak install --user --noninteractive --no-related flathub \
   org.gnome.Platform//51 org.gnome.Sdk//51 org.electronjs.Electron2.BaseApp//26.08
