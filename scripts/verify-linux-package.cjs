@@ -28,6 +28,7 @@ const provenance = JSON.parse(readFileSync(join(tools, "PROVENANCE.json")));
 assert.equal(provenance.target, "linux-x64");
 accessSync(join(tools, "yt-dlp"), constants.X_OK);
 verify(join(tools, "yt-dlp"), provenance.assets["yt-dlp"].sha256);
+verify(join(app, "../../share/licenses/sounddeck-studio/THIRD_PARTY_LICENSES.txt"), provenance.assets["yt-dlp"].noticesSha256);
 const noise = join(resources, "noise-models");
 const manifest = JSON.parse(readFileSync(join(noise, "manifest.json")));
 for (const asset of [...manifest.models, manifest.ort]) verify(join(noise, asset.file), asset.sha256);

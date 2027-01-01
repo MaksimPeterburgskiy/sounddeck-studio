@@ -63,6 +63,7 @@ export function withUpdatedYtDlp(manifest, { version, hashes }) {
     entry.sha256 = hashes[assetName];
     entry.license = `https://raw.githubusercontent.com/yt-dlp/yt-dlp/${version}/LICENSE`;
   }
+  updated.targets["linux-x64"]["yt-dlp"].noticesSha256 = hashes["THIRD_PARTY_LICENSES.txt"];
   validateManifest(updated);
   return updated;
 }
@@ -171,6 +172,9 @@ async function main() {
     hashes[assetName] = actual;
   }
 
+  // The release sums cover the executables. Pin their license notices separately from the same tag.
+  const notices = await fetchBuffer(`https://raw.githubusercontent.com/yt-dlp/yt-dlp/${version}/THIRD_PARTY_LICENSES.txt`);
+  hashes["THIRD_PARTY_LICENSES.txt"] = createHash("sha256").update(notices).digest("hex");
   const updated = withUpdatedYtDlp(manifest, { version, hashes });
   await writeFile(manifestPath, `${JSON.stringify(updated, null, 2)}\n`);
   console.log(`Updated config/native-tools.json to yt-dlp ${version}.`);

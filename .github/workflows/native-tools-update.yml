@@ -117,7 +117,7 @@ jobs:
             --raw-field branch="$BUMP_BRANCH" \
             >/dev/null
 
-          body="Automated yt-dlp bump to \`$VERSION\`. The new hashes were verified against the release's GPG-signed SHA2-256SUMS using the key pinned in \`config/yt-dlp-signing-keys.asc\`.
+          body="Automated yt-dlp bump to \`$VERSION\`. The executable hashes were verified against the release's GPG-signed SHA2-256SUMS using the key pinned in \`config/yt-dlp-signing-keys.asc\`. The Linux third-party notices are hashed separately from the same release tag.
 
           Review the diff against the [upstream release notes](https://github.com/yt-dlp/yt-dlp/releases/tag/$VERSION) before merging. GitHub does not start CI for pull requests opened by the workflow token — close and reopen this pull request to run the checks."
           if [[ -n "$existing_pr_number" ]]; then

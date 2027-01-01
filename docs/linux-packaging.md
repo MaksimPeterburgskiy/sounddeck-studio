@@ -1,6 +1,6 @@
 # Linux packages (x86-64)
 
-Use a stable app version, Node 24+, the pnpm version in package.json, Bash, GNU tar, gzip and the [Electron runtime dependencies](../packaging/linux/control). The first build needs network access. From the repo root run
+Use a stable app version, Node 24+, the pnpm version in package.json, Bash, GNU tar, curl, gzip and the [Electron runtime dependencies](../packaging/linux/control). The first build needs network access. From the repo root run
 
 ```sh
 pnpm install --frozen-lockfile
@@ -35,6 +35,8 @@ The local PKGBUILD checks the archive's SHA-256. Before any AUR submission, add 
 For Flatpak builders with Flathub configured, install `org.gnome.Platform//51`, `org.gnome.Sdk//51` and `org.electronjs.Electron2.BaseApp//26.08`. The manifest uses the SDK to build the X11 hook with Xinerama because the XRandR prebuild can hang under Zypak. Keep its source and Node headers in sync with uiohook-napi and Electron's Node version.
 
 On SteamOS or Bazzite, install the bundle in Desktop Mode as your regular user. It needs the GNOME 51 runtime. Launch **SoundDeck Studio** from the applications menu or run `flatpak run com.sounddeck.studio`. Files selected through the portal and the app's own storage are accessible. Audio uses the PulseAudio socket, including on PipeWire-Pulse systems. The runtime provides FFmpeg and pactl. Native packages use distro dependencies and launch with `sounddeck-studio`. All formats include yt-dlp, leave updates to the package manager and omit Corsair and Stream Deck binaries. Local installs need a newer package or bundle to update.
+
+The X11 hook only sees X11 apps under Xwayland. On desktops without a tray, relaunch SoundDeck to restore its window after closing it.
 
 ## Verify an installation
 

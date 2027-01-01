@@ -28,7 +28,8 @@ test("a yt-dlp bump rewrites all targets and still satisfies the manifest policy
   const hashes = {
     "yt-dlp_macos": "a".repeat(64),
     "yt-dlp.exe": "b".repeat(64),
-    "yt-dlp_linux": "c".repeat(64)
+    "yt-dlp_linux": "c".repeat(64),
+    "THIRD_PARTY_LICENSES.txt": "d".repeat(64)
   };
   const updated = withUpdatedYtDlp(manifest, { version, hashes });
 
@@ -41,6 +42,7 @@ test("a yt-dlp bump rewrites all targets and still satisfies the manifest policy
     assert.equal(entry.sha256, hashes[assetName]);
     assert.equal(entry.license, `https://raw.githubusercontent.com/yt-dlp/yt-dlp/${version}/LICENSE`);
   }
+  assert.equal(updated.targets["linux-x64"]["yt-dlp"].noticesSha256, hashes["THIRD_PARTY_LICENSES.txt"]);
   // ffmpeg entries and the on-disk manifest are untouched.
   assert.deepEqual(updated.targets.darwin["ffmpeg-x64"], manifest.targets.darwin["ffmpeg-x64"]);
   assert.notEqual(manifest.targets.darwin["yt-dlp"].version, version);

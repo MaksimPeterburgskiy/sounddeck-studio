@@ -10,26 +10,45 @@ id=com.sounddeck.studio
 out=$PWD/release/linux
 version=$(node -p "require('./package.json').version")
 revision=${PKGREL:-1}
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $revision =~ ^[1-9][0-9]*$ ]] || exit 1
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $revision =~ ^[1-9][0-9]*$ ]] || {
+  echo 'Expected a stable x.y.z version and a positive integer PKGREL.' >&2
+  exit 1
+}
 archive=$name-$version-linux-x64.tar.gz
 assets=$PWD/packaging/linux
 root=$out/stage
 app=$root/usr/lib/$name
 
 prepare() {
+  local hook
+  hook=$(node -p "require('uiohook-napi/package.json').version")
+  grep -Fq "/uiohook-napi-$hook.tgz" "$assets/$id.yml" || {
+    echo "Update the Flatpak hook source and checksum for uiohook-napi $hook." >&2
+    exit 1
+  }
   pnpm run build
   pnpm exec electron-builder --config "$assets/electron-builder.cjs" --linux dir --x64 --publish never
   rm -rf "$root"
   mkdir -p "$root/usr/"{bin,lib}
   mv "$out/linux-unpacked" "$app"
   rm -f "$app/resources/app-update.yml"
-  ELECTRON_RUN_AS_NODE=1 "$app/$name" scripts/verify-linux-package.cjs
   node scripts/verify-ytdlp-runtime.mjs "$app/$name" "$app/resources/native-tools/yt-dlp"
   ln -s "../lib/$name/$name" "$root/usr/bin/$name"
   install -Dm644 "$assets/$id.desktop" "$root/usr/share/applications/$id.desktop"
   install -Dm644 docs/icon.png "$root/usr/share/icons/hicolor/128x128/apps/$id.png"
   install -Dm644 LICENSE "$root/usr/share/licenses/$name/LICENSE"
   install -m644 dist/licenses.md "$assets"/LICENSE-* "$root/usr/share/licenses/$name/"
+  local notices=tmp/native-tools/linux-x64/THIRD_PARTY_LICENSES.txt expected tag
+  tag=$(node -p "require('./config/native-tools.json').targets['linux-x64']['yt-dlp'].version")
+  expected=$(node -p "require('./config/native-tools.json').targets['linux-x64']['yt-dlp'].noticesSha256")
+  if [[ ! -f $notices ]] || ! echo "$expected  $notices" | sha256sum --check --status; then
+    [[ ${SOUNDDECK_NATIVE_TOOLS_OFFLINE:-0} != 1 ]] || { echo "Missing verified $notices" >&2; exit 1; }
+    curl --fail --location --retry 2 --silent --show-error -o "$notices" \
+      "https://raw.githubusercontent.com/yt-dlp/yt-dlp/$tag/THIRD_PARTY_LICENSES.txt"
+    echo "$expected  $notices" | sha256sum --check
+  fi
+  install -m644 "$notices" "$root/usr/share/licenses/$name/"
+  ELECTRON_RUN_AS_NODE=1 "$app/$name" scripts/verify-linux-package.cjs
   chmod 644 "$app"/*.so*
   chmod -R go-w "$root"
   tar --sort=name --owner=0 --group=0 --mtime="@${SOURCE_DATE_EPOCH:-0}" -C "$root" -cf - usr | gzip -1n >"$out/$archive"
@@ -75,7 +94,7 @@ arch() (
 bundle() (
   cd "$out"
   flatpak-builder --force-clean --repo=repo --default-branch=stable flatpak-build "$id.yml"
-  flatpak build-bundle --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo repo "$id-$version.flatpak" "$id" stable
+  flatpak build-bundle --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo repo "$id-$version-$revision.flatpak" "$id" stable
 )
 
 if (( $# == 0 )); then set -- prepare; fi
