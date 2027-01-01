@@ -40,7 +40,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function boot(storageError, soundImages) {
+async function boot(storageError, soundImages, startupArguments = []) {
   const handlers = new Map();
   let onAudio, mic;
   const mix = vi.fn();
@@ -122,7 +122,7 @@ async function boot(storageError, soundImages) {
   };
   runInNewContext(readFileSync(mainFile, "utf8"), {
     require: (name) => overrides[name] || require(name), __dirname: path.dirname(mainFile),
-    process: { platform: "linux", execPath: "/app", argv: [], resourcesPath: "/resources", env: {} },
+    process: { platform: "linux", execPath: "/app", argv: startupArguments, resourcesPath: "/resources", env: {} },
     URL, console, Buffer, setTimeout, clearTimeout, setInterval, clearInterval
   });
   await vi.waitFor(() => expect(finishLoading).toBeTypeOf("function"));
@@ -147,7 +147,7 @@ async function boot(storageError, soundImages) {
 }
 
 it("starts packaged Linux with its desktop identity, a sandboxed renderer and package-managed updates", async () => {
-  const app = await boot();
+  const app = await boot(undefined, undefined, ["/usr/bin/sounddeck-studio"]);
   await app.loaded();
   expect(app.application.setDesktopName).toHaveBeenCalledWith("com.sounddeck.studio.desktop");
   expect(app.window.options.webPreferences.sandbox).toBe(true);
