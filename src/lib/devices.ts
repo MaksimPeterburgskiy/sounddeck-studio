@@ -5,6 +5,30 @@ export function isMicrophonePermissionError(error: unknown) {
   return error instanceof Error && (error.name === "NotAllowedError" || error.name === "SecurityError");
 }
 
+export function watchMicrophonePermission(permissions: Permissions, onDenied: (denied: boolean) => void) {
+  let status: PermissionStatus | undefined;
+  let revision = 0;
+  const changed = () => onDenied(status?.state === "denied");
+  const refresh = async () => {
+    const request = ++revision;
+    const result = await permissions.query({ name: "microphone" as PermissionName }).catch(() => undefined);
+    if (!result || request !== revision) return;
+    status?.removeEventListener("change", changed);
+    status = result;
+    status.addEventListener("change", changed);
+    changed();
+  };
+  // Querying permission leaves the input unopened, even if enumeration hides its ID.
+  void refresh();
+  return {
+    refresh,
+    dispose() {
+      revision++;
+      status?.removeEventListener("change", changed);
+    }
+  };
+}
+
 export async function enumerateAudioDevices(
   direct: boolean,
   media: Pick<MediaDevices, "enumerateDevices" | "getUserMedia"> = navigator.mediaDevices

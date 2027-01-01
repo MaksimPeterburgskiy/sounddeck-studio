@@ -1,3 +1,4 @@
+import { watchMicrophonePermission } from "./devices";
 import { describe, expect, it, vi } from "vitest";
 import { enumerateAudioDevices, findCableInputDeviceId, findVirtualAudioCandidates, getDefaultDeviceLabel, isRoleDeviceId, isSelectableMediaDevice, makeMicrophoneConstraints, normalizeMonitorDeviceId, preferredBaseCable, vbCableCaptureName } from "./devices";
 
@@ -35,6 +36,33 @@ describe("audio device discovery", () => {
     const partial = [device("audioinput", ""), device("audiooutput", "Headphones")];
     const media = { enumerateDevices: async () => partial, getUserMedia: async () => { throw new Error("Permission denied"); } };
     expect(await enumerateAudioDevices(false, media)).toEqual(partial);
+  });
+
+  it("observes permission changes even when the browser cannot expose a specific microphone", async () => {
+    const previous = Object.assign(new EventTarget(), { state: "denied" as PermissionState });
+    const current = Object.assign(new EventTarget(), { state: "granted" as PermissionState });
+    const query = vi.fn().mockResolvedValueOnce(previous).mockResolvedValue(current);
+    const denied = vi.fn();
+    const { refresh, dispose } = watchMicrophonePermission({ query }, denied);
+    await vi.waitFor(() => expect(denied).toHaveBeenCalledWith(true));
+    expect(query).toHaveBeenCalledWith({ name: "microphone" });
+    await refresh();
+    expect(denied).toHaveBeenLastCalledWith(false);
+    previous.dispatchEvent(new Event("change"));
+    current.state = "denied";
+    current.dispatchEvent(new Event("change"));
+    dispose();
+    current.dispatchEvent(new Event("change"));
+    expect(denied.mock.calls).toEqual([[true], [false], [true]]);
+  });
+
+  it("leaves permission unknown if the browser cannot query it", async () => {
+    const denied = vi.fn();
+    const { dispose } = watchMicrophonePermission({ query: async () => { throw new TypeError("Unsupported permission"); } }, denied);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(denied).not.toHaveBeenCalled();
+    dispose();
   });
 });
 

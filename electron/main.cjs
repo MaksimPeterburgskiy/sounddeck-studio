@@ -34,7 +34,7 @@ const { createWindowsAudio } = require("./windowsAudio.cjs");
 const { createCableCaptureDemandSupervisor } = require("./cableCaptureDemand.cjs");
 const { installedChannel, isStalePayload, normalizeChannelPreference, requireWindowsAudioSupport, resolveUpdaterFlags } = require("./updateChannel.cjs");
 const { getWindowsStartupState, hasStartupArg, hasExternalLaunchArg, shouldStartHidden, startupLoginItemOptions, STARTUP_ARG, WINDOWS_STARTUP_NAME } = require("./startupSettings.cjs");
-const { createLinuxStartup } = require("./linuxStartup.cjs");
+const { createLinuxStartup, linuxStartupExecutable } = require("./linuxStartup.cjs");
 const {
   sanitizeName,
   inferMime,
@@ -369,7 +369,7 @@ function appCapabilities() {
 const linuxStartup = process.platform === "linux" && app.isPackaged && !process.env.FLATPAK_ID ? createLinuxStartup({
   home: app.getPath("home"),
   configHome: process.env.XDG_CONFIG_HOME,
-  execPath: process.execPath
+  execPath: linuxStartupExecutable(process.execPath, process.env)
 }) : null;
 
 function startupSettingsSupported() {

@@ -9,6 +9,7 @@ import controlModule from "./externalControl.cjs";
 import corsairModule from "./corsair.cjs";
 import ffmpegArgs from "./ffmpegArgs.cjs";
 import mediaFiles from "./mediaFiles.cjs";
+import linuxStartup from "./linuxStartup.cjs";
 import processTree from "./processTree.cjs";
 import security from "./security.cjs";
 import shutdownLifecycle from "./shutdownLifecycle.cjs";
@@ -26,6 +27,7 @@ const helperModules = {
   "./windowsAudio.cjs": windowsAudio,
   "./ffmpegArgs.cjs": ffmpegArgs,
   "./mediaFiles.cjs": mediaFiles,
+  "./linuxStartup.cjs": linuxStartup,
   "./processTree.cjs": processTree,
   "./security.cjs": security,
   "./shutdownLifecycle.cjs": shutdownLifecycle,
@@ -107,6 +109,7 @@ async function boot(storageError, soundImages, startupArguments = []) {
     ...helperModules,
     ...(startupArguments.includes(startupSettings.STARTUP_ARG) && {
       "./linuxStartup.cjs": {
+        ...linuxStartup,
         createLinuxStartup: () => ({ get: async () => ({
           supported: true, enabled: true, hideOnStartup: true, wasOpenedAtLogin: true
         }) })

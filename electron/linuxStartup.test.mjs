@@ -4,7 +4,20 @@ import path from "node:path";
 import { expect, it } from "vitest";
 import linuxStartup from "./linuxStartup.cjs";
 
-const { createLinuxStartup } = linuxStartup;
+const { createLinuxStartup, linuxStartupExecutable } = linuxStartup;
+
+it("uses the stable launcher only when this executable belongs to the AppImage", () => {
+  const mount = path.join(os.tmpdir(), ".mount_SoundDeck");
+  const image = path.join(os.homedir(), "Applications", "SoundDeck Studio.AppImage");
+  const bundled = path.join(mount, "usr", "bin", "sounddeck-studio");
+  const other = path.join(mount + "-other", "sounddeck-studio");
+  const env = { APPDIR: mount, APPIMAGE: image };
+
+  expect(linuxStartupExecutable(bundled, env)).toBe(image);
+  expect(linuxStartupExecutable(other, env)).toBe(other);
+  expect(linuxStartupExecutable(bundled, { ...env, APPIMAGE: "SoundDeck.AppImage" })).toBe(bundled);
+  expect(linuxStartupExecutable(bundled, {})).toBe(bundled);
+});
 
 it("registers the packaged executable under XDG autostart and removes its own entry", async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), "sounddeck-startup-"));

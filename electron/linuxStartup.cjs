@@ -6,6 +6,15 @@ const { STARTUP_ARG, hasStartupArg } = require("./startupSettings.cjs");
 const startupFileName = "com.sounddeck.studio-autostart.desktop";
 const minimizedKey = "X-SoundDeck-StartMinimized=";
 
+function linuxStartupExecutable(execPath, env) {
+  const { APPIMAGE = "", APPDIR = "" } = env;
+  // Child processes can inherit these variables from an unrelated AppImage.
+  if (path.isAbsolute(APPIMAGE) && path.isAbsolute(APPDIR) && execPath.startsWith(path.resolve(APPDIR) + path.sep)) {
+    return APPIMAGE;
+  }
+  return execPath;
+}
+
 function createLinuxStartup({ home, configHome, execPath }) {
   const config = path.isAbsolute(configHome || "") ? configHome : path.join(home, ".config");
   const directory = path.join(config, "autostart");
@@ -61,4 +70,4 @@ function createLinuxStartup({ home, configHome, execPath }) {
   return { get, set };
 }
 
-module.exports = { createLinuxStartup };
+module.exports = { createLinuxStartup, linuxStartupExecutable };

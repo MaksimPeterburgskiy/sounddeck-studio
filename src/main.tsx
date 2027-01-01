@@ -61,7 +61,7 @@ import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator
 import { addSparePadRow, FULL_GRID_PADS, keepPadRows, mountedPads, padAnchorAt, padAnchorTop, padIndexAt, padPosition, padRowCount, samePadLayout, sparePadRows, visiblePadRows } from "./lib/padGrid";
 import type { PadLayout, PadRows } from "./lib/padGrid";
 import { fitPeaks, makeWaveform } from "./lib/waveform";
-import { isMicrophonePermissionError } from "./lib/devices";
+import { isMicrophonePermissionError, watchMicrophonePermission } from "./lib/devices";
 import { playheadKeyframes } from "./lib/playhead";
 import { compressorCurveDb, eqResponseDb, expanderCurveDb, highPassResponseDb, limiterCurveDb } from "./lib/micCurves";
 import { activeMicChainCount, addMicFilter, EQ_BAND_FIELDS, EQ_BAND_KINDS, EQ_BAND_LABELS, formatDb, formatParamValue, MIC_FILTER_TYPES, micChainEntryEnabled, micFilterDefinition, micFilterSummary, moveMicChainEntry, removeMicFilter, updateMicFilter } from "./lib/micFilters";
@@ -140,6 +140,8 @@ function App() {
   const [controlPlayback, setControlPlayback] = useState<ControlPlaybackVoice[]>([]);
   const [microphoneProcessingStatus, setMicrophoneProcessingStatus] = useState<MicrophoneProcessingStatus>(disabledMicrophoneProcessingStatus);
   const [deviceStatus, setDeviceStatus] = useState<AudioDeviceStatus>(defaultAudioDeviceStatus);
+  const [systemMicrophoneDenied, setSystemMicrophoneDenied] = useState(false);
+  const microphonePermissionRefresh = useRef<(() => Promise<void>) | null>(null);
   const [editingClipId, setEditingClipId] = useState<string>("");
   const [urlImportOpen, setUrlImportOpen] = useState(false);
   const [dropActive, setDropActive] = useState(false);
@@ -205,6 +207,16 @@ function App() {
 
   // Keep feedback on the screen where the action happened.
   useEffect(() => setMessage(""), [view]);
+
+  useEffect(() => {
+    if (platform !== "linux" || !navigator.permissions) return;
+    const permission = watchMicrophonePermission(navigator.permissions, setSystemMicrophoneDenied);
+    microphonePermissionRefresh.current = permission.refresh;
+    return () => {
+      permission.dispose();
+      microphonePermissionRefresh.current = null;
+    };
+  }, [platform]);
 
   useEffect(() => {
     void window.sounddeck.getVersion().then(setAppVersion).catch(() => undefined);
@@ -402,6 +414,7 @@ function App() {
     !library.settings.micPassthroughAlwaysOn && vbCableCaptureName(virtualOutputLabel)
     ? ((managedBackup && windowsAudio?.cableInputLabel) || virtualOutputLabel).trim() : "";
   const microphoneDeviceStatus = deviceStatus.microphone;
+  const microphoneDenied = platform === "linux" && (systemMicrophoneDenied || microphoneDeviceStatus.permissionDenied === true);
   const monitorDeviceStatus = deviceStatus.monitor;
   const preferredMicrophoneLabel = getPreferredMicrophoneLabel(
     inputDevices,
@@ -1645,12 +1658,17 @@ function App() {
             platform={platform}
             candidate={recommendedVirtualAudio}
             processingStatus={echoPaused ? { ...microphoneProcessingStatus, echoCancellation: "paused" } : microphoneProcessingStatus}
-            deviceStatus={deviceStatus}
+            deviceStatus={microphoneDenied ? {
+              ...deviceStatus, microphone: { ...microphoneDeviceStatus, permissionDenied: true }
+            } : deviceStatus}
             preferredMicrophoneLabel={preferredMicrophoneLabel}
             activeMicrophoneLabel={activeMicrophoneLabel}
             preferredMonitorLabel={preferredMonitorLabel}
             activeMonitorLabel={activeMonitorLabel}
-            onRefresh={() => trackAudioConfiguration(audioConfigurationRef, refreshDevicesAndRetryPreferredDevices(true))}
+            onRefresh={() => {
+              void microphonePermissionRefresh.current?.();
+              return trackAudioConfiguration(audioConfigurationRef, refreshDevicesAndRetryPreferredDevices(true));
+            }}
             onChange={changeSettings}
           />
         )}
@@ -1688,6 +1706,7 @@ function App() {
           <RecorderPanel
             engine={engineRef.current}
             platform={platform}
+            permissionDenied={microphoneDenied}
             direct={Boolean(direct && library.settings.directMicEndpointId)}
             inputDevices={inputDevices}
             preferredMicrophoneLabel={recorderMicrophoneLabel}
@@ -4214,6 +4233,7 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
   const cableLoopback = cableStatus?.state === "loopback" || deviceStatus.microphone.cableLoopback;
   const localInput = direct && !settings.directMicEndpointId;
   const microphoneLabel = localInput ? "Mic for recording and monitoring" : "Microphone input";
+  const microphoneDenied = platform === "linux" && deviceStatus.microphone.permissionDenied;
   const [refreshing, spinRefresh] = useIconSpin();
   const defaultInputOption = defaultInputLabel ? `System default (${defaultInputLabel})` : "System default";
   const defaultOutputOption = defaultOutputLabel ? `System default (${defaultOutputLabel})` : "System default";
@@ -4331,12 +4351,13 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
             Using {activeMicrophoneLabel} until {preferredMicrophoneLabel} is available again.
           </SettingsNotice>
         )}
-        {!cableLoopback && (!direct || localInput) && deviceStatus.microphone.state === "unavailable" && (
-          platform === "linux" && deviceStatus.microphone.permissionDenied ? (
-            <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="Microphone access denied" action={refreshButton}>
-              Allow SoundDeck to use your microphone in your system settings, then refresh devices.
-            </SettingsNotice>
-          ) : <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="No microphone available" action={refreshButton}>
+        {microphoneDenied && (
+          <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="Microphone access denied" action={refreshButton}>
+            Allow SoundDeck to use your microphone in your system settings, then refresh devices.
+          </SettingsNotice>
+        )}
+        {!microphoneDenied && !cableLoopback && (!direct || localInput) && deviceStatus.microphone.state === "unavailable" && (
+          <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="No microphone available" action={refreshButton}>
             {deviceStatus.microphone.requestedDeviceId
               ? `Can't open ${preferredMicrophoneLabel} or the system default. Check your mic, then refresh.`
               : "Can't open the default microphone. Check your mic, then refresh."}
@@ -4548,9 +4569,10 @@ function HotkeyCapture({ action, value, onChange, placeholder = "Set hotkey" }: 
   );
 }
 
-function RecorderPanel({ engine, platform, direct, inputDevices, preferredMicrophoneLabel, onNotice, onImport }: {
+function RecorderPanel({ engine, platform, permissionDenied, direct, inputDevices, preferredMicrophoneLabel, onNotice, onImport }: {
   engine: AudioEngine | null;
   platform: SoundDeckPlatform;
+  permissionDenied: boolean;
   direct: boolean;
   inputDevices: MediaDeviceInfo[];
   preferredMicrophoneLabel: string;
@@ -4574,7 +4596,7 @@ function RecorderPanel({ engine, platform, direct, inputDevices, preferredMicrop
       lease = await engine.acquireProcessedMic();
     } catch (error) {
       console.warn("Recording microphone could not be opened", error);
-      onNotice?.(platform === "linux" && isMicrophonePermissionError(error)
+      onNotice?.(permissionDenied || (platform === "linux" && isMicrophonePermissionError(error))
         ? "Microphone access denied. Allow microphone access, then try recording again."
         : direct ? "Can't record. Check your Direct microphone in Devices."
         : `Can't record from ${preferredMicrophoneLabel}. Check Devices.`);
