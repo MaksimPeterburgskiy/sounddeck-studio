@@ -204,7 +204,7 @@
     "ws": "^8.23.4"
   },
   "devDependencies": {
-    "@fontsource-variable/unbounded": "^5.3.1",
+    "@fontsource-variable/unbounded": "^6.0.0",
     "@fontsource/chakra-petch": "^5.3.1",
     "@fontsource/ibm-plex-mono": "^6.0.0",
     "@types/node": "^26.6.12",
