@@ -142,12 +142,18 @@ function releaseHotkey(_binding, pressToken) {
   sendToMainWindow("hotkey-release", event);
 }
 
-const hotkeyEngine = createHotkeyEngine({ onTrigger: triggerHotkey, onRelease: releaseHotkey });
+const createPlatformHotkeys = process.platform === "linux" ? require("./linuxHotkeys.cjs").createLinuxHotkeys : createHotkeyEngine;
+const hotkeyEngine = createPlatformHotkeys({
+  onTrigger: triggerHotkey,
+  onRelease: releaseHotkey,
+  onCapture: (key) => sendToMainWindow("hotkey-captured", key),
+  onResults: (results) => sendToMainWindow("hotkeys:results", results)
+});
 const corsairPressTracker = createCorsairPressTracker({ onTrigger: triggerHotkey, onRelease: releaseHotkey, isSameTarget: isSameHotkeyTarget });
 
 const corsair = createCorsairBridge({
   onKey: (key, isPressed) => {
-    if (isPressed) sendToMainWindow("corsair-gkey", key);
+    if (isPressed) sendToMainWindow("hotkey-captured", key);
     corsairPressTracker.onKey(key, isPressed);
   },
   onStateChange: (state) => {
@@ -357,6 +363,7 @@ function appCapabilities() {
     managedVirtualMicAvailable: process.platform === "win32" || process.platform === "darwin" || process.platform === "linux",
     runAtStartupSupported: startupSettingsSupported(),
     hotkeys: {
+      desktopPortal: Boolean(hotkeyStatus.desktopPortal),
       advancedHookAvailable: Boolean(hotkeyStatus.advancedHookAvailable),
       globalShortcutFallbackAvailable: Boolean(hotkeyStatus.globalShortcutFallbackAvailable),
       lastFailureReason,
@@ -1540,7 +1547,10 @@ handleTrustedIpc("media:crop", async (_event, payload) => {
   }
 });
 
-handleTrustedIpc("hotkeys:register", async (_event, bindings) => registerHotkeys(bindings));
+handleTrustedIpc("hotkeys:register", async (_event, bindings, restart) => {
+  if (restart && process.platform === "linux") hotkeyEngine.stop();
+  return registerHotkeys(bindings);
+});
 
 handleTrustedIpc("hotkeys:capture", (_event, active, token) => {
   if (!controlRendererToken || token !== controlRendererToken) return { ok: false };

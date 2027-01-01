@@ -57,7 +57,7 @@ import type { AudioDeviceStatus, MicrophoneProcessingStatus, ProcessedMicLease }
 import { enumerateAudioDevices, findVirtualAudioCandidates, getDefaultDeviceLabel, isSelectableMediaDevice, normalizeMonitorDeviceId, normalizeSelectableDeviceId, vbCableCaptureName } from "./lib/devices";
 import type { VirtualAudioCandidate } from "./lib/devices";
 import { acceleratorLooksReserved, applySoundDefault, formatBytes, formatDuration, getDefaultSoundEffects, makeBoard, nextBoard, normalizeLibrary, normalizeSoundEffects, now, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./lib/model";
-import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, getHotkeyBindings, orderTokens, sameHotkeyBindings, shouldRetryHotkeys } from "./lib/hotkeys";
+import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, getHotkeyBindings, orderTokens, GKEY_PATTERN, sameHotkeyBindings, shouldRetryHotkeys } from "./lib/hotkeys";
 import { addSparePadRow, FULL_GRID_PADS, keepPadRows, mountedPads, padAnchorAt, padAnchorTop, padIndexAt, padPosition, padRowCount, samePadLayout, sparePadRows, visiblePadRows } from "./lib/padGrid";
 import type { PadLayout, PadRows } from "./lib/padGrid";
 import { fitPeaks, makeWaveform } from "./lib/waveform";
@@ -715,17 +715,20 @@ function App() {
   }, [platform, refreshDevicesAndRetryPreferredDevices]);
 
   const corsairConnected = corsairState === "connected";
+  const [hotkeyAttempt, setHotkeyAttempt] = useState(0);
+  const desktopPortal = capabilities?.hotkeys.desktopPortal;
   // Explicit shortcut edits clear this so re-entering a key can retry a failed registration.
-  const registrationRef = useRef<{ bindings: HotkeyBinding[]; corsairConnected: boolean; retry: boolean } | null>(null);
+  const registrationRef = useRef<{ bindings: HotkeyBinding[]; corsairConnected: boolean; retry: boolean; attempt: number } | null>(null);
   useEffect(() => {
     if (!library || draggingSoundId) return;
-    const bindings = getHotkeyBindings(library);
+    const bindings = getHotkeyBindings(library, desktopPortal);
     const previous = registrationRef.current;
-    if (previous?.corsairConnected === corsairConnected && !previous.retry && sameHotkeyBindings(previous.bindings, bindings)) return;
+    const restart = previous != null && previous.attempt !== hotkeyAttempt;
+    if (!restart && previous?.corsairConnected === corsairConnected && !previous.retry && sameHotkeyBindings(previous.bindings, bindings)) return;
 
-    const registration = { bindings, corsairConnected, retry: false };
+    const registration = { bindings, corsairConnected, retry: false, attempt: hotkeyAttempt };
     registrationRef.current = registration;
-    void window.sounddeck.registerHotkeys(bindings).then(async (results) => {
+    void window.sounddeck.registerHotkeys(bindings, restart).then(async (results) => {
       if (registrationRef.current !== registration) return;
       // A visible failure can be retried while the separate hook status is in flight.
       registration.retry = shouldRetryHotkeys(results);
@@ -737,12 +740,22 @@ function App() {
     }).catch(() => {
       if (registrationRef.current === registration) registrationRef.current = null;
     });
-  }, [library, draggingSoundId, corsairConnected]);
+  }, [library, draggingSoundId, corsairConnected, hotkeyAttempt, desktopPortal]);
+
+  useEffect(() => window.sounddeck.onHotkeyResults((results) => {
+    const registration = registrationRef.current;
+    if (!registration || !sameHotkeyBindings(registration.bindings.filter((item) => !GKEY_PATTERN.test(item.accelerator)), results)) return;
+    registration.retry = shouldRetryHotkeys(results);
+    setHotkeyResults((previous) => [...previous.filter((item) => GKEY_PATTERN.test(item.accelerator)), ...results]);
+    void window.sounddeck.getCapabilities().then((next) => {
+      if (registrationRef.current === registration) setCapabilities(next);
+    });
+  }), []);
 
   const failedHotkeys = useMemo(() => {
     const ids = new Set<string>();
     for (const result of hotkeyResults) {
-      if (!result.ok && result.soundId) ids.add(result.soundId);
+      if (!result.ok && !result.reason.endsWith("-pending") && result.soundId) ids.add(result.soundId);
     }
     return ids;
   }, [hotkeyResults]);
@@ -1694,6 +1707,7 @@ function App() {
           <HotkeyPanel
             library={library}
             results={hotkeyResults}
+            onRetry={() => setHotkeyAttempt((attempt) => attempt + 1)}
             corsairState={corsairState}
             capabilities={capabilities}
             onChangeSettings={changeSettings}
@@ -2452,7 +2466,7 @@ function useHotkeyCapture(onChange: (value: string) => void) {
     window.addEventListener("keyup", onKeyUp, true);
     window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("blur", onBlur);
-    const offCorsair = window.sounddeck.onCorsairKey((key) => {
+    const offCapturedHotkey = window.sounddeck.onCapturedHotkey((key) => {
       onChangeRef.current(key);
       stop();
     });
@@ -2465,7 +2479,7 @@ function useHotkeyCapture(onChange: (value: string) => void) {
       window.removeEventListener("keyup", onKeyUp, true);
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("blur", onBlur);
-      offCorsair();
+      offCapturedHotkey();
     };
   }, [capturing]);
 
@@ -4445,6 +4459,12 @@ function virtualRouteCopy(platform: SoundDeckPlatform) {
 function hotkeyIssue(result?: HotkeyResult) {
   if (!result || result.ok) return;
   switch (result.reason) {
+    case "hook-pending": return "Starting keyboard shortcuts…";
+    case "portal-pending": return "Waiting for desktop approval…";
+    case "portal-unsupported": return "Wayland supports one key plus modifiers.";
+    case "portal-denied": return "Shortcut not approved. Check your desktop shortcut settings.";
+    case "portal-unassigned": return "No shortcut assigned. Check your desktop shortcut settings.";
+    case "portal-unavailable": return "Desktop shortcuts unavailable. Check your installation and desktop portal.";
     case "duplicate": return "This hotkey is already in use.";
     case "icue-not-connected": return "Start Corsair iCUE and enable its SDK to use G-keys.";
     case "macos-input-monitoring-permission": return "Needs Input Monitoring permission.";
@@ -4455,9 +4475,10 @@ function hotkeyIssue(result?: HotkeyResult) {
   }
 }
 
-function HotkeyPanel({ library, results, corsairState, capabilities, onChangeSettings, onChangeSound, onChangeBoard }: {
+function HotkeyPanel({ library, results, onRetry, corsairState, capabilities, onChangeSettings, onChangeSound, onChangeBoard }: {
   library: SoundLibrary;
   results: HotkeyResult[];
+  onRetry: () => void;
   corsairState: CorsairState;
   capabilities: AppCapabilities | null;
   onChangeSettings: (patch: Partial<SoundLibrary["settings"]>) => void;
@@ -4475,11 +4496,33 @@ function HotkeyPanel({ library, results, corsairState, capabilities, onChangeSet
   const cycleResult = results.find((candidate) => candidate.type === "cycle-board");
   const toggleResult = results.find((candidate) => candidate.type === "toggle-hotkeys");
   const enabled = library.settings.hotkeysEnabled;
+  const desktopKey = (result?: HotkeyResult) => {
+    // GNOME includes GTK accelerator markup in its localized description.
+    const label = result?.desktopTrigger?.replace(/<(Control|Alt|Shift|Super|Meta)>/g, "$1+");
+    return label && `Desktop shortcut · ${label}`;
+  };
   return (
     <div className="settingsPanel">
-      <SettingsCard title="General">
+      <SettingsCard title="General" description={capabilities?.hotkeys.desktopPortal &&
+        "Check the desktop shortcut after approval. Your keyboard layout or numpad may use a different key."}>
         {corsairState === "connected" && (
           <SettingsNotice tone="ready" icon={<Gamepad2 size={16} />}>Corsair G-keys are available.</SettingsNotice>
+        )}
+        {results.some(({ reason }) => reason === "portal-denied" || reason === "portal-unavailable" || reason === "portal-unassigned") && (
+          <SettingsNotice
+            tone="warning"
+            icon={<AlertCircle size={16} />}
+            title="Some desktop shortcuts are inactive"
+            action={<button type="button" className="settingsButton" onClick={onRetry}>Try again</button>}
+          >
+            Review shortcuts in your desktop settings, then try again.
+          </SettingsNotice>
+        )}
+        {capabilities?.platform === "linux" && capabilities.hotkeys.globalShortcutFallbackAvailable && !capabilities.hotkeys.advancedHookAvailable && (
+          <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="Only tap shortcuts are available"
+            action={<button type="button" className="settingsButton" onClick={onRetry}>Try again</button>}>
+            The keyboard hook stopped. Hold to play and multi-key chords need the X11 RECORD extension.
+          </SettingsNotice>
         )}
         {hasMacPermissionIssue && (
           <SettingsNotice
@@ -4495,20 +4538,21 @@ function HotkeyPanel({ library, results, corsairState, capabilities, onChangeSet
             Turn on SoundDeck Studio in Privacy &amp; Security → Input Monitoring, then try again.
           </SettingsNotice>
         )}
-        <SettingsRow icon={<Power size={16} />} title="Enable global hotkeys">
+        <SettingsRow icon={<Power size={16} />} title="Enable global hotkeys"
+          description={capabilities?.hotkeys.desktopPortal && "Your desktop may ask for approval again when you turn hotkeys back on."}>
           <Switch label="Enable global hotkeys" checked={enabled} onChange={(hotkeysEnabled) => onChangeSettings({ hotkeysEnabled })} />
         </SettingsRow>
-        <SettingsRow icon={<Keyboard size={16} />} title="Toggle hotkeys" description="Works even when other hotkeys are off." issue={hotkeyIssue(toggleResult)}>
+        <SettingsRow icon={<Keyboard size={16} />} title="Toggle hotkeys" description={["Works even when other hotkeys are off.", desktopKey(toggleResult)].filter(Boolean).join(" ")} issue={hotkeyIssue(toggleResult)}>
           <HotkeyCapture action="Toggle hotkeys" value={library.settings.toggleHotkeysHotkey} onChange={(hotkey) => onChangeSettings({ toggleHotkeysHotkey: hotkey })} />
         </SettingsRow>
       </SettingsCard>
 
       <div className={enabled ? "hotkeyGroups" : "hotkeyGroups paused"}>
       <SettingsCard title="Actions" description={!enabled && "You can edit hotkeys while they're off."}>
-        <SettingsRow icon={<OctagonX size={16} />} tone="danger" title="Stop all sounds" issue={hotkeyIssue(stopResult)}>
+        <SettingsRow icon={<OctagonX size={16} />} tone="danger" title="Stop all sounds" description={desktopKey(stopResult)} issue={hotkeyIssue(stopResult)}>
           <HotkeyCapture action="Stop all sounds" value={library.settings.stopAllHotkey} onChange={(hotkey) => onChangeSettings({ stopAllHotkey: hotkey })} />
         </SettingsRow>
-        <SettingsRow icon={<ArrowRightLeft size={16} />} title="Next board" issue={hotkeyIssue(cycleResult)}>
+        <SettingsRow icon={<ArrowRightLeft size={16} />} title="Next board" description={desktopKey(cycleResult)} issue={hotkeyIssue(cycleResult)}>
           <HotkeyCapture action="Next board" value={library.settings.cycleBoardsHotkey} onChange={(hotkey) => onChangeSettings({ cycleBoardsHotkey: hotkey })} />
         </SettingsRow>
       </SettingsCard>
@@ -4521,6 +4565,7 @@ function HotkeyPanel({ library, results, corsairState, capabilities, onChangeSet
               key={board.id}
               icon={<span className="dot" style={{ background: board.color }} />}
               title={board.name}
+              description={desktopKey(result)}
               issue={hotkeyIssue(result)}
             >
               <HotkeyCapture action={`Switch to ${board.name}`} value={board.switchHotkey || ""} onChange={(switchHotkey) => onChangeBoard(board.id, { switchHotkey })} />
@@ -4529,7 +4574,9 @@ function HotkeyPanel({ library, results, corsairState, capabilities, onChangeSet
         })}
       </SettingsCard>
 
-      <SettingsCard title="Play sounds" description={library.boards.length > 1 && hasSounds && "You can reuse keys across boards. Only the active board responds."}>
+      <SettingsCard title="Play sounds" description={library.boards.length > 1 && hasSounds && (capabilities?.hotkeys.desktopPortal
+        ? "Your desktop reserves keys for all boards. Only the active board plays sounds."
+        : "You can reuse keys across boards. Only the active board responds.")}>
         <SettingsRowList
           groups={soundGroups}
           renderRow={({ board, sound }, position) => {
@@ -4539,7 +4586,7 @@ function HotkeyPanel({ library, results, corsairState, capabilities, onChangeSet
                 key={sound.id}
                 icon={<span className="dot" style={{ background: board.color }} />}
                 title={sound.title}
-                description={library.boards.length > 1 && board.name}
+                description={[library.boards.length > 1 && board.name, desktopKey(soundResults.get(sound.id))].filter(Boolean).join(" · ")}
                 issue={issue}
                 position={position}
               >

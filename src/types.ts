@@ -324,6 +324,7 @@ export interface MediaCropResult {
 }
 
 export interface HotkeyBinding {
+  inactive?: boolean;
   type: "sound" | "stop-all" | "board" | "cycle-board" | "toggle-hotkeys";
   soundId?: string;
   boardId?: string;
@@ -331,6 +332,7 @@ export interface HotkeyBinding {
 }
 
 export interface HotkeyResult extends HotkeyBinding {
+  desktopTrigger?: string;
   ok: boolean;
   reason: string;
 }
@@ -353,6 +355,7 @@ export interface AppCapabilities {
   managedVirtualMicAvailable: boolean;
   runAtStartupSupported: boolean;
   hotkeys: {
+    desktopPortal?: boolean;
     advancedHookAvailable: boolean;
     globalShortcutFallbackAvailable: boolean;
     lastFailureReason: string;
@@ -437,7 +440,7 @@ declare global {
       deleteMedia: (mediaPath: string) => Promise<{ ok: boolean; reason?: string }>;
       cropMedia: (payload: { mediaPath: string; ext: string; startSec: number; endSec: number; rate: number; sampleRate?: number }) => Promise<MediaCropResult>;
       saveRecording: (payload: { title: string; ext: string; bytes: ArrayBuffer }) => Promise<MediaImportResult>;
-      registerHotkeys: (bindings: HotkeyBinding[]) => Promise<HotkeyResult[]>;
+      registerHotkeys: (bindings: HotkeyBinding[], restart?: boolean) => Promise<HotkeyResult[]>;
       setHotkeyCapture: (active: boolean) => Promise<{ ok: boolean }>;
       openExternal: (url: string) => Promise<{ ok: boolean }>;
       getVersion: () => Promise<string>;
@@ -452,6 +455,7 @@ declare global {
       getStartupSettings: () => Promise<StartupSettings>;
       setRunAtStartup: (enabled: boolean, options?: { hideOnStartup?: boolean }) => Promise<StartupSettings & { ok: boolean }>;
       getPathForFile: (file: File) => string;
+      onHotkeyResults: (callback: (results: HotkeyResult[]) => void) => () => void;
       onHotkeyTrigger: (callback: (binding: HotkeyTrigger) => void) => () => void;
       onHotkeyRelease: (callback: (binding: HotkeyRelease) => void) => () => void;
       getControlSettings: () => Promise<ControlStatus>;
@@ -467,7 +471,7 @@ declare global {
       cancelPendingControlPlayback: (soundId?: string) => void;
       getCorsairStatus: () => Promise<CorsairState>;
       onCorsairStatus: (callback: (state: CorsairState) => void) => () => void;
-      onCorsairKey: (callback: (key: string) => void) => () => void;
+      onCapturedHotkey: (callback: (key: string) => void) => () => void;
       checkForUpdates: () => Promise<void>;
       installUpdate: () => Promise<void>;
       getUpdateChannel: () => Promise<UpdateChannelState>;

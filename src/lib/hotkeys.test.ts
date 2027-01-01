@@ -87,6 +87,12 @@ describe("global hotkey registration", () => {
     expect(sameHotkeyBindings(before, getHotkeyBindings(edited))).toBe(false);
   });
 
+  it("keeps release support for portal assignments that overlap longer shortcuts", () => {
+    const key = { type: "sound" as const, accelerator: "Ctrl+B", ok: true, reason: "" };
+    expect(hotkeyFallsBackToTap("B", [key])).toBe(true);
+    expect(hotkeyFallsBackToTap("B", [{ ...key, desktopTrigger: "Control+B" }])).toBe(false);
+  });
+
   it("retries a failed keyboard hook even when every key registered as tap-only", () => {
     const fallback = { advancedHookAvailable: true, globalShortcutFallbackAvailable: true, lastFailureReason: "macos-input-monitoring-permission" };
     const key = { type: "sound" as const, accelerator: "B", ok: true, reason: "" };
@@ -104,6 +110,21 @@ describe("global hotkey registration", () => {
       { ...key, reason: "duplicate" },
       { ...key, accelerator: "G1", reason: "icue-not-connected" }
     ], fallback)).toBe(false);
+  });
+
+  it("reserves unique portal keys across boards, routes the active board first and releases them when disabled", () => {
+    const active = getHotkeyBindings(library, true);
+    expect(active.at(-1)).toMatchObject({ accelerator: "X", boardId: "first" });
+    const edited = structuredClone(library);
+    edited.boards[1].sounds[0].hotkey = "F8";
+    const reserved = getHotkeyBindings(edited, true);
+    expect(reserved.at(-1)).toMatchObject({ accelerator: "F8", inactive: true });
+    edited.activeBoardId = "second";
+    const switched = getHotkeyBindings(edited, true);
+    expect(switched.find((item) => item.accelerator === "F8")?.inactive).toBeUndefined();
+    expect(switched.filter((item) => item.accelerator === "X")).toHaveLength(1);
+    edited.settings.hotkeysEnabled = false;
+    expect(getHotkeyBindings(edited, true)).toEqual([{ type: "toggle-hotkeys", accelerator: "Ctrl+H" }]);
   });
 
   it("keeps board shortcuts global, limits sound keys to the active board and preserves the toggle when disabled", () => {
