@@ -49,7 +49,7 @@ import { createAudioControlQueue } from "./lib/audioControlQueue";
 import { AudioEngine, disabledMicrophoneProcessingStatus } from "./lib/audioEngine";
 import { boardImportError, boardImportedMessage } from "./lib/boardFiles";
 import { CONTROL_DEFAULT_PORT } from "./lib/controlProtocol";
-import { beginAudioConfiguration, scheduleCableRetries, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
+import { audioDevicesChanged, beginAudioConfiguration, scheduleCableRetries, soundOutputsUnchanged, trackAudioConfiguration, waitForAudioConfiguration, watchAudioDeviceChanges } from "./lib/controlReadiness";
 import { createControlCancellation } from "./lib/controlCancellation";
 import { createBoardTriggers, SoundTriggers } from "./lib/soundTriggers";
 import type { ControlPlaybackResult, ControlPlaybackVoice, ControlSettingsPatch, ControlStatus } from "./lib/controlProtocol";
@@ -61,6 +61,7 @@ import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator
 import { addSparePadRow, FULL_GRID_PADS, keepPadRows, mountedPads, padAnchorAt, padAnchorTop, padIndexAt, padPosition, padRowCount, samePadLayout, sparePadRows, visiblePadRows } from "./lib/padGrid";
 import type { PadLayout, PadRows } from "./lib/padGrid";
 import { fitPeaks, makeWaveform } from "./lib/waveform";
+import { isMicrophonePermissionError } from "./lib/devices";
 import { playheadKeyframes } from "./lib/playhead";
 import { compressorCurveDb, eqResponseDb, expanderCurveDb, highPassResponseDb, limiterCurveDb } from "./lib/micCurves";
 import { activeMicChainCount, addMicFilter, EQ_BAND_FIELDS, EQ_BAND_KINDS, EQ_BAND_LABELS, formatDb, formatParamValue, MIC_FILTER_TYPES, micChainEntryEnabled, micFilterDefinition, micFilterSummary, moveMicChainEntry, removeMicFilter, updateMicFilter } from "./lib/micFilters";
@@ -286,21 +287,16 @@ function App() {
     setUpdateCheckStatus("checking");
     try {
       await window.sounddeck.checkForUpdates();
-      // electron-updater reports back via update-status events; if nothing
-      // arrives, show a brief up-to-date blip instead of leaving a spinner.
+      // A skipped check can resolve without consulting an update feed.
       if (token !== updateCheckTokenRef.current || !manualUpdateCheckActiveRef.current) return;
-      updateCheckFallbackTimerRef.current = setTimeout(() => setUpdateCheckStatus((current) => {
+      updateCheckFallbackTimerRef.current = setTimeout(() => {
         updateCheckFallbackTimerRef.current = null;
-        if (token !== updateCheckTokenRef.current) return current;
-        if (current !== "checking") return current;
-        manualUpdateCheckActiveRef.current = false;
-        scheduleUpdateCheckReset(token);
-        return "up-to-date";
-      }), 4000);
+        if (token === updateCheckTokenRef.current && manualUpdateCheckActiveRef.current) finishManualUpdateCheck("error");
+      }, 4000);
     } catch {
       if (token === updateCheckTokenRef.current) finishManualUpdateCheck("error");
     }
-  }, [capabilities?.updateChecksSupported, clearUpdateCheckTimers, finishManualUpdateCheck, scheduleUpdateCheckReset, updateCheckStatus]);
+  }, [capabilities?.updateChecksSupported, clearUpdateCheckTimers, finishManualUpdateCheck, updateCheckStatus]);
 
   useEffect(() => () => clearUpdateCheckTimers(), [clearUpdateCheckTimers]);
 
@@ -520,6 +516,8 @@ function App() {
       previous.requestedDeviceId === microphoneDeviceStatus.requestedDeviceId
     ) {
       setMessage(`Switched back to ${preferredMicrophoneLabel}.`);
+    } else if (platform === "linux" && microphoneDeviceStatus.permissionDenied && !previous.permissionDenied) {
+      setMessage("Microphone access denied. Check Devices for help.");
     } else if (
       microphoneDeviceStatus.state === "unavailable" &&
       !microphoneDeviceStatus.cableLoopback &&
@@ -531,7 +529,7 @@ function App() {
     if (microphoneDeviceStatus.state !== "closed" || !wasRecoverable) {
       previousMicrophoneDeviceStatusRef.current = microphoneDeviceStatus;
     }
-  }, [activeMicrophoneLabel, microphoneDeviceStatus, preferredMicrophoneLabel, direct, windowsAudio?.endpointId]);
+  }, [activeMicrophoneLabel, microphoneDeviceStatus, platform, preferredMicrophoneLabel, direct, windowsAudio?.endpointId]);
 
   useEffect(() => {
     const previous = previousMonitorDeviceStatusRef.current;
@@ -673,6 +671,8 @@ function App() {
   useEffect(() => {
     const mediaDevices = navigator.mediaDevices;
     if (!mediaDevices?.addEventListener) return;
+    let attemptedMicrophone = "";
+    let attemptedMonitor = "";
     return watchAudioDeviceChanges(mediaDevices, audioConfigurationRef, refreshDevicesAndRetryPreferredDevices, {
       outputsReady: () => engineRef.current?.hasPreferredOutputs() ?? false,
       outputsUnchanged: async () => {
@@ -680,8 +680,26 @@ function App() {
         if (!settings || scannedDevicesRef.current.scanFailed) return false;
         return soundOutputsUnchanged(scannedDevicesRef.current.list, await mediaDevices.enumerateDevices(), settings);
       }
-    });
-  }, [refreshDevicesAndRetryPreferredDevices]);
+    }, platform === "linux" ? async () => {
+      if (!libraryRef.current) return false;
+      const current = await mediaDevices.enumerateDevices();
+      // A fast replug can restore the same list after an active route fell back.
+      const { microphone, monitor } = deviceStatusRef.current;
+      const recoveryAttempt = (kind: MediaDeviceKind, route: typeof microphone | typeof monitor, attempted: string) => {
+        const id = route.requestedDeviceId;
+        if (!id || route.state === "selected" || !current.some(device => device.kind === kind && device.deviceId === id)) return "";
+        // The mic can report "closed" while its existing retry is opening it.
+        return route.state === "fallback" || route.state === "unavailable" || attempted === id ? id : "";
+      };
+      const nextMicrophone = recoveryAttempt("audioinput", microphone, attemptedMicrophone);
+      const nextMonitor = recoveryAttempt("audiooutput", monitor, attemptedMonitor);
+      const retry = (nextMicrophone !== "" && nextMicrophone !== attemptedMicrophone) ||
+        (nextMonitor !== "" && nextMonitor !== attemptedMonitor);
+      attemptedMicrophone = nextMicrophone;
+      attemptedMonitor = nextMonitor;
+      return retry || audioDevicesChanged(scannedDevicesRef.current.list, current);
+    } : undefined);
+  }, [platform, refreshDevicesAndRetryPreferredDevices]);
 
   const corsairConnected = corsairState === "connected";
   // Explicit shortcut edits clear this so re-entering a key can retry a failed registration.
@@ -1669,6 +1687,7 @@ function App() {
         {view === "recorder" && (
           <RecorderPanel
             engine={engineRef.current}
+            platform={platform}
             direct={Boolean(direct && library.settings.directMicEndpointId)}
             inputDevices={inputDevices}
             preferredMicrophoneLabel={recorderMicrophoneLabel}
@@ -3355,11 +3374,15 @@ function SettingsPanel({ windowsRoute, settings, soundCount, startupSettings, st
   const disabled = !startupSupported || startupUpdateStatus === "saving";
   const hideOnStartup = startupSettings.hideOnStartup ?? true;
   const startupNeedsApproval = startupSettings.status === "requires-approval" || startupSettings.status === "not-approved";
-  const hiddenStartupDisabled = disabled || startupNeedsApproval;
+  const linuxStartup = capabilities?.platform === "linux";
+  const hiddenStartupDisabled = disabled || startupNeedsApproval || (linuxStartup && !startupSettings.enabled);
+  const hiddenStartupLabel = linuxStartup ? "Start minimized at sign-in" : "Start hidden at sign-in";
   const startupCopy = !startupSupported
     ? startupSettings.reason === "portable-build"
       ? "Install SoundDeck to open it at sign-in."
-      : "Available on Windows and macOS."
+      : startupSettings.reason === "flatpak-build"
+      ? "Use your desktop’s startup settings to open the Flatpak at sign-in."
+      : linuxStartup ? "Open at sign-in is available in the packaged Linux app." : "Available on Windows and macOS."
     : startupUpdateStatus === "saving" ? "Saving…"
     : startupUpdateStatus === "error" ? "Couldn't save startup settings."
     : startupSettings.reason ? "Couldn't read startup settings."
@@ -3387,8 +3410,8 @@ function SettingsPanel({ windowsRoute, settings, soundCount, startupSettings, st
         <SettingsRow icon={<Power size={16} />} title="Open at sign-in" description={startupCopy} disabled={disabled}>
           <Switch label="Open at sign-in" checked={startupSettings.enabled} disabled={disabled} onChange={(enabled) => onChangeStartup(enabled)} />
         </SettingsRow>
-        <SettingsRow icon={hideOnStartup ? <EyeOff size={16} /> : <Eye size={16} />} title="Start hidden at sign-in" disabled={hiddenStartupDisabled}>
-          <Switch label="Start hidden at sign-in" checked={hideOnStartup} disabled={hiddenStartupDisabled} onChange={(hidden) => onChangeStartup(startupSettings.enabled, hidden)} />
+        <SettingsRow icon={hideOnStartup ? <EyeOff size={16} /> : <Eye size={16} />} title={hiddenStartupLabel} disabled={hiddenStartupDisabled}>
+          <Switch label={hiddenStartupLabel} checked={hideOnStartup} disabled={hiddenStartupDisabled} onChange={(hidden) => onChangeStartup(startupSettings.enabled, hidden)} />
         </SettingsRow>
       </SettingsCard>
 
@@ -4309,7 +4332,11 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
           </SettingsNotice>
         )}
         {!cableLoopback && (!direct || localInput) && deviceStatus.microphone.state === "unavailable" && (
-          <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="No microphone available" action={refreshButton}>
+          platform === "linux" && deviceStatus.microphone.permissionDenied ? (
+            <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="Microphone access denied" action={refreshButton}>
+              Allow SoundDeck to use your microphone in your system settings, then refresh devices.
+            </SettingsNotice>
+          ) : <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="No microphone available" action={refreshButton}>
             {deviceStatus.microphone.requestedDeviceId
               ? `Can't open ${preferredMicrophoneLabel} or the system default. Check your mic, then refresh.`
               : "Can't open the default microphone. Check your mic, then refresh."}
@@ -4521,8 +4548,9 @@ function HotkeyCapture({ action, value, onChange, placeholder = "Set hotkey" }: 
   );
 }
 
-function RecorderPanel({ engine, direct, inputDevices, preferredMicrophoneLabel, onNotice, onImport }: {
+function RecorderPanel({ engine, platform, direct, inputDevices, preferredMicrophoneLabel, onNotice, onImport }: {
   engine: AudioEngine | null;
+  platform: SoundDeckPlatform;
   direct: boolean;
   inputDevices: MediaDeviceInfo[];
   preferredMicrophoneLabel: string;
@@ -4546,7 +4574,9 @@ function RecorderPanel({ engine, direct, inputDevices, preferredMicrophoneLabel,
       lease = await engine.acquireProcessedMic();
     } catch (error) {
       console.warn("Recording microphone could not be opened", error);
-      onNotice?.(direct ? "Can't record. Check your Direct microphone in Devices."
+      onNotice?.(platform === "linux" && isMicrophonePermissionError(error)
+        ? "Microphone access denied. Allow microphone access, then try recording again."
+        : direct ? "Can't record. Check your Direct microphone in Devices."
         : `Can't record from ${preferredMicrophoneLabel}. Check Devices.`);
       return;
     }

@@ -612,6 +612,23 @@ describe("AudioEngine mic routing", () => {
     await engine.dispose();
   });
 
+  it("reports microphone permission denial to devices and the recorder, then recovers", async () => {
+    const getUserMedia = vi.fn().mockRejectedValue(new DOMException("Permission denied", "NotAllowedError"));
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const settings = makeAudioSettings({ monitorMicToHeadphones: true });
+    const engine = new AudioEngine(settings, vi.fn());
+
+    await engine.configure(settings, "");
+    expect(engine.getDeviceStatus().microphone).toMatchObject({ state: "unavailable", permissionDenied: true });
+    await expect(engine.acquireProcessedMic()).rejects.toMatchObject({ name: "NotAllowedError" });
+    getUserMedia.mockResolvedValue(fakeStream().stream);
+    await engine.retryPreferredDevices();
+    expect(engine.getDeviceStatus().microphone).toMatchObject({ state: "selected" });
+    expect(engine.getDeviceStatus().microphone.permissionDenied).toBeUndefined();
+    await engine.dispose();
+  });
+
   it("keeps the fallback microphone when the preferred device is still unavailable", async () => {
     const fallback = fakeStream({ deviceId: "default-device" });
     const getUserMedia = vi.fn()

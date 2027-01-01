@@ -34,6 +34,7 @@ const { createWindowsAudio } = require("./windowsAudio.cjs");
 const { createCableCaptureDemandSupervisor } = require("./cableCaptureDemand.cjs");
 const { installedChannel, isStalePayload, normalizeChannelPreference, requireWindowsAudioSupport, resolveUpdaterFlags } = require("./updateChannel.cjs");
 const { getWindowsStartupState, hasStartupArg, hasExternalLaunchArg, shouldStartHidden, startupLoginItemOptions, STARTUP_ARG, WINDOWS_STARTUP_NAME } = require("./startupSettings.cjs");
+const { createLinuxStartup } = require("./linuxStartup.cjs");
 const {
   sanitizeName,
   inferMime,
@@ -80,6 +81,7 @@ if (!app.requestSingleInstanceLock()) {
       showMainWindow();
       return;
     }
+    if (process.platform === "linux") return;
     void readStartupPreferences()
       .then((preferences) => {
         if (!preferences.hideOnStartup) showMainWindow();
@@ -364,9 +366,15 @@ function appCapabilities() {
   };
 }
 
+const linuxStartup = process.platform === "linux" && app.isPackaged && !process.env.FLATPAK_ID ? createLinuxStartup({
+  home: app.getPath("home"),
+  configHome: process.env.XDG_CONFIG_HOME,
+  execPath: process.execPath
+}) : null;
+
 function startupSettingsSupported() {
   if (process.platform === "win32" && process.env.PORTABLE_EXECUTABLE_DIR) return false;
-  return process.platform === "darwin" || process.platform === "win32";
+  return Boolean(linuxStartup) || process.platform === "darwin" || process.platform === "win32";
 }
 
 function startupUnsupportedReason() {
@@ -465,6 +473,17 @@ async function writeUpdateChannelPreference(channel) {
 }
 
 async function getStartupSettings(argv = process.argv) {
+  if (process.platform === "linux") {
+    if (!linuxStartup) return {
+      supported: false, enabled: false, hideOnStartup: false,
+      reason: process.env.FLATPAK_ID ? "flatpak-build" : "unpackaged-build"
+    };
+    try {
+      return await linuxStartup.get(argv);
+    } catch (error) {
+      return { supported: true, enabled: false, hideOnStartup: false, reason: error?.message || "startup-settings-unavailable" };
+    }
+  }
   const preferences = await readStartupPreferences();
   if (!startupSettingsSupported()) {
     return { supported: false, enabled: false, hideOnStartup: preferences.hideOnStartup, reason: startupUnsupportedReason() };
@@ -798,6 +817,7 @@ function showMainWindow() {
 function createTray() {
   if (shutdownLifecycle.isShuttingDown()) return;
   const icon = createTrayIcon();
+  if (process.platform === "linux" && icon.isEmpty()) return;
   tray = new Tray(icon);
   tray.setToolTip("SoundDeck Studio");
   tray.setContextMenu(Menu.buildFromTemplate([
@@ -813,6 +833,7 @@ function createTray() {
       }
     }
   ]));
+  if (process.platform === "linux") tray.on("click", showMainWindow);
   tray.on("double-click", () => showMainWindow());
 }
 
@@ -823,13 +844,15 @@ async function createWindow() {
   Menu.setApplicationMenu(null);
   const startupSettings = await getStartupSettings();
   if (shutdownLifecycle.isShuttingDown()) return;
-  const startHidden = shouldStartHidden(startupSettings, pendingShowMainWindow);
+  const startMinimized = process.platform === "linux" && !pendingShowMainWindow && startupSettings.enabled &&
+    startupSettings.wasOpenedAtLogin && startupSettings.hideOnStartup;
+  const startHidden = shouldStartHidden(startupSettings, pendingShowMainWindow) && !startMinimized;
   const window = new BrowserWindow({
     width: 1360,
     height: 860,
     minWidth: 1040,
     minHeight: 700,
-    show: !startHidden,
+    show: !startHidden && !startMinimized,
     backgroundColor: "#101114",
     title: "SoundDeck Studio",
     ...(process.platform === "linux" ? { icon: trayIconPath() } : {}),
@@ -894,7 +917,9 @@ async function createWindow() {
     requestLibraryFlush();
     if (isQuitting || allowWindowCloseForUpdate) return;
     event.preventDefault();
-    window.hide();
+    // Some Linux desktops have no notification area. Minimize still keeps a taskbar entry.
+    if (process.platform === "linux") setTimeout(() => app.quit(), 0);
+    else window.hide();
   });
   window.on("closed", () => {
     if (mainWindow === window) {
@@ -909,6 +934,10 @@ async function createWindow() {
   await loadRenderer(window, rendererTarget);
   if (shutdownLifecycle.isShuttingDown()) return;
   if (pendingShowMainWindow) showMainWindow();
+  else if (startMinimized && !window.isVisible()) {
+    window.show();
+    window.minimize();
+  }
 }
 
 function registerHotkeys(bindings) {
@@ -963,13 +992,9 @@ handleTrustedIpc("update:setChannel", async (_event, channel) => {
 
 function setupAutoUpdates() {
   const registerUnsupportedUpdateHandlers = () => {
-    // No auto-updater is available for this build (dev, portable, or missing
-    // electron-updater). Keep the IPC handlers registered so the renderer's
-    // check-for-updates button stays responsive instead of hanging; quietly
-    // report "up-to-date" so the UI doesn't surface an error for something
-    // that simply isn't wired up here.
+    // Keep the IPC usable when this build has no auto-updater.
     handleTrustedIpc("update:check", () => {
-      sendToMainWindow("update-status", { state: "up-to-date" });
+      sendToMainWindow("update-status", { state: "error", message: "Update checks are unavailable for this build." });
     });
     handleTrustedIpc("update:install", () => undefined);
   };
@@ -1582,7 +1607,7 @@ handleTrustedIpc("window:toggleMaximize", () => withMainWindow((window) => {
   else window.maximize();
 }));
 
-// Routes through the regular close path so the hide-to-tray behavior applies.
+// Use the same close behavior for the caption button and native window actions.
 handleTrustedIpc("window:close", () => withMainWindow((window) => window.close()));
 
 handleTrustedIpc("window:getState", () => windowState(mainWindow));
@@ -1593,6 +1618,14 @@ handleTrustedIpc("app:getStartupSettings", () => getStartupSettings());
 
 handleTrustedIpc("app:setRunAtStartup", async (_event, enabled, options = {}) => {
   if (!startupSettingsSupported()) return { ok: false, ...(await getStartupSettings()) };
+  if (linuxStartup) {
+    try {
+      await linuxStartup.set(Boolean(enabled), options?.hideOnStartup === true);
+      return { ok: true, ...(await getStartupSettings()) };
+    } catch (error) {
+      return { ok: false, ...(await getStartupSettings()), reason: error?.message || "startup-settings-unavailable" };
+    }
+  }
   let rollbackStartupSettings = null;
   try {
     const openAtLogin = Boolean(enabled);

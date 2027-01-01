@@ -1,6 +1,10 @@
 const roleDeviceIds = new Set(["default", "communications"]);
 const macBlackHole2chPattern = /^blackhole\s+2ch(?:\s+\(virtual\))?$/i;
 
+export function isMicrophonePermissionError(error: unknown) {
+  return error instanceof Error && (error.name === "NotAllowedError" || error.name === "SecurityError");
+}
+
 export async function enumerateAudioDevices(
   direct: boolean,
   media: Pick<MediaDevices, "enumerateDevices" | "getUserMedia"> = navigator.mediaDevices
