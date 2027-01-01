@@ -8,16 +8,7 @@
 // Backspace, Delete, Insert, Home, End, PageUp, PageDown, Up, Down, Left,
 // Right and punctuation characters.
 
-let uIOhook = null;
-let UiohookKey = null;
-let loadError = "";
 let globalShortcut = null;
-try {
-  ({ uIOhook, UiohookKey } = require("uiohook-napi"));
-} catch (error) {
-  loadError = error?.message || String(error);
-  console.error("uiohook-napi unavailable, global hotkeys disabled:", error);
-}
 try {
   ({ globalShortcut } = require("electron"));
 } catch {
@@ -186,12 +177,22 @@ function buildKeycodeMap(keys) {
 function createHotkeyEngine({
   onTrigger,
   onRelease = () => {},
-  hook = uIOhook,
-  keys = UiohookKey,
+  hook,
+  keys,
   shortcuts = globalShortcut,
-  engineLoadError = loadError,
+  engineLoadError = "",
   platform = process.platform
 }) {
+  // On Linux the addon opens X11 even before start(). A supplied hook
+  // (including explicit null for tap-only fallback) must never load it.
+  if (hook === undefined && (process.platform !== "linux" || process.env.DISPLAY)) {
+    try {
+      ({ uIOhook: hook, UiohookKey: keys } = require("uiohook-napi"));
+    } catch (error) {
+      engineLoadError = error?.message || String(error);
+      console.error("uiohook-napi unavailable, global hotkeys disabled:", error);
+    }
+  }
   const fallback = createGlobalShortcutFallback(onTrigger, shortcuts, platform);
 
   if (!hook) {

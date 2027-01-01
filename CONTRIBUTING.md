@@ -16,7 +16,7 @@ A maintainer reviews each pull request before merging. Use a descriptive title b
 
 ## Development setup
 
-- Windows 10/11 (64-bit) or macOS 13 Ventura or later
+- Windows 10/11 (64-bit), macOS 13 Ventura or later, or [x86-64 Linux](docs/linux-packaging.md)
 - Node.js 24+
 - pnpm 12.26.0 (pinned in `package.json`)
 - For Windows packaging, CMake 3.15+ and a Windows x64 toolchain with C and C++17 support. For local development, CMake and C++17 are optional and enable cable detection.
@@ -38,6 +38,7 @@ pnpm start
 | `pnpm run build` | Type-check (tsc) and bundle the renderer |
 | `pnpm run dist:win` | Build Direct, fetch VB-CABLE, and write the Windows installer and portable executable to `release/` |
 | `pnpm run dist:mac` | Build the signed and notarized macOS package and updater artifacts into `release/` |
+| `pnpm dist:linux` | Prepare the [Linux packages](docs/linux-packaging.md) in `release/linux/` |
 | `pnpm run dist:mac:unsigned` | Build an unsigned macOS app for smoke tests |
 
 Windows and macOS builds bundle the Stream Deck plugin. Packing stages its manifest in the ignored `streamdeck-plugin/dist/` directory and leaves tracked files unchanged. Stable versions map to `x.y.z.99999` and betas to `x.y.z.n`.
@@ -53,7 +54,8 @@ src/lib/    Board model, audio engine, hotkey parsing, waveforms
 native/     Windows microphone effect, audio host, and cable detection
 build/      Packaging resources (icons, NSIS script, generated macOS package inputs)
 streamdeck-plugin/ Stream Deck actions, property inspector, and packaging
-scripts/    Build helper scripts for Windows and macOS packaging
+scripts/    Build and packaging helpers
+packaging/linux/  Linux package templates and desktop integration
 ```
 
 ## Releases

@@ -63,14 +63,15 @@ test("native-tool manifest target support is explicit", () => {
     ["darwin", "x64"],
     ["darwin", "arm64"],
     ["darwin", "universal"],
-    ["win32", "x64"]
+    ["win32", "x64"],
+    ["linux", "x64"]
   ]) {
     assert.equal(hasNativeToolsManifestTarget(platform, arch), true);
   }
-  for (const [platform, arch] of [["linux", "x64"], ["win32", "arm64"]]) {
+  for (const [platform, arch] of [["linux", "arm64"], ["win32", "arm64"]]) {
     assert.equal(hasNativeToolsManifestTarget(platform, arch), false);
   }
-  assert.throws(() => targetName("linux", "x64"), /No native-tool manifest is defined/);
+  assert.throws(() => targetName("linux", "arm64"), /No native-tool manifest is defined/);
 });
 
 test("development host-tool fallback accepts explicit executable overrides", async () => {

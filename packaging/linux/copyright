@@ -1,0 +1,9 @@
+SoundDeck Studio
+Source: https://github.com/MaksimPeterburgskiy/sounddeck-studio
+Copyright: 2026-2027 Maksim Peterburgskiy
+License: GPL-3.0-only
+
+See /usr/share/common-licenses/GPL-3 for the full license.
+The bundled yt-dlp PyInstaller executable is GPL-3.0-or-later.
+Third-party licenses are under /usr/share/licenses/sounddeck-studio/
+and /usr/lib/sounddeck-studio/ alongside the corresponding resources.

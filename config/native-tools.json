@@ -54,6 +54,19 @@
         "source": "https://github.com/yt-dlp/yt-dlp",
         "license": "https://raw.githubusercontent.com/yt-dlp/yt-dlp/2026.12.12/LICENSE"
       }
+    },
+    "linux-x64": {
+      "yt-dlp": {
+        "version": "2026.12.12",
+        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux",
+        "compression": "none",
+        "downloadSha256": "57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a",
+        "sha256": "57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a",
+        "fileName": "yt-dlp",
+        "source": "https://github.com/yt-dlp/yt-dlp",
+        "noticesSha256": "510233b06ab5222b087d3384ac82ee3f369fde9991fb71e08175d88b72383584",
+        "license": "https://raw.githubusercontent.com/yt-dlp/yt-dlp/2026.12.12/LICENSE"
+      }
     }
   }
 }

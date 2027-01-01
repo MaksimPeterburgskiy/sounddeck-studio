@@ -1,0 +1,50 @@
+id: com.sounddeck.studio
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+base: org.electronjs.Electron2.BaseApp
+base-version: '26.08'
+command: sounddeck-studio
+separate-locales: false
+build-options:
+  no-debuginfo: true
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=x11
+  - --socket=wayland
+  - --socket=pulseaudio
+  - --device=dri
+  - --talk-name=org.kde.StatusNotifierWatcher
+modules:
+  - name: sounddeck-studio
+    buildsystem: simple
+    build-commands:
+      - cp -a lib/sounddeck-studio /app/lib/
+      - rm /app/lib/sounddeck-studio/chrome-sandbox
+      # The prebuild starts an XRandR thread during dlopen. It can deadlock
+      # inside Zypak's access() wrapper. Use libuiohook's Xinerama backend.
+      - >-
+        cc $CFLAGS $LDFLAGS -shared -fPIC -pthread -DUSE_XINERAMA -DUSE_EVDEV -DUSE_XT
+        -Inode/include/node -Ihook/libuiohook/include -Ihook/libuiohook/src -Ihook/libuiohook/src/x11 -Ihook/src/lib
+        hook/src/lib/*.c hook/libuiohook/src/logger.c hook/libuiohook/src/x11/*.c -lX11 -lXinerama -lXtst -lXt
+        -o /app/lib/sounddeck-studio/resources/app.asar.unpacked/node_modules/uiohook-napi/prebuilds/linux-x64/uiohook-napi.node
+      - cp -a share/. /app/share/
+      - install -Dm755 launcher /app/bin/sounddeck-studio
+      - test -x /usr/bin/ffmpeg && test -x /usr/bin/pactl
+    sources:
+      - type: archive
+        path: sounddeck-studio-@VERSION@-linux-x64.tar.gz
+        sha256: '@SHA256@'
+      - type: archive
+        dest: hook
+        url: https://registry.npmjs.org/uiohook-napi/-/uiohook-napi-1.5.5.tgz
+        sha256: 21b489ee141e5d2e82ec595510e8b7dd6c2d9c91266f4094be3bfe04e0a33acd
+      - type: archive
+        dest: node
+        url: https://nodejs.org/dist/v24.24.0/node-v24.24.0-headers.tar.gz
+        sha256: 5e9405ddbc35b4272cea7c6a45065eb446d88793dc0a4ff8756a91af82c472a5
+      - type: script
+        dest-filename: launcher
+        commands:
+          - exec zypak-wrapper /app/lib/sounddeck-studio/sounddeck-studio "$@"
