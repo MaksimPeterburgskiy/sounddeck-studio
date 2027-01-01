@@ -217,8 +217,8 @@ importers:
         specifier: ^6.0.0
         version: 6.0.0
       '@fontsource/chakra-petch':
-        specifier: ^5.3.1
-        version: 5.3.1
+        specifier: ^6.0.0
+        version: 6.0.0
       '@fontsource/ibm-plex-mono':
         specifier: ^6.0.0
         version: 6.0.0
@@ -555,8 +555,8 @@ packages:
   '@fontsource-variable/unbounded@6.0.0':
     resolution: {integrity: sha512-yL+OCHABv0jQY1VloRhqGdcv2TO+Pq2/U3v84OffqC1Ry9ii4HAq0Oez+idc4Rx2CK3o4d+JZdAhZpgBpGF1tg==}
 
-  '@fontsource/chakra-petch@5.3.1':
-    resolution: {integrity: sha512-iaiiswPq+z+jp4eNJBheTqhEnU3ykOHTqHBVYqk/g1qOJBfWAFdzTR7d1iFGmL38ZEFdNIPw7PbYkADYdwb7UA==}
+  '@fontsource/chakra-petch@6.0.0':
+    resolution: {integrity: sha512-1zLNaIMhtwiz8JxMb1x7aZrkSA2YceouI+Yx59DB6aeP8cP7z6BEbMcyr0SpocVlNzSV51VPjdsYWhrRsP6jTw==}
 
   '@fontsource/ibm-plex-mono@6.0.0':
     resolution: {integrity: sha512-tx9ksbWJzCJLroqro+mscU1O82pkhY1EnMmzToY6GPJ+wmVPYiQfgykYzzk/XX59PP0PexpbpDZANHbidMAsQw==}
@@ -3026,7 +3026,7 @@ snapshots:
 
   '@fontsource-variable/unbounded@6.0.0': {}
 
-  '@fontsource/chakra-petch@5.3.1': {}
+  '@fontsource/chakra-petch@6.0.0': {}
 
   '@fontsource/ibm-plex-mono@6.0.0': {}
 
