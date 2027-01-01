@@ -36,6 +36,8 @@ const helperModules = {
   "./updateInstallLifecycle.cjs": updateInstallLifecycle
 };
 
+const requestSingleInstanceLock = vi.fn(() => true);
+
 function deferred() {
   let resolve;
   const promise = new Promise((done) => { resolve = done; });
@@ -94,6 +96,7 @@ async function boot(storageError, soundImages, startupArguments = []) {
     requestSingleInstanceLock: () => true, quit: vi.fn(), setDesktopName: vi.fn(),
     whenReady: () => ({ then: (callback) => { startup = callback(); } })
   });
+  app.requestSingleInstanceLock = requestSingleInstanceLock;
   const icon = { isEmpty: () => false, resize: () => icon };
   const electron = {
     app, BrowserWindow: Window, powerMonitor: new EventEmitter(), dialog: {}, ipcMain: {
@@ -137,6 +140,7 @@ async function boot(storageError, soundImages, startupArguments = []) {
     process: { platform: "linux", execPath: "/app", argv: startupArguments, resourcesPath: "/resources", env: {} },
     URL, console, Buffer, setTimeout, clearTimeout, setInterval, clearInterval
   });
+  if (app.quit.mock.calls.length) return { startup, application: app };
   await vi.waitFor(() => expect(finishLoading).toBeTypeOf("function"));
   const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame };
   const token = () => window.webContents.send.mock.calls.findLast(([channel]) => channel === "control-ready-token")?.[1];
@@ -167,6 +171,13 @@ it("starts packaged Linux with its desktop identity, a sandboxed renderer and pa
 });
 
 describe("main-process external control lifecycle", () => {
+  it("quits a secondary process without scheduling app initialization", async () => {
+    requestSingleInstanceLock.mockReturnValueOnce(false);
+    const app = await boot();
+    expect(app.application.quit).toHaveBeenCalledOnce();
+    expect(app.startup).toBeUndefined();
+  });
+
   it.each([false, true])("starts minimized at Linux sign-in unless the user opens a second instance (%s)", async (reopened) => {
     const app = await boot(undefined, undefined, [startupSettings.STARTUP_ARG]);
     if (reopened) app.application.emit("second-instance", {}, ["/app"]);

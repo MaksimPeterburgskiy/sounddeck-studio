@@ -68,7 +68,8 @@ const devServerUrl = process.env.VITE_DEV_SERVER_URL || "http://127.0.0.1:5173";
 let trustedRendererPolicy;
 if (isDev && process.env.SOUNDDECK_USER_DATA) app.setPath("userData", process.env.SOUNDDECK_USER_DATA);
 
-if (!app.requestSingleInstanceLock()) {
+const ownsInstanceLock = app.requestSingleInstanceLock();
+if (!ownsInstanceLock) {
   app.quit();
 } else {
   app.on("second-instance", (_event, argv) => {
@@ -1135,7 +1136,8 @@ function setupAutoUpdates() {
   updateCheckTimer = setInterval(check, UPDATE_CHECK_INTERVAL_MS);
 }
 
-app.whenReady().then(async () => {
+// A secondary launch only notifies the primary instance before exiting.
+if (ownsInstanceLock) app.whenReady().then(async () => {
   await createWindow();
   if (shutdownLifecycle.isShuttingDown() || !mainWindow) return;
   powerMonitor.on("suspend", requestLibraryFlush);
