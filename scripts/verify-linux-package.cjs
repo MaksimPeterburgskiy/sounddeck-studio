@@ -1,6 +1,6 @@
 // Run with the packaged Electron as Node so fs sees both ASAR and unpacked files.
 const assert = require("node:assert/strict");
-const { createHash } = require("node:crypto");
+const { createHash, createPublicKey } = require("node:crypto");
 const { accessSync, constants, existsSync, readFileSync, readdirSync } = require("node:fs");
 const { dirname, join } = require("node:path");
 
@@ -10,6 +10,12 @@ const modules = join(resources, "app.asar", "node_modules");
 assert.equal(process.platform, "linux");
 assert.equal(process.arch, "x64");
 assert.ok(process.versions.electron);
+assert.equal(createPublicKey(readFileSync(join(resources, "app.asar", "electron/linux-update-public.pem"))).asymmetricKeyType, "ml-dsa-87");
+assert.ok(existsSync(join(resources, "app.asar", "electron/linuxUpdate.cjs")));
+if (!process.env.FLATPAK_ID) {
+  accessSync(join(app, "../../bin/sounddeck-studio"), constants.X_OK);
+  accessSync(join(app, "extract-update.py"));
+}
 if (process.argv[2]) {
   const pkg = JSON.parse(readFileSync(join(resources, "app.asar", "package.json")));
   assert.equal(pkg.version, process.argv[2]);

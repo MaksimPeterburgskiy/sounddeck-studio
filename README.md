@@ -64,7 +64,7 @@ The [macOS installer](docs/mac-soundboard.md) includes BlackHole 2ch. Choose you
 
 ### How do I update on Linux?
 
-Download the new package from the stable release or beta you want, then [install it with your package manager](docs/linux-packaging.md#updates-and-channels). Linux builds have no in-app updater.
+DEB, RPM and Arch builds check for updates automatically. Choose **Restart to update** or **Later**. For Flatpak and older builds without a check button, [install the new package manually](docs/linux-packaging.md#updates-and-channels).
 
 ### Can I use SoundDeck Studio as a free Soundpad alternative?
 

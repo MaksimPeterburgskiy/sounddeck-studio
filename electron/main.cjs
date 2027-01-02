@@ -61,7 +61,6 @@ if (process.platform === "win32") {
 }
 
 const isDev = !app.isPackaged;
-const updateChecksSupported = app.isPackaged && process.platform !== "linux" && !process.env.PORTABLE_EXECUTABLE_DIR;
 if (process.platform === "linux" && app.isPackaged) app.setDesktopName("com.sounddeck.studio.desktop");
 const builtIndex = path.join(__dirname, "../dist/index.html");
 const devServerUrl = process.env.VITE_DEV_SERVER_URL || "http://127.0.0.1:5173";
@@ -69,6 +68,9 @@ let trustedRendererPolicy;
 if (isDev && process.env.SOUNDDECK_USER_DATA) app.setPath("userData", process.env.SOUNDDECK_USER_DATA);
 
 const ownsInstanceLock = app.requestSingleInstanceLock();
+const linuxLaunch = process.platform === "linux" && app.isPackaged ? require("./linuxUpdate.cjs").takeLaunch() : null;
+const updateChecksSupported = process.platform === "linux" ? Boolean(linuxLaunch) : app.isPackaged && !process.env.PORTABLE_EXECUTABLE_DIR;
+const linuxReady = linuxLaunch && Promise.withResolvers();
 if (!ownsInstanceLock) {
   app.quit();
 } else {
@@ -186,7 +188,7 @@ function resetControlRenderer(restoreMic = false) {
 const externalControl = createExternalControlBridge({
   userData: app.getPath("userData"),
   appVersion: app.getVersion(),
-  appPath: launcherPath(process.execPath, process.platform, app.isPackaged, process.env),
+  appPath: linuxLaunch?.launcher || launcherPath(process.execPath, process.platform, app.isPackaged, process.env),
   onStateChange: (state) => sendToMainWindow("control-status", state),
   readImage: (image) => soundImages.read(image),
   onCommand: ({ command, args }, signal, deadlineSignal) => {
@@ -380,7 +382,7 @@ function appCapabilities() {
 const linuxStartup = process.platform === "linux" && app.isPackaged && !process.env.FLATPAK_ID ? createLinuxStartup({
   home: app.getPath("home"),
   configHome: process.env.XDG_CONFIG_HOME,
-  execPath: linuxStartupExecutable(process.execPath, process.env)
+  execPath: linuxLaunch?.launcher || linuxStartupExecutable(process.execPath, process.env)
 }) : null;
 
 function startupSettingsSupported() {
@@ -1015,6 +1017,38 @@ function setupAutoUpdates() {
     registerUnsupportedUpdateHandlers();
     return;
   }
+  if (linuxLaunch) {
+    const updater = require("./linuxUpdate.cjs").createLinuxUpdater({
+      ...linuxLaunch, current: app.getVersion(),
+      publicKey: require("node:fs").readFileSync(path.join(__dirname, "linux-update-public.pem")),
+      extractor: "/usr/lib/sounddeck-studio/extract-update.py",
+      send: status => sendToMainWindow("update-status", status)
+    });
+    const started = linuxReady.promise.then(async () => {
+      await updater.confirm();
+      const preference = await readUpdateChannelPreference();
+      if (shutdownLifecycle.isShuttingDown()) return;
+      void updater.setChannel(preference);
+      updateCheckTimer = setInterval(() => updater.check(), UPDATE_CHECK_INTERVAL_MS);
+    });
+    void started.catch(error => console.error("Linux updater initialization failed:", error));
+    app.once("before-quit", updater.stop);
+    onUpdateChannelPreferenceChanged = preference => {
+      void started.then(() => updater.setChannel(preference)).catch(console.error);
+    };
+    handleTrustedIpc("update:check", async () => {
+      await started;
+      if (!shutdownLifecycle.isShuttingDown()) await updater.check(true);
+    });
+    handleTrustedIpc("update:install", () => {
+      if (!updater.canInstall()) return;
+      updateInstallLifecycle.requestInstall(() => {
+        if (app.relaunch({ execPath: linuxLaunch.launcher, args: [] }) === false) throw new Error("Could not restart SoundDeck.");
+        app.quit();
+      });
+    });
+    return;
+  }
   let autoUpdater;
   try {
     ({ autoUpdater } = require("electron-updater"));
@@ -1606,6 +1640,7 @@ handleTrustedIpc("control:regenerateToken", () => externalControl.regenerateToke
 handleTrustedIpc("control:ready", (_event, token) => {
   if (!controlRendererToken || token !== controlRendererToken) return { ok: false };
   controlRendererReady = true;
+  linuxReady?.resolve();
   return { ok: true };
 });
 handleTrustedIpc("control:audio", (_event, settings, token) => {

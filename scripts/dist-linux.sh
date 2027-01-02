@@ -38,7 +38,9 @@ prepare() {
   mv "$out/linux-unpacked" "$app"
   rm -f "$app/resources/app-update.yml"
   node scripts/verify-ytdlp-runtime.mjs "$app/$name" "$app/resources/native-tools/yt-dlp"
-  ln -s "../lib/$name/$name" "$root/usr/bin/$name"
+  sed -e "s/@VERSION@/$version/g" -e "s/@RELEASE@/$revision/g" "$assets/$name" >"$root/usr/bin/$name"
+  chmod 755 "$root/usr/bin/$name"
+  install -m644 "$assets/extract-update.py" "$app/"
   install -Dm644 "$assets/$id.desktop" "$root/usr/share/applications/$id.desktop"
   install -Dm644 docs/icon.png "$root/usr/share/icons/hicolor/128x128/apps/$id.png"
   install -Dm644 LICENSE "$root/usr/share/licenses/$name/LICENSE"
@@ -53,7 +55,7 @@ prepare() {
     echo "$expected  $notices" | sha256sum --check
   fi
   install -m644 "$notices" "$root/usr/share/licenses/$name/"
-  ELECTRON_RUN_AS_NODE=1 "$app/$name" scripts/verify-linux-package.cjs "$version"
+  ELECTRON_RUN_AS_NODE=1 "$root/usr/bin/$name" scripts/verify-linux-package.cjs "$version"
   chmod 644 "$app"/*.so*
   chmod -R go-w "$root"
   tar --sort=name --owner=0 --group=0 --mtime="@${SOURCE_DATE_EPOCH:-0}" -C "$root" -cf - usr | gzip -1n >"$out/$archive"

@@ -6,7 +6,7 @@ License: GPL-3.0-only
 URL: https://github.com/MaksimPeterburgskiy/sounddeck-studio
 Source0: %{name}-@VERSION@-linux-x64.tar.gz
 ExclusiveArch: x86_64
-Requires: pulseaudio-utils /usr/bin/ffmpeg xdg-utils ca-certificates
+Requires: python3 pulseaudio-utils /usr/bin/ffmpeg xdg-utils ca-certificates
 Requires: libpulse.so.0()(64bit) libatomic.so.1()(64bit)
 
 # Keep Electron's private shared libraries local to the application.
