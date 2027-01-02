@@ -53,9 +53,13 @@ After upgrading from an older build, launch SoundDeck once in each account to up
 
 ## Updates and channels
 
-Linux has no in-app updater or automatic channel switch. These downloads don’t add an app repository. Quit SoundDeck, back up your boards, then download, verify and install the new file in the same format. Keep one version per directory.
+**DEB, RPM and Arch** builds check GitHub at startup and every four hours. You can also click **Check for updates** beside the version number. If your build has no check button, [install a recent package](#install) first. These packages do not add a system repository.
 
-**Native packages** share a package name across channels. To try a beta, install a newer beta file. To return to stable, install the matching final release or a newer one. An earlier stable is a downgrade. Wait for the final release if you want to avoid downgrading.
+SoundDeck checks the ML-DSA-87 signature on the release metadata, then verifies the download's size and SHA-256 before unpacking it. Choose **Restart to update** to switch now or **Later** to use it the next time you launch SoundDeck. No administrator access is needed.
+
+**Settings → Updates** lets you switch channels. Beta accepts newer betas and final releases. Switching from a beta to Stable can install an older version. If the latest stable has no signed Linux update, as with 0.1.29, SoundDeck saves your choice and waits for one. Back up your boards before downgrading.
+
+The package manager owns the launcher and fallback app. Each user gets a private copy of updates in `$XDG_DATA_HOME/sounddeck-studio/updates` (normally `~/.local/share/sounddeck-studio/updates`). A new system package version or revision takes precedence. If an update fails during startup, launch SoundDeck again to return to the previous version. A manual check retries the failed update. To reset to the packaged app, quit completely and move the `updates` directory aside. This leaves your library and settings in place.
 
 **Flatpak** bundles install separate `beta` and `stable` branches under the same app ID. They share app data. Updating the runtime with `flatpak update` won’t fetch new SoundDeck bundles.
 

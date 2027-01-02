@@ -164,7 +164,7 @@ async function boot(storageError, soundImages, startupArguments = []) {
     } };
 }
 
-it("starts packaged Linux with its desktop identity, a sandboxed renderer and package-managed updates", async () => {
+it("keeps the sandbox and disables Linux updates without a native launcher", async () => {
   const app = await boot(undefined, undefined, ["/usr/bin/sounddeck-studio"]);
   await app.loaded();
   expect(app.application.setDesktopName).toHaveBeenCalledWith("com.sounddeck.studio.desktop");

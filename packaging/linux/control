@@ -5,6 +5,6 @@ Section: sound
 Priority: optional
 Maintainer: Maksim Peterburgskiy <MaksimPeterburgskiy@users.noreply.github.com>
 Homepage: https://github.com/MaksimPeterburgskiy/sounddeck-studio
-Depends: libc6 (>= 2.34), libgtk-3-0, libnss3, libasound2, libgbm1, libxt6, libxtst6, libxrandr2, libcups2, libatomic1, libudev1, libpulse0, pulseaudio-utils, ffmpeg, xdg-utils, ca-certificates
+Depends: python3 (>= 3.9), libc6 (>= 2.34), libgtk-3-0, libnss3, libasound2, libgbm1, libxt6, libxtst6, libxrandr2, libcups2, libatomic1, libudev1, libpulse0, pulseaudio-utils, ffmpeg, xdg-utils, ca-certificates
 Description: Desktop soundboard with microphone mixing
  Play clips with hotkeys, record audio and route sounds to a virtual microphone.

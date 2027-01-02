@@ -5,7 +5,7 @@ pkgdesc='Desktop soundboard with microphone mixing'
 arch=('x86_64')
 url='https://github.com/MaksimPeterburgskiy/sounddeck-studio'
 license=('GPL-3.0-only')
-depends=(gtk3 glib2 dbus expat hicolor-icon-theme nss alsa-lib mesa libxt libxtst libxrandr libcups libpulse ffmpeg xdg-utils ca-certificates)
+depends=(python gtk3 glib2 dbus expat hicolor-icon-theme nss alsa-lib mesa libxt libxtst libxrandr libcups libpulse ffmpeg xdg-utils ca-certificates)
 provides=("sounddeck-studio=$pkgver")
 conflicts=('sounddeck-studio')
 options=('!strip' '!debug')
