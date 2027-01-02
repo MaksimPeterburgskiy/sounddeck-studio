@@ -77,16 +77,16 @@ describe.runIf(process.platform === "linux")("signed native updates", () => {
     const info = { schema: 1, version, file: file(version), size: payload.length, sha256: createHash("sha256").update(payload).digest("hex") };
     const data = Buffer.from(JSON.stringify(info));
     const paths = [];
-    const responses = {
-      "releases?per_page=20": JSON.stringify([release(version)]),
-      latest: JSON.stringify({ ...release("0.1.29"), assets: [] }),
-      "linux-update.json": data,
-      "linux-update.json.sig": signature(data),
-      [info.file]: payload
-    };
+    const responses = new Map([
+      ["releases?per_page=20", JSON.stringify([release(version)])],
+      ["latest", JSON.stringify({ ...release("0.1.29"), assets: [] })],
+      ["linux-update.json", data],
+      ["linux-update.json.sig", signature(data)],
+      [info.file, payload]
+    ]);
     server = createServer((req, res) => {
       paths.push(req.url);
-      const response = responses[path.basename(req.url)];
+      const response = responses.get(path.basename(req.url));
       if (typeof response === "function") return response(res);
       if (!response) res.writeHead(404);
       res.end(response);
@@ -130,8 +130,8 @@ describe.runIf(process.platform === "linux")("signed native updates", () => {
     const pending = await readFile(path.join(root, "pending"), "utf8");
     await updater.check();
     expect(statuses.filter(s => s.state === "ready")).toHaveLength(1);
-    responses["releases?per_page=20"] = JSON.stringify([release("0.1.31"), release(version)]);
-    responses["linux-update.json"] = res => res.writeHead(503).end();
+    responses.set("releases?per_page=20", JSON.stringify([release("0.1.31"), release(version)]));
+    responses.set("linux-update.json", res => res.writeHead(503).end());
     await updater.check();
     expect(statuses.at(-1).state).toBe("error");
     expect(updater.canInstall()).toBe(true);
@@ -142,7 +142,7 @@ describe.runIf(process.platform === "linux")("signed native updates", () => {
   it("cancels a partial transfer and waits for a signed stable instead of requesting missing assets", async () => {
     const { root, updater, statuses, paths, responses } = await fixture();
     const started = Promise.withResolvers();
-    responses[file(version)] = res => { res.write("partial"); started.resolve(); };
+    responses.set(file(version), res => { res.write("partial"); started.resolve(); });
     const beta = updater.setChannel("beta");
     await started.promise;
     await Promise.all([beta, updater.setChannel("stable")]);
@@ -159,12 +159,12 @@ describe.runIf(process.platform === "linux")("signed native updates", () => {
     await updater.setChannel(null);
     expect(paths).toHaveLength(3);
     for (const bad of [payload.subarray(1), Buffer.concat([payload, payload]), Buffer.alloc(payload.length)]) {
-      responses[file(version)] = bad;
+      responses.set(file(version), bad);
       await updater.check(true);
       expect(statuses.at(-1).state).toBe("error");
       expect(await readdir(root)).toEqual(["failed"]);
     }
-    responses[file(version)] = payload;
+    responses.set(file(version), payload);
     // A manual retry can arrive while the periodic check is still in flight.
     await Promise.all([updater.check(), updater.check(true)]);
     expect(updater.canInstall()).toBe(true);
