@@ -1428,7 +1428,11 @@ function handleAudioIpc(channel, handler) {
   handleTrustedIpc(channel, (_event, ...args) => {
     const token = args.pop();
     const current = () => ownsAudioDocument(token);
-    if (!current()) throw new Error("Obsolete audio document");
+    if (!current()) {
+      // The worklet can still send a final packet after before-quit closes Linux audio.
+      if (process.platform === "linux" && channel === "audio:linuxMix" && token && token === quittingDocument) return;
+      throw new Error("Obsolete audio document");
+    }
     return handler(current, ...args);
   });
 }
