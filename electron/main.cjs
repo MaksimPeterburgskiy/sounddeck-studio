@@ -165,7 +165,10 @@ const corsair = createCorsairBridge({
 // Readiness is owned by control:ready; this helper only tracks command replies.
 const controlRenderer = createControlRenderer({ send: (message) => sendToMainWindow("control-command", message) });
 
+let linuxAudio;
+
 function resetControlRenderer(restoreMic = false) {
+  linuxAudio?.close();
   hotkeyCaptureActive = false;
   hotkeyEngine.setSuspended(false);
   corsairPressTracker.setSuspended(false);
@@ -1429,6 +1432,26 @@ function handleAudioIpc(channel, handler) {
     return handler(current, ...args);
   });
 }
+
+handleAudioIpc("audio:linux", (current, action) => {
+  if (process.platform !== "linux") throw new Error("Linux audio unavailable");
+  linuxAudio ??= require("./linuxAudio.cjs").createLinuxAudio({
+    userData: app.getPath("userData"),
+    changed: () => sendToMainWindow("audio:linuxChanged"),
+    // After Pulse restarts, Chromium 156 keeps its dead connection and
+    // enumerates no devices. Recycle only this app's audio utility once
+    // the desktop service is back. Chromium starts a fresh one on demand.
+    reconnect() {
+      const audio = app.getAppMetrics().find(p => p.type === "Utility" && p.serviceName === "audio.mojom.AudioService");
+      if (audio) {
+        try { process.kill(audio.pid, "SIGTERM"); } catch { /* Already exited. */ }
+      }
+    }
+  });
+  return linuxAudio.sync(action, current);
+});
+handleAudioIpc("audio:linuxMonitor", (current, label) => linuxAudio?.monitor(label, current));
+handleAudioIpc("audio:linuxMix", (_, token, samples) => linuxAudio?.write(token, samples));
 
 handleAudioIpc("audio:windowsState", () => windowsAudio.inspect());
 handleAudioIpc("audio:windowsSetup", (current, action, id) => windowsAudio.change(action, id, current));

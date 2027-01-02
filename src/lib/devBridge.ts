@@ -94,6 +94,10 @@ export function installDevBridge() {
       callback(null);
       return () => {};
     },
+    async syncLinuxAudio() { return { message: "Open the Linux app to set up SoundDeck Mic." }; },
+    onLinuxAudioChange: () => () => {},
+    async selectLinuxMonitor() { return undefined; },
+    async sendLinuxMix() {},
     async getWindowsAudio() {
       return { backend: "windows-apo", endpointId: "", microphones: [], references: [], setupAvailable: false,
         cableInstalled: false, armed: false, otherUser: false, message: "Open the installed Windows app to set up your microphone." };

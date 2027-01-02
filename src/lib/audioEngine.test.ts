@@ -30,6 +30,64 @@ describe("AudioEngine mic routing", () => {
     vi.restoreAllMocks();
   });
 
+  it("keeps the Linux mix off speakers and rejects a live virtual mic track", async () => {
+    const mic = fakeStream();
+    Object.assign(mic.track, { label: "SoundDeck Mic" });
+    const getUserMedia = vi.fn().mockResolvedValue(mic.stream);
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    vi.stubGlobal("AudioWorkletNode", FakeAudioWorkletNode);
+    const selectLinuxMonitor = vi.fn().mockResolvedValue("headphones");
+    const sendLinuxMix = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("window", { sounddeck: { selectLinuxMonitor, sendLinuxMix } });
+    const linux = { token: "route", input: "usb", output: "phones", outputLabel: "Headphones" };
+    const config = { ...makeAudioSettings({ virtualBackend: "linux-managed-pactl", microphoneDeviceId: "" }), linux };
+    const engine = new AudioEngine(config, vi.fn());
+    await engine.configure(config, "sink");
+    const [monitor, virtual] = FakeAudioContext.instances;
+    expect(virtual.sinkId).toEqual({ type: "none" });
+    expect(monitor.sinkId).toEqual({ type: "none" });
+    expect(virtual.gains.some(gain => gain.connections.includes(virtual.destination))).toBe(false);
+    expect(monitor.gains.some(gain => gain.connections.includes(monitor.destination))).toBe(false);
+    const packet = new MessageEvent("message", { data: new Float32Array(960) });
+    monitor.workletNodes[0].port.onmessage!(packet);
+    virtual.workletNodes[0].port.onmessage!(packet);
+    expect(sendLinuxMix.mock.calls.map(call => call[0])).toEqual(["headphones", "route"]);
+    expect(getUserMedia).toHaveBeenCalledWith({ audio: expect.objectContaining({ deviceId: { exact: "usb" } }) });
+    expect(mic.track.stop).toHaveBeenCalledOnce();
+    expect(engine.getDeviceStatus().microphone.cableLoopback).toBe(true);
+    virtual.workletNodes[0].onprocessorerror!();
+    expect(engine.getDeviceStatus().virtualOutput?.state).toBe("unavailable");
+    monitor.workletNodes[0].onprocessorerror!();
+    expect(engine.getDeviceStatus().monitor.state).toBe("unavailable");
+    await engine.configure({ ...config, linux: { ...linux, token: undefined } }, "");
+    expect(engine.getDeviceStatus().virtualOutput).toBeNull();
+    expect(getUserMedia).toHaveBeenCalledOnce();
+    await engine.dispose();
+  });
+
+  it("recovers a failed Linux monitor without redirecting audio or exhausting worklet credits", async () => {
+    const selectLinuxMonitor = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue("phones");
+    const sendLinuxMix = vi.fn().mockRejectedValueOnce(new Error("disconnected")).mockResolvedValue(undefined);
+    vi.stubGlobal("window", { sounddeck: { selectLinuxMonitor, sendLinuxMix } });
+    vi.stubGlobal("AudioWorkletNode", FakeAudioWorkletNode);
+    const config = { ...playbackSettings, linux: { input: "", output: "usb", outputLabel: "Headphones" } };
+    const engine = new AudioEngine(config, vi.fn());
+    const [monitor] = FakeAudioContext.instances;
+    await engine.configure(config, "");
+    expect(engine.getDeviceStatus().monitor.state).toBe("unavailable");
+    await engine.retryPreferredDevices();
+    expect(engine.getDeviceStatus().monitor.state).toBe("selected");
+    expect(monitor.setSinkId).not.toHaveBeenCalled();
+    const { port } = monitor.workletNodes[0];
+    port.onmessage!(new MessageEvent("message", { data: new Float32Array(960) }));
+    await waitForMockCalls(port.postMessage, 1);
+    port.onmessage!(new MessageEvent("message", { data: new Float32Array(960) }));
+    await waitForMockCalls(port.postMessage, 2);
+    expect(sendLinuxMix).toHaveBeenCalledTimes(2);
+    expect(port.postMessage).toHaveBeenCalledTimes(2);
+    await engine.dispose();
+  });
+
   it("opens passthrough for an active cable recorder and releases it when the recorder stops", async () => {
     const first = fakeStream();
     const fallback = fakeStream();

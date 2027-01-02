@@ -78,6 +78,10 @@ async function readMedia(mediaPath, speculative = false) {
 }
 
 contextBridge.exposeInMainWorld("sounddeck", {
+  syncLinuxAudio: (action) => audioRequest("audio:linux", action),
+  onLinuxAudioChange: (callback) => audioSubscription("audio:linuxChanged", callback),
+  selectLinuxMonitor: (label) => audioRequest("audio:linuxMonitor", label),
+  sendLinuxMix: (token, samples) => audioRequest("audio:linuxMix", token, samples),
   getWindowsAudio: () => audioRequest("audio:windowsState"),
   changeWindowsAudio: (action, id = "") => audioRequest("audio:windowsSetup", action, id),
   directReport: (id, send = false) => audioRequest("audio:directReport", id, send),

@@ -54,7 +54,7 @@ import { createControlCancellation } from "./lib/controlCancellation";
 import { createBoardTriggers, SoundTriggers } from "./lib/soundTriggers";
 import type { ControlPlaybackResult, ControlPlaybackVoice, ControlSettingsPatch, ControlStatus } from "./lib/controlProtocol";
 import type { AudioDeviceStatus, MicrophoneProcessingStatus, ProcessedMicLease } from "./lib/audioEngine";
-import { enumerateAudioDevices, findVirtualAudioCandidates, getDefaultDeviceLabel, isSelectableMediaDevice, normalizeMonitorDeviceId, normalizeSelectableDeviceId, vbCableCaptureName } from "./lib/devices";
+import { enumerateAudioDevices, findVirtualAudioCandidates, isSoundDeckInput, linuxDevice, linuxVirtualOutput, getDefaultDeviceLabel, isSelectableMediaDevice, normalizeMonitorDeviceId, normalizeSelectableDeviceId, vbCableCaptureName } from "./lib/devices";
 import type { VirtualAudioCandidate } from "./lib/devices";
 import { acceleratorLooksReserved, applySoundDefault, formatBytes, formatDuration, getDefaultSoundEffects, makeBoard, nextBoard, normalizeLibrary, normalizeSoundEffects, now, soundEffectsAreActive, soundEffectsAreDefault, soundFromImport } from "./lib/model";
 import { hotkeyFallsBackToTap, claimCaptureSlot, eventToToken, formatAccelerator, MODIFIER_TOKENS, getHotkeyBindings, orderTokens, GKEY_PATTERN, sameHotkeyBindings, shouldRetryHotkeys } from "./lib/hotkeys";
@@ -76,7 +76,7 @@ import { SoundPlaybackFields, VolumeControl } from "./soundPlaybackFields";
 import { SettingsCard, SettingsNotice, SettingsRow, SettingsRowList, Switch } from "./settingsControls";
 import { DirectMicPicker, WindowsAudioSettings, EchoReference, openMicSettings, type WindowsRoute } from "./windowsAudioSettings";
 import { applyWindowsAudioState, conflictingCableOutput, createWindowsCableMatcher, isCableCapture, isDirectMic, managedBackendForPlatform, microphoneEndpointId, windowsCableCandidate, windowsCableStatus, type CableOutputConflict, type WindowsAudioScan } from "./lib/windowsAudio";
-import type { WindowsAudioState, WindowsAudioAction, DirectMicStatus } from "./types";
+import type { LinuxAudioAction, LinuxAudioState, WindowsAudioState, WindowsAudioAction, DirectMicStatus } from "./types";
 import "./fonts";
 import "./styles.css";
 
@@ -167,6 +167,9 @@ function App() {
   const updateCheckTokenRef = useRef(0);
   const [appVersion, setAppVersion] = useState("");
   const platform = window.sounddeck.getPlatformSync();
+  const [linuxAudio, setLinuxAudio] = useState<LinuxAudioState>();
+  const linuxAudioRef = useRef<LinuxAudioState | undefined>(undefined);
+  const [linuxBusy, setLinuxBusy] = useState(false);
   const [windowsAudio, setWindowsAudio] = useState<WindowsAudioScan | null>(null);
   const matchWindowsCable = useMemo(createWindowsCableMatcher, []);
   const [audioSetup, setAudioSetup] = useState<WindowsAudioAction | null>(null);
@@ -317,6 +320,23 @@ function App() {
     return window.sounddeck.onCorsairStatus(setCorsairState);
   }, []);
 
+  async function scanLinuxAudio(action: LinuxAudioAction) {
+    const state = await window.sounddeck.syncLinuxAudio(action).catch((): LinuxAudioState => ({
+      message: "Can't check Linux audio. Restart SoundDeck and try again."
+    }));
+    const list = await enumerateAudioDevices(false) ?? [];
+    const id = state.token ? linuxVirtualOutput(list)?.outputDeviceId ?? "" : "";
+    return { state, list, id };
+  }
+
+  function applyLinuxScan(scan: Awaited<ReturnType<typeof scanLinuxAudio>>) {
+    linuxAudioRef.current = scan.state;
+    setLinuxAudio(scan.state);
+    scannedDevicesRef.current.list = scan.list;
+    setDevices(scan.list);
+    configuredSettingsRef.current = null;
+  }
+
   useEffect(() => {
     let active = true;
     void Promise.all([
@@ -348,10 +368,18 @@ function App() {
         library.settings.virtualBackend = managedBackendForPlatform(platform);
         library.settings.directMicEndpointId = "";
       }
+      const linux = platform === "linux" && library.settings.virtualOutputMode === "managed";
+      if (linux) {
+        // A saved browser output may have disappeared or been reassigned.
+        const scan = await scanLinuxAudio("check");
+        if (!active) return;
+        applyLinuxScan(scan);
+        library.settings.virtualOutputDeviceId = scan.id;
+      }
       libraryRef.current = library;
       persistence.initialize(loaded);
       setLibrary(library);
-      if (!backup) {
+      if (!backup && !linux) {
         const scan = audioScan.current;
         const list = await enumerateAudioDevices(isDirectMic(library.settings));
         if (active && scan === audioScan.current && list) {
@@ -391,20 +419,22 @@ function App() {
   const { virtualOutputMode, virtualOutputDeviceId, virtualBackend } = library?.settings || {};
   const managedBackup = platform === "win32" && virtualOutputMode === "managed" && virtualBackend === "windows-vbcable";
   const recommendedVirtualAudio = useMemo(() => {
+    if (platform === "linux") return linuxAudio?.token ? linuxVirtualOutput(devices) : null;
     if (managedBackup && windowsAudio) return windowsCableCandidate(devices, windowsAudio);
     return findVirtualAudioCandidates(devices, platform).find(candidate => candidate.recommended) ?? null;
-  }, [devices, platform, managedBackup, windowsAudio]);
+  }, [devices, platform, managedBackup, windowsAudio, linuxAudio]);
   const direct = isDirectMic(library?.settings);
   const virtualSinkDeviceId = direct ? "" : library?.settings.virtualOutputDeviceId || "";
   // The virtual cable is never a valid headphones choice: it would feed the soundboard into the virtual mic twice.
   const outputDevices = devices.filter((device) =>
     device.kind === "audiooutput" &&
     isSelectableMediaDevice(device) &&
+    (!linuxAudio || !isSoundDeckInput(device.label)) &&
     device.deviceId !== virtualSinkDeviceId && (!direct || !vbCableCaptureName(device.label))
   );
   const inputDevices = devices.filter((device) => device.kind === "audioinput" && isSelectableMediaDevice(device));
-  const defaultInputLabel = getDefaultDeviceLabel(devices, "audioinput");
-  const defaultOutputLabel = getDefaultDeviceLabel(devices, "audiooutput");
+  const defaultInputLabel = linuxAudio ? linuxAudio.defaultInput || "" : getDefaultDeviceLabel(devices, "audioinput");
+  const defaultOutputLabel = linuxAudio ? linuxAudio.defaultOutput || "" : getDefaultDeviceLabel(devices, "audiooutput");
   const virtualOutputLabel = devices.find((device) => device.kind === "audiooutput" && device.deviceId === virtualSinkDeviceId)?.label || "";
   const cableStatus = managedBackup && windowsAudio && library
     ? windowsCableStatus(windowsAudio, recommendedVirtualAudio, devices, library.settings, deviceStatus, reconnectCall)
@@ -471,8 +501,17 @@ function App() {
     if (previous?.settings === settings && previous.conflict?.deviceId === conflict?.deviceId &&
         previous.conflict?.isDefault === conflict?.isDefault) return;
     configuredSettingsRef.current = { settings, conflict };
+    const linux = linuxAudioRef.current;
+    const monitorOutput = linux ? linuxDevice(list, "audiooutput", settings.monitorDeviceId, linux.defaultOutput) : "";
     const engineSettings = {
       ...settings,
+      linux: linux && {
+        token: linux.token,
+        defaultInput: linux.defaultInput,
+        output: monitorOutput,
+        outputLabel: monitorOutput ? list.find(d => d.kind === "audiooutput" && d.deviceId === monitorOutput)?.label : undefined,
+        input: linuxDevice(list, "audioinput", settings.microphoneDeviceId, linux.defaultInput)
+      },
       cableConflict: conflict,
       echoCancellationEnabled: settings.echoCancellationEnabled && !conflict?.isDefault,
       monitorDeviceId: normalizeMonitorDeviceId(settings.monitorDeviceId, settings.virtualOutputDeviceId)
@@ -533,7 +572,7 @@ function App() {
       setMessage("Microphone access denied. Check Devices for help.");
     } else if (
       microphoneDeviceStatus.state === "unavailable" &&
-      !microphoneDeviceStatus.cableLoopback &&
+      !linuxAudioRef.current && !microphoneDeviceStatus.cableLoopback &&
       (previous.state !== "unavailable" || previous.requestedDeviceId !== microphoneDeviceStatus.requestedDeviceId)
     ) {
       setMessage("Can't open the microphone. Check Devices.");
@@ -565,7 +604,7 @@ function App() {
     ) {
       setMessage(`Switched back to ${preferredMonitorLabel}.`);
     } else if (
-      monitorDeviceStatus.state === "unavailable" && !monitorDeviceStatus.cableConflict &&
+      monitorDeviceStatus.state === "unavailable" && !linuxAudioRef.current && !monitorDeviceStatus.cableConflict &&
       (previous.state !== "unavailable" || previous.requestedDeviceId !== monitorDeviceStatus.requestedDeviceId)
     ) {
       setMessage("Can't switch outputs. Check Devices.");
@@ -575,13 +614,13 @@ function App() {
   }, [activeMonitorLabel, monitorDeviceStatus, preferredMonitorLabel]);
 
   useEffect(() => {
-    if (direct || managedBackup || !hasLibrary || virtualOutputMode !== "managed" || !recommendedVirtualAudio) return;
+    if (platform === "linux" || direct || managedBackup || !hasLibrary || virtualOutputMode !== "managed" || !recommendedVirtualAudio) return;
     if (virtualOutputDeviceId === recommendedVirtualAudio.outputDeviceId && virtualBackend === recommendedVirtualAudio.backend) return;
     changeSettings({
       virtualOutputDeviceId: recommendedVirtualAudio.outputDeviceId,
       virtualBackend: recommendedVirtualAudio.backend as VirtualBackend
     });
-  }, [direct, hasLibrary, managedBackup, virtualOutputMode, virtualOutputDeviceId, virtualBackend, recommendedVirtualAudio]);
+  }, [platform, direct, hasLibrary, managedBackup, virtualOutputMode, virtualOutputDeviceId, virtualBackend, recommendedVirtualAudio]);
 
   useEffect(() => {
     if (!hasLibrary || platform === "unknown" || platform === "win32" || recommendedVirtualAudio) return;
@@ -619,9 +658,18 @@ function App() {
   const selectedSound = useMemo(() => activeBoard?.sounds.find((sound) => sound.id === selectedSoundId) || null, [activeBoard, selectedSoundId]);
   const editingClipSound = useMemo(() => activeBoard?.sounds.find((sound) => sound.id === editingClipId) || null, [activeBoard, editingClipId]);
 
-  const refreshDevicesAndRetryPreferredDevices = useCallback(async (manual = false) => {
+  const refreshDevicesAndRetryPreferredDevices = useCallback(async (manual = false, action: LinuxAudioAction = "check") => {
     if (audioSetupPending.current || !libraryRef.current) return;
     const scan = ++audioScan.current;
+    if (linuxAudioRef.current) {
+      const result = await scanLinuxAudio(action);
+      if (scan !== audioScan.current) return;
+      applyLinuxScan(result);
+      const settings = libraryRef.current.settings;
+      if (settings.virtualOutputDeviceId !== result.id) changeSettings({ virtualOutputDeviceId: result.id });
+      else await configureAudio(settings);
+      return;
+    }
     const win = platform === "win32";
     const audio = win ? await window.sounddeck.getWindowsAudio().catch(() => null) : null;
     if (scan !== audioScan.current) return;
@@ -654,6 +702,44 @@ function App() {
       await work;
     }
   }, [platform]);
+
+  async function changeLinuxAudio(action: LinuxAudioAction) {
+    if (linuxBusy) return;
+    setLinuxBusy(true);
+    try {
+      await trackAudioConfiguration(audioConfigurationRef, refreshDevicesAndRetryPreferredDevices(true, action));
+    } finally {
+      setLinuxBusy(false);
+    }
+  }
+
+  const pendingLinuxChange = useRef(false);
+  const refreshLinux = useCallback(() => {
+    if (!linuxAudioRef.current) {
+      pendingLinuxChange.current = true;
+      return;
+    }
+    void trackAudioConfiguration(audioConfigurationRef, refreshDevicesAndRetryPreferredDevices()).catch(() => {});
+  }, [refreshDevicesAndRetryPreferredDevices]);
+
+  useEffect(() => {
+    if (platform === "linux") return window.sounddeck.onLinuxAudioChange(refreshLinux);
+  }, [platform, refreshLinux]);
+
+  useEffect(() => {
+    if (!linuxAudio || linuxBusy) return;
+    if (pendingLinuxChange.current) {
+      pendingLinuxChange.current = false;
+      refreshLinux();
+      return;
+    }
+    // Device changes can be missed while the audio service itself is down.
+    if ((!linuxAudio.disabled && (!recommendedVirtualAudio || deviceStatus.virtualOutput?.state === "unavailable")) ||
+        (linuxAudio.message && !linuxAudio.defaultOutput)) {
+      const timer = setTimeout(refreshLinux, 5000);
+      return () => clearTimeout(timer);
+    }
+  }, [linuxAudio, linuxBusy, recommendedVirtualAudio, deviceStatus.virtualOutput?.state, refreshLinux]);
 
   // A failed Windows probe can clear the sink ID during the same outage.
   // Keep the retry schedule until the route recovers or setup takes over.
@@ -1660,6 +1746,7 @@ function App() {
         {view === "devices" && (
           <DevicePanel
             windowsRoute={windowsRoute}
+            linux={linuxAudio && { ...linuxAudio, busy: linuxBusy, change: changeLinuxAudio }}
             library={library}
             engine={engineRef.current}
             inputDevices={inputDevices}
@@ -4215,8 +4302,9 @@ function DeviceVolume({ source, destination, ...control }: Omit<React.ComponentP
   );
 }
 
-function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevices, defaultInputLabel, defaultOutputLabel, virtualOutputLabel, waitingForRecorder, platform, candidate, processingStatus, deviceStatus, preferredMicrophoneLabel, activeMicrophoneLabel, preferredMonitorLabel, activeMonitorLabel, onRefresh, onChange }: {
+function DevicePanel({ windowsRoute, linux, library, engine, inputDevices, outputDevices, defaultInputLabel, defaultOutputLabel, virtualOutputLabel, waitingForRecorder, platform, candidate, processingStatus, deviceStatus, preferredMicrophoneLabel, activeMicrophoneLabel, preferredMonitorLabel, activeMonitorLabel, onRefresh, onChange }: {
   windowsRoute: WindowsRoute | null;
+  linux?: LinuxAudioState & { busy: boolean; change: (action: LinuxAudioAction) => void };
   library: SoundLibrary;
   engine: AudioEngine | null;
   inputDevices: MediaDeviceInfo[];
@@ -4243,8 +4331,9 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
   const volumeDestination = manual ? "on saved output" : "in apps";
   const cableStatus = windowsRoute?.cableStatus;
   const pairedOutput = cableStatus && (vbCableCaptureName(virtualOutputLabel) ?? "CABLE Output");
-  const defaultIsCable = Boolean(pairedOutput && isCableCapture(defaultInputLabel, pairedOutput));
-  const cableLoopback = cableStatus?.state === "loopback" || deviceStatus.microphone.cableLoopback;
+  const defaultIsCable = linux ? isSoundDeckInput(defaultInputLabel) : Boolean(pairedOutput && isCableCapture(defaultInputLabel, pairedOutput));
+  const cableLoopback = cableStatus?.state === "loopback" || deviceStatus.microphone.cableLoopback ||
+    (linux && (settings.microphoneDeviceId ? inputDevices.some(d => d.deviceId === settings.microphoneDeviceId && isSoundDeckInput(d.label)) : defaultIsCable));
   const localInput = direct && !settings.directMicEndpointId;
   const microphoneLabel = localInput ? "Mic for recording and monitoring" : "Microphone input";
   const microphoneDenied = platform === "linux" && deviceStatus.microphone.permissionDenied;
@@ -4265,7 +4354,9 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
   const route = virtualRouteCopy(platform);
   const pairedInputVisible = inputDevices.some((device) => route.inputPattern.test(device.label));
   const outputSelected = candidate && settings.virtualOutputDeviceId === candidate.outputDeviceId;
-  const routeReady = cableStatus ? cableStatus.state === "ready" : outputSelected && pairedInputVisible;
+  const routeReady = cableStatus ? cableStatus.state === "ready" : outputSelected && pairedInputVisible &&
+    (!linux || (deviceStatus.virtualOutput?.deviceId === settings.virtualOutputDeviceId && deviceStatus.virtualOutput.state === "selected"));
+  const linuxDefaultWarning = linux && isSoundDeckInput(defaultOutputLabel);
   const routeStatus = cableStatus ? cableStatus.message : routeReady && candidate
     ? <>Choose <b>{candidate.expectedInputLabel}</b> as the microphone in your other apps.</>
     : outputSelected
@@ -4297,7 +4388,24 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
     <div className="settingsPanel">
       <SettingsCard title={direct ? "Direct microphone" : manual ? "Manual output" : "Virtual mic"}>
         {direct ? <DirectMicPicker route={direct} refresh={refreshButton} settings={settings} /> :
-          manual ? <SettingsNotice tone={virtualOutputLabel ? "ready" : "warning"}
+          linux ? <SettingsNotice
+            tone={linux.busy || (linux.disabled && !linux.message) ? "neutral" : routeReady && !linuxDefaultWarning ? "ready" : "warning"}
+            icon={(routeReady && !linuxDefaultWarning) || linux.disabled ? <Radio size={16} /> : <AlertCircle size={16} />}
+            title={linux.busy ? "Checking audio…" : linux.disabled ? "Virtual mic off" :
+              linuxDefaultWarning && routeReady ? "Other apps can be heard through SoundDeck Mic" :
+              routeReady ? "SoundDeck Mic is ready" : "SoundDeck Mic unavailable"}
+            action={<>
+              {!linux.disabled && <button className="settingsButton" disabled={linux.busy} onClick={() => linux.change("repair")}><RefreshCw size={14} /> Repair</button>}
+              {linux.disabled && linux.message && <button className="settingsButton" disabled={linux.busy} onClick={() => linux.change("disable")}>Retry removal</button>}
+              <button className="settingsButton" disabled={linux.busy} onClick={() => linux.change(linux.disabled ? "enable" : "disable")}>
+                {linux.disabled ? "Enable" : "Disable and remove"}
+              </button>
+            </>}>
+            {linux.message || (linux.disabled ? "Your send settings are saved. Enabling restores them." :
+              linuxDefaultWarning && routeReady ? "Choose speakers or headphones instead of SoundDeck Sink in system settings." : routeReady
+              ? <>In Discord, choose <b>SoundDeck Mic</b> under Voice &amp; Video → Input Device. Turn on the sends you want below.</>
+              : "Can't open SoundDeck Sink or find SoundDeck Mic. Check microphone access and repair.")}
+          </SettingsNotice> : manual ? <SettingsNotice tone={virtualOutputLabel ? "ready" : "warning"}
             icon={<Radio size={16} />} action={refreshButton}>
             {virtualOutputLabel ? <>Using <b>{virtualOutputLabel}</b></> : "The saved output is unavailable."}
           </SettingsNotice> : <SettingsNotice
@@ -4323,19 +4431,19 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
           description={direct
             ? settings.soundboardToVirtualMic && !settings.micPassthrough && "Keep your mic unmuted in Windows so apps can hear the soundboard."
             : waitingForRecorder && "No app is listening to the virtual mic."}
-          checked={settings.micPassthrough} onChange={(micPassthrough) => onChange({ micPassthrough })} />
+          disabled={linux?.disabled} checked={settings.micPassthrough} onChange={(micPassthrough) => onChange({ micPassthrough })} />
         {platform === "win32" && (
           <DeviceSwitch icon={<Mic size={16} />} label="Keep microphone on between calls"
             description={direct ? "This can prevent Windows from sleeping." : "Try this if an app can't hear you. It can prevent Windows from sleeping."}
             checked={settings.micPassthroughAlwaysOn} disabled={!settings.micPassthrough} onChange={(micPassthroughAlwaysOn) => onChange({ micPassthroughAlwaysOn })} />
         )}
         <DeviceVolume source="Mic" destination={volumeDestination} value={settings.micVirtualVolume} muted={settings.micVirtualMuted}
-          onToggleMute={() => onChange({ micVirtualMuted: !settings.micVirtualMuted })} disabled={!settings.micPassthrough}
+          onToggleMute={() => onChange({ micVirtualMuted: !settings.micVirtualMuted })} disabled={linux?.disabled || !settings.micPassthrough}
           onChange={(micVirtualVolume) => onChange({ micVirtualVolume, micVirtualMuted: false }, "continuous")} />
         <DeviceSwitch icon={<AudioLines size={16} />} label={`Send soundboard to ${sendTo}`}
-          checked={settings.soundboardToVirtualMic} onChange={(soundboardToVirtualMic) => onChange({ soundboardToVirtualMic })} />
+          disabled={linux?.disabled} checked={settings.soundboardToVirtualMic} onChange={(soundboardToVirtualMic) => onChange({ soundboardToVirtualMic })} />
         <DeviceVolume source="Soundboard" destination={volumeDestination} value={settings.soundboardVirtualVolume} muted={settings.soundboardVirtualMuted}
-          onToggleMute={() => onChange({ soundboardVirtualMuted: !settings.soundboardVirtualMuted })} disabled={!settings.soundboardToVirtualMic}
+          onToggleMute={() => onChange({ soundboardVirtualMuted: !settings.soundboardVirtualMuted })} disabled={linux?.disabled || !settings.soundboardToVirtualMic}
           onChange={(soundboardVirtualVolume) => onChange({ soundboardVirtualVolume, soundboardVirtualMuted: false }, "continuous")} />
       </SettingsCard>
 
@@ -4351,13 +4459,13 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
             {inputDevices.map((device) => {
               const label = device.label || `Input ${device.deviceId.slice(0, 6)}`;
               return <option key={device.deviceId} value={device.deviceId} data-device-label={label}
-                disabled={Boolean(pairedOutput && isCableCapture(label, pairedOutput))}>{label}</option>;
+                disabled={linux ? isSoundDeckInput(label) : Boolean(pairedOutput && isCableCapture(label, pairedOutput))}>{label}</option>;
             })}
           </select>
         </SettingsRow>}
         {cableLoopback && (
           <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="Choose a different microphone" action={refreshButton}>
-            VB-CABLE is SoundDeck’s output. Select your actual microphone above so people can hear your voice.
+            {linux ? "SoundDeck Mic" : "VB-CABLE"} is SoundDeck’s output. Select your actual microphone above so people can hear your voice.
           </SettingsNotice>
         )}
         {!cableLoopback && (!direct || localInput) && deviceStatus.microphone.state === "fallback" && (
@@ -4373,7 +4481,9 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
         {!microphoneDenied && !cableLoopback && (!direct || localInput) && deviceStatus.microphone.state === "unavailable" && (
           <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="No microphone available" action={refreshButton}>
             {deviceStatus.microphone.requestedDeviceId
-              ? `Can't open ${preferredMicrophoneLabel} or the system default. Check your mic, then refresh.`
+              ? linux
+                ? `Can't open ${preferredMicrophoneLabel}. Select a connected microphone, then refresh.`
+                : `Can't open ${preferredMicrophoneLabel} or the system default. Check your mic, then refresh.`
               : "Can't open the default microphone. Check your mic, then refresh."}
           </SettingsNotice>
         )}
@@ -4386,13 +4496,15 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
         <SettingsRow
           icon={<Headphones size={16} />}
           title="Headphone output"
-          description={deviceStatus.monitor.cableConflict
+          description={linux && isSoundDeckInput(defaultOutputLabel) && !settings.monitorDeviceId
+            ? <span className="deviceWarning">SoundDeck Sink is your default output. Choose headphones to avoid feedback.</span>
+            : deviceStatus.monitor.cableConflict
             ? <span className="deviceWarning">VB-CABLE is in use. Choose speakers or headphones for playback.</span>
             : defaultOutputIsVirtual && (!settings.monitorDeviceId || deviceStatus.monitor.state === "fallback") &&
               <span className="deviceWarning">Your default output is the virtual cable. Select headphones to avoid feedback.</span>}
         >
           <select className="settingsSelect" aria-label="Headphone output" value={settings.monitorDeviceId} onChange={handleMonitorChange}>
-            <option value="" data-device-label="">{defaultOutputOption}</option>
+            <option value="" data-device-label="" disabled={Boolean(linux && isSoundDeckInput(defaultOutputLabel))}>{defaultOutputOption}</option>
             {missingPreferredMonitor && (
               <option value={settings.monitorDeviceId} data-device-label={settings.monitorDeviceLabel || "Selected headphones"}>
                 {settings.monitorDeviceLabel || "Selected headphones"} (not connected)
@@ -4411,7 +4523,7 @@ function DevicePanel({ windowsRoute, library, engine, inputDevices, outputDevice
         )}
         {deviceStatus.monitor.state === "unavailable" && !deviceStatus.monitor.cableConflict && (
           <SettingsNotice tone="warning" icon={<AlertCircle size={16} />} title="No output available" action={refreshButton}>
-            {deviceStatus.monitor.requestedDeviceId
+            {linux ? "Choose connected headphones or speakers for monitoring." : deviceStatus.monitor.requestedDeviceId
               ? `Can't use ${preferredMonitorLabel} or the system default. Check your output, then refresh.`
               : "Can't use the default output. Check your device, then refresh."}
           </SettingsNotice>

@@ -179,3 +179,24 @@ export function makeMicrophoneConstraints(
     autoGainControl: false
   };
 }
+
+export function isSoundDeckInput(label: string) {
+  return /^(?:default\s*[-:]\s*)?(?:sounddeck mic|(?:monitor of )?sounddeck sink|sounddeck_sink\.monitor|sounddeck_mic)$/i.test(label.trim());
+}
+
+export function linuxVirtualOutput(devices: MediaDeviceInfo[]) {
+  const outputs = findVirtualAudioCandidates(devices, "linux");
+  const inputs = devices.filter(d => d.kind === "audioinput" && normalizeSelectableDeviceId(d.deviceId) && d.label === "SoundDeck Mic");
+  return outputs.length === 1 && inputs.length === 1 && outputs[0].outputLabel === "SoundDeck Sink" && outputs[0].outputDeviceId
+    ? outputs[0] : null;
+}
+
+// Chromium on Linux calls both role devices just "Default". Pin the real
+// endpoint so switching the system default can't silently create a loop.
+export function linuxDevice(devices: MediaDeviceInfo[], kind: MediaDeviceKind, saved: string, defaultLabel?: string) {
+  const matches = devices.filter(d => d.kind === kind && normalizeSelectableDeviceId(d.deviceId) &&
+    (saved ? d.deviceId === saved : d.label === defaultLabel));
+  if (matches.length !== 1 || !matches[0].label) return "";
+  const device = matches[0];
+  return isSoundDeckInput(device.label) ? "" : device.deviceId;
+}

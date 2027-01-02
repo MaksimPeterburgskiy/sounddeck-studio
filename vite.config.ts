@@ -36,6 +36,7 @@ export default defineConfig({
         "electron/directReportFormat.cjs",
         "electron/directReports.cjs",
         "electron/windowsAudio.cjs",
+        "electron/linuxAudio.cjs",
         "electron/ffmpegArgs.cjs",
         "electron/startupSettings.cjs",
         "electron/hotkeys.cjs",
