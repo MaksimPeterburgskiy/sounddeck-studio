@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 
 NAME = "sounddeck-studio"
 BASE = "@VERSION@-@RELEASE@"
@@ -55,10 +56,17 @@ def start():
     # A POSIX record lock belongs to this PID. Unlike flock, a surviving
     # FFmpeg or yt-dlp child cannot keep it locked after an app crash.
     lock = os.open(root / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        launch(SYSTEM)  # Only notify the running instance.
+    # Electron's relauncher can wake before the kernel finishes releasing
+    # the old process's locks. Allow a short overlap only for a staged update.
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if not (root / "pending").exists() or time.monotonic() >= deadline:
+                launch(SYSTEM)  # Only notify the running instance.
+            time.sleep(0.02)
     os.set_inheritable(gate, True)
     os.set_inheritable(lock, True)
     os.environ[HANDOFF] = json.dumps(dict(root=str(root), base=BASE, gate=gate, lock=lock))
