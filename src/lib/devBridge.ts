@@ -183,6 +183,9 @@ export function installDevBridge() {
     onHotkeyRelease() {
       return () => undefined;
     },
+    onHotkeyResults() {
+      return () => undefined;
+    },
     onHotkeyTrigger() {
       return () => undefined;
     },
@@ -223,7 +226,7 @@ export function installDevBridge() {
     onCorsairStatus() {
       return () => undefined;
     },
-    onCorsairKey() {
+    onCapturedHotkey() {
       return () => undefined;
     },
     async checkForUpdates() {

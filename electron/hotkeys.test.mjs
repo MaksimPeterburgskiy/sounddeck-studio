@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import hotkeysModule from "./hotkeys.cjs";
+import { createRequire } from "node:module";
 
-const { createHotkeyEngine } = hotkeysModule;
+// Load the same CommonJS source as Electron so V8 reports the correct ranges.
+const { createHotkeyEngine } = createRequire(import.meta.url)("./hotkeys.cjs");
 
 // Fake UiohookKey map: every name buildKeycodeMap looks up, with distinct codes.
 const keyNames = [];

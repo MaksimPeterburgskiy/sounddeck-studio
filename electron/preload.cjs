@@ -121,7 +121,8 @@ contextBridge.exposeInMainWorld("sounddeck", {
   deleteMedia: (mediaPath) => ipcRenderer.invoke("media:delete", mediaPath),
   cropMedia: (payload) => ipcRenderer.invoke("media:crop", payload),
   saveRecording: (payload) => ipcRenderer.invoke("media:saveRecording", payload),
-  registerHotkeys: (bindings) => ipcRenderer.invoke("hotkeys:register", bindings),
+  onHotkeyResults: (callback) => audioSubscription("hotkeys:results", callback),
+  registerHotkeys: (bindings, restart) => ipcRenderer.invoke("hotkeys:register", bindings, restart),
   setHotkeyCapture: (active) => controlReadyToken.then((token) => ipcRenderer.invoke("hotkeys:capture", active, token)),
   openExternal: (url) => ipcRenderer.invoke("app:openExternal", url),
   getVersion: () => ipcRenderer.invoke("app:getVersion"),
@@ -229,9 +230,5 @@ contextBridge.exposeInMainWorld("sounddeck", {
     ipcRenderer.on("update-status", listener);
     return () => ipcRenderer.removeListener("update-status", listener);
   },
-  onCorsairKey: (callback) => {
-    const listener = (_event, key) => callback(key);
-    ipcRenderer.on("corsair-gkey", listener);
-    return () => ipcRenderer.removeListener("corsair-gkey", listener);
-  }
+  onCapturedHotkey: (callback) => audioSubscription("hotkey-captured", callback)
 });

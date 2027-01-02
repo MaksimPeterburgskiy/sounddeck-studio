@@ -8,7 +8,7 @@ import type { AppCapabilities, HotkeyBinding, HotkeyResult, SoundLibrary } from 
 
 export const MODIFIER_TOKENS = ["Ctrl", "Alt", "Shift", "Meta"];
 
-const GKEY_PATTERN = /^G([1-9]|1[0-9]|20)$/i;
+export const GKEY_PATTERN = /^G([1-9]|1[0-9]|20)$/i;
 
 const codeTokens: Record<string, string> = {
   ControlLeft: "Ctrl",
@@ -130,7 +130,7 @@ export function normalizeAccelerator(value: string): string {
   return orderTokens(tokens).join("+");
 }
 
-export function getHotkeyBindings({ settings, boards, activeBoardId }: SoundLibrary): HotkeyBinding[] {
+export function getHotkeyBindings({ settings, boards, activeBoardId }: SoundLibrary, desktopPortal = false): HotkeyBinding[] {
   const bindings: HotkeyBinding[] = [];
   if (settings.toggleHotkeysHotkey) bindings.push({ type: "toggle-hotkeys", accelerator: normalizeAccelerator(settings.toggleHotkeysHotkey) });
   // The toggle stays registered so it can turn hotkeys back on.
@@ -144,6 +144,20 @@ export function getHotkeyBindings({ settings, boards, activeBoardId }: SoundLibr
   for (const sound of active?.sounds || []) {
     if (sound.hotkey) bindings.push({ type: "sound", boardId: active.id, soundId: sound.id, accelerator: normalizeAccelerator(sound.hotkey) });
   }
+  // KDE removes saved assignments omitted from a new BindShortcuts request.
+  // Reserve each key once, while keeping the active board first for dispatch.
+  if (desktopPortal) {
+    const seen = new Set(bindings.map((item) => item.accelerator));
+    for (const board of boards) {
+      if (board === active) continue;
+      for (const sound of board.sounds) {
+        const accelerator = normalizeAccelerator(sound.hotkey);
+        if (!accelerator || seen.has(accelerator) || GKEY_PATTERN.test(accelerator)) continue;
+        seen.add(accelerator);
+        bindings.push({ type: "sound", boardId: board.id, soundId: sound.id, accelerator, inactive: true });
+      }
+    }
+  }
   return bindings;
 }
 
@@ -151,7 +165,7 @@ export function getHotkeyBindings({ settings, boards, activeBoardId }: SoundLibr
 export function sameHotkeyBindings(a: HotkeyBinding[], b: HotkeyBinding[]) {
   return a.length === b.length && a.every((binding, i) =>
     binding.type === b[i].type && binding.accelerator === b[i].accelerator &&
-    binding.boardId === b[i].boardId && binding.soundId === b[i].soundId
+    binding.inactive === b[i].inactive && binding.boardId === b[i].boardId && binding.soundId === b[i].soundId
   );
 }
 
@@ -173,7 +187,7 @@ export function hotkeyFallsBackToTap(value: string, results: HotkeyResult[], cap
   if (capabilities?.globalShortcutFallbackAvailable && (!capabilities.advancedHookAvailable || capabilities.lastFailureReason)) return true;
   const tokens = accelerator.split("+");
   return results.some((result) => {
-    if (!result.ok) return false;
+    if (!result.ok || result.desktopTrigger || capabilities?.desktopPortal) return false;
     const other = normalizeAccelerator(result.accelerator).split("+");
     return other.length > tokens.length && tokens.every((token) => other.includes(token));
   });
