@@ -23,6 +23,12 @@ Use the applications menu or run `sounddeck-studio`. For Flatpak, see the [branc
 - Minimize to keep playing in the background. **Close quits**. Tray availability depends on the desktop. Native packages can start at sign-in on desktops that honor XDG autostart. Flatpak lacks sign-in registration.
 - Corsair G-keys and the Stream Deck plugin are unavailable on Linux. SteamOS and Bazzite users can try Flatpak in Desktop Mode. Gaming Mode and physical handhelds are unverified.
 
+### Sign-in after removal
+
+Removing a DEB, RPM or Arch package leaves your profile and sign-in preference in place. Desktops that follow the [XDG autostart specification](https://specifications.freedesktop.org/autostart/latest/) skip SoundDeck while `/usr/bin/sounddeck-studio` is missing. Reinstalling restores the previous behavior, including minimized startup.
+
+After upgrading from an older build, launch SoundDeck once in each account to update its old entry. If you already uninstalled, or your desktop ignores `TryExec`, you can remove just `${XDG_CONFIG_HOME:-$HOME/.config}/autostart/com.sounddeck.studio-autostart.desktop`. Turning off **Open at sign-in** before uninstalling also removes that file.
+
 ## Updates and channels
 
 Linux has no in-app updater or automatic channel switch. These downloads don’t add an app repository. Quit SoundDeck, back up your boards, then download, verify and install the new file in the same format. Keep one version per directory.
