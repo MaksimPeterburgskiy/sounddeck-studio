@@ -6,7 +6,8 @@ import tarfile
 
 PREFIX = "usr/lib/sounddeck-studio/"
 EXECUTABLES = {"sounddeck-studio", "chrome_crashpad_handler", "resources/native-tools/yt-dlp"}
-required = EXECUTABLES | {"resources/app.asar"}
+# Earlier packages without this extractor cannot acknowledge a trial.
+required = EXECUTABLES | {"resources/app.asar", "extract-update.py"}
 destination = Path(sys.argv[2])
 destination.mkdir(mode=0o700)
 remaining = 1024**3
@@ -26,12 +27,12 @@ with tarfile.open(sys.argv[1], "r:gz") as archive:
         remaining -= entry.size
         if not entry.isfile() or entry.size < 0 or remaining < 0:
             raise ValueError("Invalid update file")
+        required.discard(name)
         if name in ("chrome-sandbox", "extract-update.py"):
             continue
         with archive.extractfile(entry) as source, target.open("xb") as output:
             shutil.copyfileobj(source, output)
         target.chmod(0o700 if name in EXECUTABLES else 0o600)
-        required.discard(name)
 
 if required:
     raise ValueError("Incomplete update")

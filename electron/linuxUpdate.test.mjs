@@ -68,7 +68,7 @@ describe.runIf(process.platform === "linux")("signed native updates", () => {
     await mkdir(path.join(temp, "usr/bin"));
     await symlink("../lib/sounddeck-studio/sounddeck-studio", path.join(temp, "usr/bin/sounddeck-studio"));
     await mkdir(root);
-    for (const name of ["sounddeck-studio", "chrome-sandbox", "chrome_crashpad_handler", "resources/app.asar", "resources/native-tools/yt-dlp"]) {
+    for (const name of ["sounddeck-studio", "extract-update.py", "chrome-sandbox", "chrome_crashpad_handler", "resources/app.asar", "resources/native-tools/yt-dlp"]) {
       await writeFile(path.join(app, name), "fixture");
       await chmod(path.join(app, name), 0o4777);
     }
@@ -123,6 +123,22 @@ describe.runIf(process.platform === "linux")("signed native updates", () => {
     await expect(readFile(path.join(root, "pending"))).rejects.toThrow(/ENOENT/);
   });
 
+  it("respects Later and keeps a verified update when fetching a replacement fails", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { root, updater, responses, statuses } = await fixture();
+    await updater.setChannel("beta");
+    const pending = await readFile(path.join(root, "pending"), "utf8");
+    await updater.check();
+    expect(statuses.filter(s => s.state === "ready")).toHaveLength(1);
+    responses["releases?per_page=20"] = JSON.stringify([release("0.1.31"), release(version)]);
+    responses["linux-update.json"] = res => res.writeHead(503).end();
+    await updater.check();
+    expect(statuses.at(-1).state).toBe("error");
+    expect(updater.canInstall()).toBe(true);
+    expect(await readFile(path.join(root, "pending"), "utf8")).toBe(pending);
+    await stat(path.join(root, version, "sounddeck-studio"));
+  });
+
   it("cancels a partial transfer and waits for a signed stable instead of requesting missing assets", async () => {
     const { root, updater, statuses, paths, responses } = await fixture();
     const started = Promise.withResolvers();
@@ -149,8 +165,48 @@ describe.runIf(process.platform === "linux")("signed native updates", () => {
       expect(await readdir(root)).toEqual(["failed"]);
     }
     responses[file(version)] = payload;
-    await updater.check(true);
+    // A manual retry can arrive while the periodic check is still in flight.
+    await Promise.all([updater.check(), updater.check(true)]);
     expect(updater.canInstall()).toBe(true);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("tries a pending tree once even if a child outlives the failed app", async () => {
+    temp = await mkdtemp(path.join(tmpdir(), "sounddeck-launch-"));
+    const bin = path.join(temp, "usr/bin/sounddeck-studio");
+    const root = path.join(temp, "sounddeck-studio/updates");
+    const env = { HOME: temp, XDG_DATA_HOME: temp };
+    const launch = () => execFileSync(bin, ["--sounddeck-startup"], { env, encoding: "utf8", timeout: 3000 }).trim();
+    const script = await readFile(new URL("../packaging/linux/sounddeck-studio", import.meta.url), "utf8");
+    await mkdir(path.dirname(bin), { recursive: true });
+    await writeFile(bin, script.replaceAll("@VERSION@", "1.0.0").replaceAll("@RELEASE@", "1"), { mode: 0o700 });
+    const system = path.join(temp, "usr/lib/sounddeck-studio");
+    await mkdir(system, { recursive: true });
+    await writeFile(path.join(system, "sounddeck-studio"), '#!/bin/sh\necho "system $1"', { mode: 0o700 });
+    await mkdir(path.dirname(root), { mode: 0o700 });
+    await mkdir(path.join(root, "1.0.1"), { recursive: true, mode: 0o700 });
+    await writeFile(path.join(root, "1.0.1/sounddeck-studio"), `#!/usr/bin/python3 -I
+import json, os, subprocess
+os.close(json.loads(os.environ["SOUNDDECK_LINUX_UPDATE"])["gate"])
+print(subprocess.Popen(["/bin/sleep", "10"], close_fds=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid)
+`, { mode: 0o700 });
+    const pending = { base: "1.0.0-1", version: "1.0.1", from: "1.0.0", channel: null };
+    for (const change of [{ base: "1.0.0-2" }, { channel: "beta" }]) {
+      await writeFile(path.join(root, "pending"), JSON.stringify({ ...pending, ...change }));
+      expect(launch()).toBe("system --sounddeck-startup");
+      expect(await readdir(root)).not.toContain("pending");
+    }
+    await mkdir(path.join(root, "1.0.2"));
+    await writeFile(path.join(root, "1.0.2/sounddeck-studio"), "#!/bin/sh\necho restored", { mode: 0o700 });
+    await writeFile(path.join(root, "current"), JSON.stringify({ ...pending, version: "1.0.2" }));
+    await writeFile(path.join(root, "pending"), JSON.stringify({ ...pending, from: "1.0.2" }));
+    const child = Number(launch());
+    try {
+      expect(child).toBeGreaterThan(1);
+      expect(await readdir(root)).toContain("failed");
+      expect(launch()).toBe("restored");
+    } finally {
+      if (child > 1) process.kill(child, "SIGTERM");
+    }
   });
 
   it("never extracts links or traverses a parent inside the application tree", async () => {

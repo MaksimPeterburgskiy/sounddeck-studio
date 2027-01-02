@@ -52,9 +52,11 @@ def start():
     # lock stays open across exec until exit, including while a download is ready.
     gate = os.open(data, os.O_DIRECTORY)
     fcntl.flock(gate, fcntl.LOCK_EX)
-    lock = os.open(root, os.O_DIRECTORY)
+    # A POSIX record lock belongs to this PID. Unlike flock, a surviving
+    # FFmpeg or yt-dlp child cannot keep it locked after an app crash.
+    lock = os.open(root / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         launch(SYSTEM)  # Only notify the running instance.
     os.set_inheritable(gate, True)
@@ -76,7 +78,8 @@ def start():
     if candidate and pending.get("channel") == channel and pending.get("from") == (active or "@VERSION@"):
         # A crash before control:ready leaves the rejection and current intact.
         os.replace(root / "pending", root / "failed")
-        os.fsync(lock)
+        directory = os.open(root, os.O_DIRECTORY)
+        os.fsync(directory)
     else:
         (root / "pending").unlink(missing_ok=True)
         candidate = None

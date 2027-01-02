@@ -21,7 +21,7 @@ function takeLaunch() {
   if (!handoff || process.env.FLATPAK_ID || !process.getuid() || !process.geteuid()) return;
   try {
     const { root, base, gate, lock } = JSON.parse(handoff);
-    if (!root.endsWith("/sounddeck-studio/updates") || readlinkSync(`/proc/self/fd/${lock}`) !== root ||
+    if (!root.endsWith("/sounddeck-studio/updates") || readlinkSync(`/proc/self/fd/${lock}`) !== path.join(root, ".lock") ||
         readlinkSync(`/proc/self/fd/${gate}`) !== path.dirname(root) || fstatSync(lock).uid !== process.getuid()) return;
     closeSync(gate); // Electron has now claimed its single-instance lock.
     return { root, base, launcher };
@@ -140,28 +140,33 @@ function createLinuxUpdater({ root, base, current, publicKey, extractor, send })
     }
   }
 
-  async function checkRelease(signal, manual) {
+  async function checkRelease(run) {
+    const { signal } = run.controller;
     const beta = (preference || installedChannel(current)) === "beta";
     const url = `https://api.github.com/repos/${repo}/releases${beta ? "?per_page=20" : "/latest"}`;
     const result = JSON.parse(await bytes(url, signal, 4 * 1024 ** 2));
     const version = selectVersion(beta ? result : [result], current, preference);
     signal.throwIfAborted();
-    if (ready && ready === version) return { state: "ready", version };
-    if (ready) discard();
-    if (!version) return { state: "up-to-date" };
+    if (!version) {
+      if (ready) discard();
+      return { state: "up-to-date" };
+    }
+    // A periodic check must not re-open a dismissed Later prompt.
+    if (ready === version) return;
     const assets = `https://github.com/${repo}/releases/download/v${version}/`;
     const manifest = assets + "linux-update.json";
     const data = await bytes(manifest, signal, 4096);
     const signature = await bytes(manifest + ".sig", signal, 4627);
     const info = verifyManifest(version, data, signature, publicKey);
-    if (!manual && rejected === info.sha256) throw new Error("This Linux update failed to start.");
+    if (!run.manual && rejected === info.sha256) throw new Error("This Linux update failed to start.");
 
     const stage = await fs.mkdtemp(path.join(root, ".stage-"));
     try {
       const archive = path.join(stage, "archive");
       const tree = path.join(stage, "app");
       await download(assets + info.file, info, archive, signal, percent => {
-        if (!signal.aborted) send({ state: "downloading", version, percent });
+        // Keep the existing offer usable until the replacement is committed.
+        if (!signal.aborted && !ready) send({ state: "downloading", version, percent });
       });
       await extract("/usr/bin/python3", ["-I", extractor, archive, tree], { signal });
       signal.throwIfAborted();
@@ -169,7 +174,9 @@ function createLinuxUpdater({ root, base, current, publicKey, extractor, send })
       writeFileSync(marker, JSON.stringify({ base, version, from: current, channel: preference, sha256: info.sha256 }), { mode: 0o600, flush: true });
       renameSync(tree, path.join(root, version));
       renameSync(marker, pending);
+      const previous = ready;
       ready = version;
+      if (previous) retire(previous);
       return { state: "ready", version };
     } finally {
       await fs.rm(stage, { recursive: true, force: true });
@@ -178,27 +185,33 @@ function createLinuxUpdater({ root, base, current, publicKey, extractor, send })
 
   function check(manual = false) {
     if (ready && manual) send({ state: "ready", version: ready });
-    if (running) return running.promise;
-    const controller = new AbortController();
-    running = controller;
+    if (running) {
+      running.manual ||= manual;
+      return running.promise;
+    }
+    const run = { controller: new AbortController(), manual };
+    running = run;
     send({ state: "checking" });
-    controller.promise = checkRelease(controller.signal, manual).then(status => {
-      if (!controller.signal.aborted) send(status);
+    run.promise = checkRelease(run).then(status => {
+      if (status && !run.controller.signal.aborted) send(status);
     }).catch(error => {
-      if (controller.signal.aborted) return;
+      if (run.controller.signal.aborted) return;
       console.error("Linux update failed:", error);
       send({ state: "error", message: error.message });
     }).finally(() => {
-      if (running === controller) running = null;
+      if (running === run) running = null;
     });
-    return controller.promise;
+    return run.promise;
   }
 
   function discard() {
     const version = ready;
     ready = null;
-    send({ state: "up-to-date" });
     rmSync(pending, { force: true });
+    retire(version);
+  }
+
+  function retire(version) {
     // Move out of the way synchronously before starting a new download.
     const old = path.join(root, ".stage-" + randomUUID());
     renameSync(path.join(root, version), old);
@@ -206,14 +219,17 @@ function createLinuxUpdater({ root, base, current, publicKey, extractor, send })
   }
 
   function setChannel(channel) {
-    running?.abort();
+    running?.controller.abort();
     running = null;
     preference = channel;
-    if (ready) discard();
+    if (ready) {
+      send({ state: "up-to-date" });
+      discard();
+    }
     return check();
   }
 
-  return { confirm, check, setChannel, canInstall: () => Boolean(ready), stop: () => running?.abort() };
+  return { confirm, check, setChannel, canInstall: () => Boolean(ready), stop: () => running?.controller.abort() };
 }
 
 module.exports = { takeLaunch, createLinuxUpdater, selectVersion, verifyManifest };
