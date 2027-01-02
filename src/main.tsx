@@ -3331,6 +3331,8 @@ function StatusBadge({ state, children }: { state: string; children: React.React
 }
 
 function ExternalControlSettings() {
+  const platform = window.sounddeck.getPlatformSync();
+  const pluginSupported = platform === "win32" || platform === "darwin";
   const [status, setStatus] = useState<ControlStatus>({ enabled: false, port: CONTROL_DEFAULT_PORT, token: "", allowLan: false, listening: false, clients: [], error: null });
   const [port, setPort] = useState(String(CONTROL_DEFAULT_PORT));
   const [issue, setIssue] = useState("");
@@ -3342,6 +3344,7 @@ function ExternalControlSettings() {
   const [dismissedPluginVersion, setDismissedPluginVersion] = useState("");
 
   useEffect(() => {
+    if (!pluginSupported) return;
     let mounted = true;
     let generation = 0;
     const refresh = async () => {
@@ -3364,7 +3367,7 @@ function ExternalControlSettings() {
       window.removeEventListener("focus", onFocus);
       window.clearInterval(timer);
     };
-  }, []);
+  }, [pluginSupported]);
 
   async function openPlugin() {
     setPluginIssue("");
@@ -3439,16 +3442,21 @@ function ExternalControlSettings() {
   }
 
   const portError = portIssue || status.error?.message;
+  const description = pluginSupported
+    ? "Lets Stream Deck and other apps with your token control SoundDeck."
+    : "Lets apps with your token control SoundDeck.";
   return (
     <SettingsCard title="External control">
-      <SettingsRow icon={<Radio size={16} />} title="Enable external control" description="Lets Stream Deck and other apps with your token control SoundDeck." issue={issue && <span role="alert">{issue}</span>}>
+      <SettingsRow icon={<Radio size={16} />} title="Enable external control" description={description} issue={issue && <span role="alert">{issue}</span>}>
         {status.enabled && <StatusBadge state={status.listening ? "active" : "unavailable"}>{status.listening ? "Listening" : "Offline"}</StatusBadge>}
         <Switch label="Enable external control" checked={status.enabled} onChange={(enabled) => void apply({ enabled })} />
       </SettingsRow>
-      <SettingsRow icon={<Gamepad2 size={16} />} title="Stream Deck" issue={pluginIssue && <span role="alert">{pluginIssue}</span>}>
-        <button className="settingsButton" disabled={openingPlugin} onClick={() => void openPlugin()}>Install plugin</button>
-      </SettingsRow>
-      {pluginStatus?.updateAvailable && dismissedPluginVersion !== pluginStatus.bundledVersion && (
+      {pluginSupported && (
+        <SettingsRow icon={<Gamepad2 size={16} />} title="Stream Deck" issue={pluginIssue && <span role="alert">{pluginIssue}</span>}>
+          <button className="settingsButton" disabled={openingPlugin} onClick={() => void openPlugin()}>Install plugin</button>
+        </SettingsRow>
+      )}
+      {pluginSupported && pluginStatus?.updateAvailable && dismissedPluginVersion !== pluginStatus.bundledVersion && (
         <SettingsNotice tone="ready" icon={<Download size={16} />} title="Stream Deck plugin update available" action={<>
           <button className="settingsButton" disabled={openingPlugin} onClick={() => void openPlugin()}>Update plugin</button>
           <button className="settingsButton" onClick={dismissPluginNotice}>Dismiss</button>
