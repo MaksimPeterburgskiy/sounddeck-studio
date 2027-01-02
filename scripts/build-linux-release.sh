@@ -70,21 +70,19 @@ flatpak install --user --noninteractive --no-deps --bundle "./$bundle"
 flatpak run --user --env=ELECTRON_RUN_AS_NODE=1 --command=/app/lib/sounddeck-studio/sounddeck-studio \
   "$ref" - "$version" < "$verify"
 
-# Only these five files are uploadable. Leave recipes and intermediate
-# archives behind. No staging directory is exposed on a failed build.
+# The native updater consumes the same archive as the package builders.
+# Release metadata is signed on a separate runner after the package checks.
+archive=sounddeck-studio-$version-linux-x64.tar.gz
 mkdir staging
-for file in "$deb" "packages/$rpm" "packages/$arch" "$bundle"; do
+for file in "$deb" "packages/$rpm" "packages/$arch" "$bundle" "$archive"; do
   [[ -f $file && -s $file && ! -L $file ]]
   mv "$file" staging/
 done
-cd staging
-sha256sum "$deb" "$rpm" "$arch" "$bundle" > linux-SHA256SUMS
-sha256sum --check linux-SHA256SUMS
-cd ..
 mv -T staging assets
 if [[ -n ${GITHUB_OUTPUT:-} ]]; then
   cd assets
-  digests=$(sha256sum "$deb" "$rpm" "$arch" "$bundle" linux-SHA256SUMS |
+  digests=$(sha256sum "$deb" "$rpm" "$arch" "$bundle" "$archive" |
     jq -Rn -c '[inputs | split("  ") | {key: .[1], value: ("sha256:" + .[0])}] | from_entries')
+  echo "size=$(stat -c %s "$archive")" >> "$GITHUB_OUTPUT"
   echo "digests=$digests" >> "$GITHUB_OUTPUT"
 fi

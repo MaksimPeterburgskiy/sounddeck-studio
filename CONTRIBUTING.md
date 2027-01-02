@@ -69,9 +69,11 @@ The [Beta workflow](.github/workflows/beta.yml) publishes a prerelease each nigh
 
 ### Linux packages
 
-Pull requests run Linux tests and build all four formats with a temporary beta version. Stable and beta jobs build the same formats from the version job’s commit. They check the embedded app version, package metadata and resources, then upload only the four installers and `linux-SHA256SUMS`. Publication requires all five GitHub asset digests to match the local files. A name collision fails the upload. If an upload stops partway, verify that the release is still a draft and remove just its Linux packages and checksum file before rerunning the failed job.
+Pull requests build and test all four formats with a temporary beta version and use disposable keys in signing tests. Stable and beta builds upload four installers and the native update archive from the version job’s commit. A separate runner signs the installer checksums and the native update manifest. Publication requires all nine Linux asset digests to match. A name collision fails the upload. After a partial upload, confirm the release is still a draft and remove only the assets produced by the failed job before rerunning it. If rebuilding packages, regenerate their signed metadata too.
 
-Windows and macOS keep their updater feeds. Linux uses local package installs. The beta workflow skips already published builds, ignores release and badge commits for nightly freshness, and keeps five published betas.
+Run both release workflows from `main`. Configure the GitHub Actions environment `linux-signing` to allow only the `main` branch. Its secret `LINUX_UPDATE_PRIVATE_KEY` holds a PKCS#8 PEM for ML-DSA-87. The signing job verifies both signatures against [the pinned public key](electron/linux-update-public.pem) before uploading. Never use the production key for local tests. To recover a lost secret, restore it from the secured backup and confirm the public key matches. Replacing the key requires a trust transition for installed clients. If the key is compromised, suspend publication and distribute a newly trusted installer independently.
+
+Windows and macOS keep their updater feeds. The beta workflow skips already published builds, ignores release and badge commits for nightly freshness, and keeps five published betas.
 
 ### macOS compatibility
 
