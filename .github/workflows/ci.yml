@@ -136,7 +136,31 @@ jobs:
         run: pnpm test
 
       - name: Build and smoke-test Linux packages with a beta version
+        id: linux
         run: |
           version="$(node -p "require('./package.json').version")-beta.10"
           npm version "$version" --no-git-tag-version
           dbus-run-session -- bash scripts/build-linux-release.sh "$version"
+
+      - name: Verify Linux release metadata with a disposable signing key
+        env:
+          LINUX_DIGESTS: ${{ steps.linux.outputs.digests }}
+          ARCHIVE_SIZE: ${{ steps.linux.outputs.size }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { generateKeyPairSync } from "node:crypto";
+          import { writeFileSync } from "node:fs";
+          import { signLinuxRelease } from "./scripts/sign-linux-release.mjs";
+          import pkg from "./package.json" with { type: "json" };
+          const keys = generateKeyPairSync("ml-dsa-87", {
+            privateKeyEncoding: { type: "pkcs8", format: "pem" },
+            publicKeyEncoding: { type: "spki", format: "pem" }
+          });
+          const files = signLinuxRelease({
+            ...keys, version: pkg.version,
+            digests: JSON.parse(process.env.LINUX_DIGESTS), size: Number(process.env.ARCHIVE_SIZE)
+          });
+          writeFileSync("release/linux/assets/linux-SHA256SUMS", files["linux-SHA256SUMS"]);
+          NODE
+          cd release/linux/assets
+          sha256sum --check linux-SHA256SUMS

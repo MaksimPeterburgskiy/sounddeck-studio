@@ -102,7 +102,7 @@ jobs:
 
           prev_tag="$(git describe --tags --abbrev=0 --match "v*" 2>/dev/null || true)"
           {
-            echo "Linux x86-64 packages are attached with linux-SHA256SUMS. [Install or switch channels](https://github.com/$GITHUB_REPOSITORY/blob/$sha/docs/linux-packaging.md). Linux updates require a new package or bundle."
+            echo "Linux x86-64 installers include signed checksums. [Install or switch channels](https://github.com/$GITHUB_REPOSITORY/blob/$sha/docs/linux-packaging.md)."
             echo
             if [[ -n "$prev_tag" ]]; then
               echo "### Changes since $prev_tag"
@@ -179,6 +179,7 @@ jobs:
     if: needs.version.outputs.should_build == 'true'
     outputs:
       digests: ${{ steps.linux.outputs.digests }}
+      size: ${{ steps.linux.outputs.size }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -223,6 +224,48 @@ jobs:
           [[ ${#files[@]} == 5 ]]
           [[ $(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) == true ]]
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "${files[@]}"
+
+  # Sign only metadata on a fresh runner. The main-only environment holds the
+  # signing key. No dependencies, packages or artifacts run in this job.
+  linux-sign:
+    needs: [version, linux-package]
+    environment: linux-signing
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      digests: ${{ steps.sign.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/sign-linux-release.mjs
+            electron/linux-update-public.pem
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Sign Linux checksums and native update manifest
+        id: sign
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          LINUX_DIGESTS: ${{ needs.linux-package.outputs.digests }}
+          ARCHIVE_SIZE: ${{ needs.linux-package.outputs.size }}
+          LINUX_UPDATE_PRIVATE_KEY: ${{ secrets.LINUX_UPDATE_PRIVATE_KEY }}
+        run: node scripts/sign-linux-release.mjs
+
+      - name: Upload signed metadata to the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          [[ $(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) == true ]]
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" signed/linux-{SHA256SUMS,update.json}{,.sig}
 
   macos-package:
     needs: version
@@ -294,7 +337,7 @@ jobs:
           gh release upload "${{ needs.version.outputs.tag }}" --repo "$GITHUB_REPOSITORY" "${assets[@]}" --clobber
 
   publish:
-    needs: [version, windows-package, macos-package, linux-package]
+    needs: [version, windows-package, macos-package, linux-package, linux-sign]
     runs-on: ubuntu-latest
     steps:
       - name: Validate draft assets and publish prerelease
@@ -302,7 +345,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.version.outputs.tag }}
           VERSION: ${{ needs.version.outputs.version }}
-          LINUX_DIGESTS: ${{ needs.linux-package.outputs.digests }}
+          LINUX_DIGESTS: ${{ needs.linux-sign.outputs.digests }}
         run: |
           release_id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id" | head -n1)"
@@ -341,9 +384,13 @@ jobs:
           require_asset "sounddeck-studio-bin-${VERSION/-beta./beta}-1-x86_64.pkg.tar.zst"
           require_asset "com.sounddeck.studio-$VERSION-1.flatpak"
           require_asset linux-SHA256SUMS
+          require_asset linux-SHA256SUMS.sig
+          require_asset "sounddeck-studio-$VERSION-linux-x64.tar.gz"
+          require_asset linux-update.json
+          require_asset linux-update.json.sig
           jq -e --argjson expected "$LINUX_DIGESTS" '
             (map(select(.state == "uploaded")) | INDEX(.name)) as $uploaded |
-            ($expected | length) == 5 and
+            ($expected | length) == 9 and
             all($expected | to_entries[]; $uploaded[.key].digest == .value)
           ' <<< "$assets_json" || { echo "Linux asset checksum mismatch"; exit 1; }
 

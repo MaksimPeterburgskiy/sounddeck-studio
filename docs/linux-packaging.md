@@ -4,7 +4,29 @@
 
 Check the assets on the [latest stable release](https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases/latest) or a [beta prerelease](https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases?q=beta+prerelease%3Atrue+draft%3Afalse). Older releases may have no Linux files. If your format is missing, [build from source](#build-from-source).
 
-Download **one package** and `linux-SHA256SUMS` from the same release into an empty directory. These are unsigned files. From that directory, run `sha256sum --check --ignore-missing linux-SHA256SUMS` and confirm the chosen file says `OK`. Then run the command for your system.
+Download **one installer**, `linux-SHA256SUMS` and `linux-SHA256SUMS.sig` from the same release into an empty directory. Skip the `.tar.gz` archive when installing manually. The signature covers the installer checksums. Package managers may still label individual files unsigned.
+
+Save the [Linux signing public key](../electron/linux-update-public.pem) from a trusted checkout as `linux-update-public.pem`. Verify with OpenSSL 3.5 or newer. Run both commands from the download directory.
+
+```sh
+openssl pkeyutl -verify -pubin -inkey linux-update-public.pem -rawin -in linux-SHA256SUMS -sigfile linux-SHA256SUMS.sig
+sha256sum --check --ignore-missing linux-SHA256SUMS
+```
+
+If your system OpenSSL predates 3.5, use Node.js 24.6 or newer with ML-DSA support for the first command, then run the same `sha256sum` check.
+
+```sh
+node --input-type=module <<'NODE'
+import { verify } from "node:crypto";
+import { readFileSync as read } from "node:fs";
+if (!verify(null, read("linux-SHA256SUMS"), read("linux-update-public.pem"), read("linux-SHA256SUMS.sig"))) {
+  throw new Error("Signature verification failed");
+}
+console.log("Signature verified");
+NODE
+```
+
+Continue only if signature verification succeeds and your installer says `OK`. Older releases without a signature support only the checksum check. Choose a signed release for a new installation.
 
 | System | Install or upgrade |
 | --- | --- |
@@ -43,7 +65,7 @@ Linux has no in-app updater or automatic channel switch. These downloads don’t
 
 ## Build from source
 
-Use Node 24+, the pnpm version in package.json, Bash, GNU tar, curl, gzip and the [Electron runtime dependencies](../packaging/linux/control). The first build needs network access. From the repo root run
+Use Node 24.6+, the pnpm version in package.json, Bash, GNU tar, curl, gzip and the [Electron runtime dependencies](../packaging/linux/control). The first build needs network access. From the repo root run
 
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts
@@ -58,7 +80,7 @@ For a complete dry run, use a fresh checkout with no `release/linux/` directory.
 dbus-run-session -- bash scripts/build-linux-release.sh "$(node -p "require('./package.json').version")"
 ```
 
-This uses Fedora and Arch containers, simulates the DEB install, checks its extracted files and tests Flatpak in a private installation. It checks each package with its own Electron runtime and stages four packages plus `linux-SHA256SUMS` in `release/linux/assets/`. It never uploads them.
+This uses Fedora and Arch containers, simulates the DEB install, checks its extracted files and tests Flatpak in a private installation. It checks each package with its own Electron runtime and stages four packages plus the native update archive in `release/linux/assets/`. It never uploads them.
 
 To try a beta in a disposable checkout, run `npm version 1.2.3-beta.10 --no-git-tag-version` before building. Electron and the archive keep that version. DEB and RPM use `1.2.3~beta.10` internally and Arch uses `1.2.3beta10`. Each sorts after beta 9 and before 1.2.3. Flatpak uses the corresponding branch.
 
