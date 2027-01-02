@@ -37,10 +37,14 @@ for (const [name, source] of workflows) {
   }
 }
 
+for (const name of ["release.yml", "beta.yml"]) {
+  const workflow = requiredWorkflow(name);
+  assert(/^  linux-package:/m.test(workflow), `${name} must build Linux packages.`);
+  assert(/--draft=false/.test(workflow), `${name} must publish the draft once packaging succeeds.`);
+}
 const release = requiredWorkflow("release.yml");
 assert(/^permissions:\s*\n\s+contents:\s*read/m.test(release), "Release workflow must default to contents: read.");
 assert(/gh release create[\s\S]{0,200}--draft/.test(release), "Release workflow must create a draft release.");
-assert(/--draft=false/.test(release), "Release workflow must publish the draft once packaging succeeds.");
 
 // Publishing is the irreversible step: whichever job flips the draft must wait
 // on every packaging job, or a half-uploaded release reaches updaters.
@@ -63,6 +67,9 @@ for (const [name, source] of workflows) {
 
 // Most workflows delegate packaging to the dist scripts. Every invocation must carry
 // its own --publish never, not just one of them.
+for (const script of ["dist-linux.sh", "build-linux-release.sh"]) {
+  validateBuilderPublishing(await readFile(path.join(repoRoot, "scripts", script), "utf8"), script);
+}
 for (const script of ["dist-win.mjs", "dist-mac.mjs"]) {
   const source = await readFile(path.join(repoRoot, "scripts", script), "utf8");
   assert(!/--publish"?,?\s+"?always/.test(source), `${script} must not publish directly.`);

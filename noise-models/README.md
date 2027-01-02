@@ -14,7 +14,7 @@ ORT keeps its session. The bundled libDF binding has no reset function, so DFN3 
 
 `pnpm run fetch:noise-models` checks downloaded and cached files against the URLs and SHA-256 hashes in [manifest.json](manifest.json). It copies ORT WASM from the pinned npm package, checks its hash, and writes verified assets atomically. `prebuild` runs this step for both `build` and `start`. Git ignores the binaries.
 
-Windows and macOS packages include the assets alongside `deepfilter/`. `scripts/after-pack.cjs` verifies them again. Vite emits the local ORT Emscripten `.mjs`. Trusted IPC requires an explicit model ID from the catalog. No runtime downloads are needed.
+Windows, macOS and Linux packages include the assets alongside `deepfilter/`. `scripts/after-pack.cjs` verifies them again. Vite emits the local ORT Emscripten `.mjs`. Trusted IPC requires an explicit model ID from the catalog. No runtime downloads are needed.
 
 - DPDFNet uses [Apache-2.0](LICENSE-DPDFNet).
 - FastEnhancer and ONNX Runtime use MIT licenses ([FastEnhancer](LICENSE-FastEnhancer), [ONNX Runtime](LICENSE-ONNX-Runtime)).

@@ -1,7 +1,7 @@
 name: Release
 
 # Cuts a stable release from main. The release stays a draft and its tag stays
-# unpublished while both platforms build, upload, and validate their assets.
+# unpublished while all platforms build, upload, and validate their assets.
 # Publishing creates the tag and exposes the complete release in one step.
 
 on:
@@ -158,6 +158,52 @@ jobs:
           }
           gh release upload "${{ needs.version.outputs.tag }}" @artifactPaths --clobber
 
+  linux-package:
+    needs: version
+    outputs:
+      digests: ${{ steps.linux.outputs.digests }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder dbus-daemon \
+            libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxt6t64 libxtst6 libxrandr2 libcups2t64 libatomic1
+          # The Linux hook ships prebuilt. Skip the unsupported Corsair build.
+          pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build and smoke-test Linux packages
+        id: linux
+        run: dbus-run-session -- bash scripts/build-linux-release.sh "${{ needs.version.outputs.version }}"
+
+      - name: Upload verified Linux assets to the draft
+        working-directory: release/linux/assets
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+          DIGESTS: ${{ steps.linux.outputs.digests }}
+        run: |
+          mapfile -t files < <(jq -r 'keys[]' <<< "$DIGESTS")
+          [[ ${#files[@]} == 5 ]]
+          [[ $(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) == true ]]
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "${files[@]}"
+
   macos-package:
     needs: version
     runs-on: macos-latest
@@ -223,7 +269,7 @@ jobs:
           gh release upload "${{ needs.version.outputs.tag }}" "${assets[@]}" --clobber
 
   release-notes:
-    needs: [version, windows-package, macos-package]
+    needs: [version, windows-package, macos-package, linux-package]
     runs-on: windows-latest
     # contents: write lets github.token read the draft release's assets when
     # composing the notes — drafts are invisible to read-only tokens. The
@@ -240,6 +286,7 @@ jobs:
       - name: Write release notes
         env:
           GH_TOKEN: ${{ github.token }}
+          LINUX_DIGESTS: ${{ needs.linux-package.outputs.digests }}
         run: |
           $repo = "${{ github.repository }}"
           $version = "${{ needs.version.outputs.version }}"
@@ -265,6 +312,8 @@ jobs:
             "https://github.com/$repo/releases/download/$tag/$encoded"
           }
 
+          $linuxFiles = ($env:LINUX_DIGESTS | ConvertFrom-Json -AsHashtable).Keys
+          $linuxLinks = ($linuxFiles | ForEach-Object { "[$_]($(AssetUrl $_))" }) -join "<br>"
           $lines = @(
             "## SoundDeck Studio $version",
             "",
@@ -275,6 +324,7 @@ jobs:
             "| [$windowsInstaller]($(AssetUrl $windowsInstaller)) | **Windows installer.** Includes Direct and automatic updates. VB-CABLE is optional. |",
             "| [$macInstaller]($(AssetUrl $macInstaller)) | **macOS installer.** Signed and notarized. Includes BlackHole 2ch and automatic updates. |",
             "| [$windowsPortable]($(AssetUrl $windowsPortable)) | **Windows portable.** Skips audio setup and automatic updates. |",
+            "| $linuxLinks | **Linux x86-64.** [Install or upgrade](https://github.com/$repo/blob/$sha/docs/linux-packaging.md) with a new package or bundle. |",
             "| [$streamDeckPlugin]($(AssetUrl $streamDeckPlugin)) | **Stream Deck plugin.** Also available in Settings > External control. |",
             "",
             "> **macOS.** In System Settings > Privacy & Security, allow microphone access for recording and voice, and Input Monitoring for global hotkeys.",
@@ -307,7 +357,7 @@ jobs:
         run: gh release edit "${{ needs.version.outputs.tag }}" --repo "${{ github.repository }}" --title "SoundDeck Studio ${{ needs.version.outputs.tag }}" --notes-file notes.md
 
   publish:
-    needs: [version, windows-package, macos-package, release-notes]
+    needs: [version, windows-package, macos-package, linux-package, release-notes]
     runs-on: ubuntu-latest
     steps:
       # Publishing through the PAT rather than github.token: a release event
@@ -318,6 +368,7 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           TAG: ${{ needs.version.outputs.tag }}
           VERSION: ${{ needs.version.outputs.version }}
+          LINUX_DIGESTS: ${{ needs.linux-package.outputs.digests }}
         run: |
           # Drafts have no git ref, so releases/tags/$TAG can't find them.
           release_id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
@@ -350,6 +401,18 @@ jobs:
           if ! grep -Fxq "SoundDeck.Studio-$VERSION.zip.blockmap" <<< "$names"; then
             echo "Note: no macOS zip blockmap; differential mac updates unavailable for this release."
           fi
+
+          # Require the exact files from the Linux job, including the checksums.
+          require_asset "sounddeck-studio_${VERSION}-1_amd64.deb"
+          require_asset "sounddeck-studio-$VERSION-1.x86_64.rpm"
+          require_asset "sounddeck-studio-bin-${VERSION/-beta./beta}-1-x86_64.pkg.tar.zst"
+          require_asset "com.sounddeck.studio-$VERSION-1.flatpak"
+          require_asset linux-SHA256SUMS
+          jq -e --argjson expected "$LINUX_DIGESTS" '
+            (map(select(.state == "uploaded")) | INDEX(.name)) as $uploaded |
+            ($expected | length) == 5 and
+            all($expected | to_entries[]; $uploaded[.key].digest == .value)
+          ' <<< "$assets_json" || { echo "Linux asset checksum mismatch"; exit 1; }
 
           # The updater feeds must point at assets that actually exist.
           check_feed_refs() {

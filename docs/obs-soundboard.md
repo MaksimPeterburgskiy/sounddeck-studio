@@ -1,6 +1,6 @@
 # Record your voice and soundboard in OBS Studio
 
-Use one **Mic/Aux** input to record your voice and clips together across all scenes. If you haven’t set up SoundDeck yet, follow the [Windows](windows-soundboard.md) or [macOS](mac-soundboard.md) guide first.
+Use one **Mic/Aux** input to record your voice and clips together across all scenes. If you haven’t set up SoundDeck yet, follow the [Windows](windows-soundboard.md), [macOS](mac-soundboard.md) or [Linux](linux-packaging.md#desktop-and-audio) guide first.
 
 ## Connect SoundDeck to OBS
 
@@ -13,6 +13,7 @@ Use one **Mic/Aux** input to record your voice and clips together across all sce
 | Windows with Direct | The same microphone you selected in SoundDeck |
 | Windows with VB-CABLE | **CABLE Output** |
 | macOS | **BlackHole 2ch** |
+| Linux with PipeWire-Pulse or PulseAudio | **SoundDeck Mic** |
 
 **Only want sound in one scene?** Leave that input disabled in **Global Audio Devices**. In the scene, choose **Sources → + → Audio Input Capture** and select the same device. [Capturing it both ways can cause an echo](https://obsproject.com/kb/audio-sources/).
 

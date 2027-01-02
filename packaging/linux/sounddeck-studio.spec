@@ -1,10 +1,10 @@
 Name: sounddeck-studio
-Version: @VERSION@
+Version: @NATIVE_VERSION@
 Release: @RELEASE@
 Summary: Desktop soundboard with microphone mixing
 License: GPL-3.0-only
 URL: https://github.com/MaksimPeterburgskiy/sounddeck-studio
-Source0: %{name}-%{version}-linux-x64.tar.gz
+Source0: %{name}-@VERSION@-linux-x64.tar.gz
 ExclusiveArch: x86_64
 Requires: pulseaudio-utils /usr/bin/ffmpeg xdg-utils ca-certificates
 Requires: libpulse.so.0()(64bit) libatomic.so.1()(64bit)
@@ -36,5 +36,5 @@ rm %{buildroot}/usr/lib/sounddeck-studio/chrome-sandbox
 %license %{_datadir}/licenses/sounddeck-studio
 
 %changelog
-* @DATE@ Maksim Peterburgskiy <MaksimPeterburgskiy@users.noreply.github.com> - @VERSION@-@RELEASE@
+* @DATE@ Maksim Peterburgskiy <MaksimPeterburgskiy@users.noreply.github.com> - @NATIVE_VERSION@-@RELEASE@
 - Package SoundDeck Studio for Linux.

@@ -1,5 +1,5 @@
 pkgname=sounddeck-studio-bin
-pkgver=@VERSION@
+pkgver=@ARCH_VERSION@
 pkgrel=@RELEASE@
 pkgdesc='Desktop soundboard with microphone mixing'
 arch=('x86_64')
@@ -9,7 +9,7 @@ depends=(gtk3 glib2 dbus expat hicolor-icon-theme nss alsa-lib mesa libxt libxts
 provides=("sounddeck-studio=$pkgver")
 conflicts=('sounddeck-studio')
 options=('!strip' '!debug')
-source=("sounddeck-studio-$pkgver-linux-x64.tar.gz")
+source=("sounddeck-studio-@VERSION@-linux-x64.tar.gz")
 sha256sums=('@SHA256@')
 
 package() {

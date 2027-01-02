@@ -1,26 +1,73 @@
 # Linux packages (x86-64)
 
-Use a stable app version, Node 24+, the pnpm version in package.json, Bash, GNU tar, curl, gzip and the [Electron runtime dependencies](../packaging/linux/control). The first build needs network access. From the repo root run
+## Install
+
+Check the assets on the [latest stable release](https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases/latest) or a [beta prerelease](https://github.com/MaksimPeterburgskiy/sounddeck-studio/releases?q=beta+prerelease%3Atrue+draft%3Afalse). Older releases may have no Linux files. If your format is missing, [build from source](#build-from-source).
+
+Download **one package** and `linux-SHA256SUMS` from the same release into an empty directory. These are unsigned files. From that directory, run `sha256sum --check --ignore-missing linux-SHA256SUMS` and confirm the chosen file says `OK`. Then run the command for your system.
+
+| System | Install or upgrade |
+| --- | --- |
+| Debian or Ubuntu | `sudo apt install ./sounddeck-studio_*.deb` |
+| Fedora | `sudo dnf install ./sounddeck-studio-*.rpm` |
+| Arch Linux | `sudo pacman -U ./sounddeck-studio-bin-*.pkg.tar.zst` |
+| Flatpak, including immutable systems in Desktop Mode | `flatpak install --user --or-update --bundle ./com.sounddeck.studio-*.flatpak` |
+
+Use the applications menu or run `sounddeck-studio`. For Flatpak, see the [branch launch commands](#updates-and-channels). Flatpak needs the GNOME 51 runtime. The bundle points to Flathub for runtime dependencies only. Select files through the desktop file picker so the sandbox can access them.
+
+## Desktop and audio
+
+- Use PipeWire with PulseAudio support or PulseAudio. In **Devices**, choose your physical microphone and headphones. SoundDeck sets up **SoundDeck Mic** automatically. Both sends start off. Enable **Send microphone** for voice and **Send soundboard** for clips. Choose **SoundDeck Mic** in Discord, OBS or your game. Keep the system output on your headphones or speakers. Making **SoundDeck Sink** the default could send other apps’ audio into the call.
+- If the mic is missing, check microphone access and the audio service, then click **Repair**. Native packages depend on the system’s `pactl` and FFmpeg. Flatpak supplies them through its runtime. All formats include yt-dlp.
+- Global hotkeys use the keyboard hook on X11. Wayland needs a desktop supporting the Global Shortcuts portal. Choose one key with optional modifiers and approve the shortcut. Your desktop can change or deny it. If the portal is unavailable, play pads in the app.
+- Minimize to keep playing in the background. **Close quits**. Tray availability depends on the desktop. Native packages can start at sign-in on desktops that honor XDG autostart. Flatpak lacks sign-in registration.
+- Corsair G-keys and the Stream Deck plugin are unavailable on Linux. SteamOS and Bazzite users can try Flatpak in Desktop Mode. Gaming Mode and physical handhelds are unverified.
+
+## Updates and channels
+
+Linux has no in-app updater or automatic channel switch. These downloads don’t add an app repository. Quit SoundDeck, back up your boards, then download, verify and install the new file in the same format. Keep one version per directory.
+
+**Native packages** share a package name across channels. To try a beta, install a newer beta file. To return to stable, install the matching final release or a newer one. An earlier stable is a downgrade. Wait for the final release if you want to avoid downgrading.
+
+**Flatpak** bundles install separate `beta` and `stable` branches under the same app ID. They share app data. Updating the runtime with `flatpak update` won’t fetch new SoundDeck bundles.
+
+1. Install the bundle for the branch you want.
+2. **Quit SoundDeck completely.** If it’s running or minimized, launching either branch just brings the running version forward. Use `flatpak run com.sounddeck.studio//stable` or `flatpak run com.sounddeck.studio//beta` to open the version you chose.
+3. To keep only stable, run `flatpak uninstall --user com.sounddeck.studio//beta`. To keep only beta, run `flatpak uninstall --user com.sounddeck.studio//stable`. Keep your data when uninstalling.
+
+## Build from source
+
+Use Node 24+, the pnpm version in package.json, Bash, GNU tar, curl, gzip and the [Electron runtime dependencies](../packaging/linux/control). The first build needs network access. From the repo root run
 
 ```sh
-pnpm install --frozen-lockfile
+pnpm install --frozen-lockfile --ignore-scripts
 pnpm dist:linux prepare
 ```
 
-This builds the renderer, fetches the pinned audio assets, stages Electron, checks the packaged files and tests yt-dlp with Electron's Node runtime. It writes a common archive and rendered recipes to `release/linux/`. Use the generated recipes with their matching tarball. The ones in `packaging/linux/` contain placeholders.
+This builds the renderer, verifies the pinned tools and models, stages Electron and tests yt-dlp with Electron’s Node runtime. Use the generated recipes in `release/linux/` with their matching archive. The files in `packaging/linux/` contain placeholders.
 
-## Choose a format
+For a complete dry run, use a fresh checkout with no `release/linux/` directory. Install the [CI dependencies](../.github/workflows/ci.yml), Docker and jq. After the frozen install, run the following **instead of** `prepare`.
+
+```sh
+dbus-run-session -- bash scripts/build-linux-release.sh "$(node -p "require('./package.json').version")"
+```
+
+This uses Fedora and Arch containers, simulates the DEB install, checks its extracted files and tests Flatpak in a private installation. It checks each package with its own Electron runtime and stages four packages plus `linux-SHA256SUMS` in `release/linux/assets/`. It never uploads them.
+
+To try a beta in a disposable checkout, run `npm version 1.2.3-beta.10 --no-git-tag-version` before building. Electron and the archive keep that version. DEB and RPM use `1.2.3~beta.10` internally and Arch uses `1.2.3beta10`. Each sorts after beta 9 and before 1.2.3. Flatpak uses the corresponding branch.
+
+### Build one format
 
 Run one of these commands after preparation on a matching build host. You can also combine steps, e.g. `pnpm dist:linux prepare deb`. For a packaging-only update set `export PKGREL=2` (or the next revision) before both commands. Set `SOURCE_DATE_EPOCH` for fixed archive and changelog timestamps.
 
-| Command | Build requirements | Install from the output directory |
-| --- | --- | --- |
-| `pnpm dist:linux deb` | dpkg-deb with zstd support | `sudo apt install ./sounddeck-studio_*.deb` |
-| `pnpm dist:linux rpm` | Fedora with rpm-build | `sudo dnf install ./sounddeck-studio-*.rpm` |
-| `pnpm dist:linux arch` | Arch with base-devel and the PKGBUILD dependencies, as a regular user | `sudo pacman -U ./sounddeck-studio-bin-*.pkg.tar.zst` |
-| `pnpm dist:linux bundle` | Flatpak and flatpak-builder | `flatpak install --user --or-update --bundle ./com.sounddeck.studio-*.flatpak` |
+| Command | Build requirements |
+| --- | --- |
+| `pnpm dist:linux deb` | dpkg-deb with zstd support |
+| `pnpm dist:linux rpm` | Fedora with rpm-build |
+| `pnpm dist:linux arch` | Arch with base-devel and the PKGBUILD dependencies, as a regular user |
+| `pnpm dist:linux bundle` | Flatpak and flatpak-builder |
 
-Keep only one version per glob. On separate Fedora or Arch builders, copy the archive and recipe to an empty directory and run the matching command there.
+On separate Fedora or Arch builders, copy the archive and recipe to an empty directory and run the matching command there.
 
 ```sh
 # Fedora
@@ -34,10 +81,6 @@ The local PKGBUILD checks the archive's SHA-256. Before any AUR submission, add 
 
 For Flatpak builders with Flathub configured, install `org.gnome.Platform//51`, `org.gnome.Sdk//51` and `org.electronjs.Electron2.BaseApp//26.08`. The manifest uses the SDK to build the X11 hook with Xinerama because the XRandR prebuild can hang under Zypak. Keep its source and Node headers in sync with uiohook-napi and Electron's Node version.
 
-On SteamOS or Bazzite, install the bundle in Desktop Mode as your regular user. It needs the GNOME 51 runtime. Launch **SoundDeck Studio** from the applications menu or run `flatpak run com.sounddeck.studio`. Files selected through the portal and the app's own storage are accessible. Audio uses the PulseAudio socket, including on PipeWire-Pulse systems. The runtime provides FFmpeg and pactl. Native packages use distro dependencies and launch with `sounddeck-studio`. All formats include yt-dlp, leave updates to the package manager and omit Corsair and Stream Deck binaries. Local installs need a newer package or bundle to update.
-
-The X11 hook only sees X11 apps under Xwayland. On desktops without a tray, relaunch SoundDeck to restore its window after closing it.
-
 ## Verify an installation
 
 Use a disposable desktop session with its own profile, display, D-Bus and audio server. Run the matching check from the repo root as a normal user.
@@ -48,12 +91,6 @@ flatpak run --env=ELECTRON_RUN_AS_NODE=1 --command=/app/lib/sounddeck-studio/sou
 ```
 
 1. Check dependencies and metadata with the distro tools. Launch from the installed desktop entry without a development server. Keep Chromium's sandbox enabled. RPM and Arch use unprivileged user namespaces. The DEB also ships Chromium's setuid fallback for restricted Ubuntu systems.
-2. If the private test server has no SoundDeck devices, create the fixtures below. Enable both sends in **Devices**. Select each noise model and wait for **Active**, then disable suppression.
+2. Confirm that SoundDeck creates its virtual devices. Enable both sends in **Devices**. Select each noise model and wait for **Active**, then disable suppression.
 3. Feed different tones to the input and a WAV pad. Check that the virtual mic receives both, headphones play the pad alone and the recorder captures the mic alone. Try cropping and importing from a local HTTP server.
 4. Restart and upgrade. Verify both settings and the library. Remove the package, check the launcher disappears and reinstall without deleting the profile. Verify the library again.
-
-```sh
-# Only in the disposable audio session
-pactl load-module module-null-sink sink_name=sounddeck_sink "sink_properties='device.description=\"SoundDeck Sink\"'"
-pactl load-module module-remap-source master=sounddeck_sink.monitor source_name=sounddeck_mic "source_properties='device.description=\"SoundDeck Mic\"'"
-```

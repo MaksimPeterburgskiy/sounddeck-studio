@@ -10,10 +10,15 @@ id=com.sounddeck.studio
 out=$PWD/release/linux
 version=$(node -p "require('./package.json').version")
 revision=${PKGREL:-1}
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $revision =~ ^[1-9][0-9]*$ ]] || {
-  echo 'Expected a stable x.y.z version and a positive integer PKGREL.' >&2
+number='(0|[1-9][0-9]*)'
+[[ $version =~ ^$number\.$number\.$number(-beta\.$number)?$ && $revision =~ ^[1-9][0-9]*$ ]] || {
+  echo 'Expected x.y.z or x.y.z-beta.N and a positive integer PKGREL.' >&2
   exit 1
 }
+# Keep the Electron version and archive intact. Native comparators must put
+# beta.9 before beta.10 and both before the final release.
+native_version=${version/-beta./\~beta.}
+arch_version=${version/-beta./beta}
 archive=$name-$version-linux-x64.tar.gz
 assets=$PWD/packaging/linux
 root=$out/stage
@@ -48,7 +53,7 @@ prepare() {
     echo "$expected  $notices" | sha256sum --check
   fi
   install -m644 "$notices" "$root/usr/share/licenses/$name/"
-  ELECTRON_RUN_AS_NODE=1 "$app/$name" scripts/verify-linux-package.cjs
+  ELECTRON_RUN_AS_NODE=1 "$app/$name" scripts/verify-linux-package.cjs "$version"
   chmod 644 "$app"/*.so*
   chmod -R go-w "$root"
   tar --sort=name --owner=0 --group=0 --mtime="@${SOURCE_DATE_EPOCH:-0}" -C "$root" -cf - usr | gzip -1n >"$out/$archive"
@@ -56,7 +61,9 @@ prepare() {
   digest=$(sha256sum "$out/$archive" | cut -d' ' -f1)
   build_date=$(date -u -d "@$build_time" "+%a %b %d %Y")
   for template in control "$name.spec" PKGBUILD "$id.yml"; do
-    sed -e "s/@DATE@/$build_date/g" -e "s/@VERSION@/$version/g" -e "s/@RELEASE@/$revision/g" -e "s/@SHA256@/$digest/g" \
+    sed -e "s/@DATE@/$build_date/g" -e "s/@VERSION@/$version/g" \
+      -e "s/@NATIVE_VERSION@/$native_version/g" -e "s/@ARCH_VERSION@/$arch_version/g" \
+      -e "s/@RELEASE@/$revision/g" -e "s/@SHA256@/$digest/g" \
       "$assets/$template" >"$out/$template"
   done
 }
@@ -67,7 +74,7 @@ deb() (
   cp control stage/DEBIAN/
   cp "$assets/copyright" "stage/usr/share/doc/$name/"
   gzip -9n >"stage/usr/share/doc/$name/changelog.Debian.gz" <<EOF
-$name ($version-$revision) unstable; urgency=medium
+$name ($native_version-$revision) unstable; urgency=medium
 
   * Package SoundDeck Studio for Linux.
 
@@ -82,7 +89,7 @@ EOF
 rpm() (
   cd "$out"
   rpmbuild -bb --define "_topdir $out/rpmbuild" --define "_sourcedir $out" "$name.spec"
-  cp "rpmbuild/RPMS/x86_64/$name-$version-$revision.x86_64.rpm" .
+  cp "rpmbuild/RPMS/x86_64/$name-$native_version-$revision.x86_64.rpm" "$name-$version-$revision.x86_64.rpm"
 )
 
 arch() (
@@ -93,8 +100,10 @@ arch() (
 
 bundle() (
   cd "$out"
-  flatpak-builder --force-clean --repo=repo --default-branch=stable flatpak-build "$id.yml"
-  flatpak build-bundle --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo repo "$id-$version-$revision.flatpak" "$id" stable
+  branch=stable
+  if [[ $version == *-beta.* ]]; then branch=beta; fi
+  flatpak-builder --force-clean --repo=repo --default-branch="$branch" flatpak-build "$id.yml"
+  flatpak build-bundle --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo repo "$id-$version-$revision.flatpak" "$id" "$branch"
 )
 
 if (( $# == 0 )); then set -- prepare; fi
@@ -103,7 +112,7 @@ for target in "$@"; do
     echo "Run pnpm dist:linux prepare for $version first." >&2
     exit 1
   fi
-  if [[ $target != prepare ]] && ! grep -Fxq "Version: $version-$revision" "$out/control"; then
+  if [[ $target != prepare ]] && ! grep -Fxq "Version: $native_version-$revision" "$out/control"; then
     echo "PKGREL changed. Run pnpm dist:linux prepare again." >&2
     exit 1
   fi
