@@ -10,7 +10,9 @@ export function signLinuxRelease({ version, digests, size, privateKey, publicKey
   if (!new RegExp(`^${number}\\.${number}\\.${number}(-beta\\.${number})?$`).test(version)) {
     throw new Error("Expected a release or beta version");
   }
-  if (!Number.isSafeInteger(size) || size <= 0) throw new Error("Invalid update archive size");
+  if (!Number.isSafeInteger(size) || size <= 0 || size > 512 * 1024 ** 2) {
+    throw new Error("Invalid update archive size (maximum 512 MiB)");
+  }
   const file = `sounddeck-studio-${version}-linux-x64.tar.gz`;
   const installers = [
     `sounddeck-studio_${version}-1_amd64.deb`,

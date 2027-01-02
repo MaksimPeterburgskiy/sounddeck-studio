@@ -44,6 +44,7 @@ it("fails closed when the environment key does not match the pinned public key",
 it("rejects incomplete, inconsistent or malformed build outputs before signing", () => {
   const { archive, input } = build("1.2.3");
   expect(() => signLinuxRelease({ ...input, size: 0 })).toThrow("size");
+  expect(() => signLinuxRelease({ ...input, size: 512 * 1024 ** 2 + 1 })).toThrow("size");
   expect(() => signLinuxRelease({ ...input, version: "1.2.4" })).toThrow("digests");
   input.digests[archive] = "sha256:123";
   expect(() => signLinuxRelease(input)).toThrow("digests");
