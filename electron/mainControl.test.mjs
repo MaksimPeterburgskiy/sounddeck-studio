@@ -48,6 +48,7 @@ async function boot(storageError, soundImages, startupArguments = []) {
   const handlers = new Map();
   let onAudio, mic;
   const mix = vi.fn();
+  const linuxMix = vi.fn();
   let window;
   let onCommand;
   let bridge;
@@ -110,6 +111,7 @@ async function boot(storageError, soundImages, startupArguments = []) {
   };
   const overrides = {
     ...helperModules,
+    "./linuxAudio.cjs": { createLinuxAudio: () => ({ sync: vi.fn(), write: linuxMix, close: vi.fn() }) },
     ...(startupArguments.includes(startupSettings.STARTUP_ARG) && {
       "./linuxStartup.cjs": {
         ...linuxStartup,
@@ -148,7 +150,7 @@ async function boot(storageError, soundImages, startupArguments = []) {
     window.webContents.emit("did-navigate");
     window.webContents.emit("did-finish-load");
   };
-  return { window, application: app, powerMonitor: electron.powerMonitor, mic, bridge, onCommand, onAudio, mix, event, fileSystem, token, documentLoaded,
+  return { window, application: app, powerMonitor: electron.powerMonitor, mic, bridge, onCommand, onAudio, mix, linuxMix, event, fileSystem, token, documentLoaded,
     invoke: (name, sender = event, ...args) => {
       const arity = { "library:load": 0, "library:save": 1, "control:state": 1, "control:result": 2, "control:received": 1, "hotkeys:capture": 1 }[name];
       if (arity !== undefined && args.length === arity) args.push(token());
@@ -778,6 +780,23 @@ describe("main-process external control lifecycle", () => {
     expect(app.onCommand({ command: "volume.mute", args: { bus: "micVirtual" } })).toEqual({ ok: false, code: "busy" });
     expect(app.onCommand({ command: "board.cycle", args: {} })).toEqual({ ok: false, code: "busy" });
     await app.bridge.stop();
+  });
+
+  it("drops the closing document's last Linux mix packet without reporting a failure", async () => {
+    const app = await boot();
+    await app.loaded();
+    const token = app.token();
+    const samples = new Float32Array(960);
+    const send = (documentToken, sender = app.event) => app.invoke("audio:linuxMix", sender, "route", samples, documentToken);
+    await app.invoke("audio:linux", app.event, "check", token);
+    send(token);
+    expect(app.linuxMix).toHaveBeenCalledWith("route", samples);
+    app.application.emit("before-quit", { preventDefault: vi.fn() });
+    expect(send(token)).toBeUndefined();
+    expect(() => send(token, { ...app.event, senderFrame: {} })).toThrow("Untrusted IPC sender");
+    expect(() => send("obsolete")).toThrow("Obsolete audio document");
+    expect(() => app.invoke("audio:linux", app.event, "check", token)).toThrow("Obsolete audio document");
+    expect(app.linuxMix).toHaveBeenCalledOnce();
   });
 
   it("flushes on suspend, Linux window close, and session end", async () => {
