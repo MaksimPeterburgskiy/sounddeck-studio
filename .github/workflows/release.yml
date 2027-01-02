@@ -21,6 +21,8 @@ permissions:
 
 jobs:
   version:
+    # The signing environment accepts only main. Check before bumping the version.
+    if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -160,6 +162,8 @@ jobs:
 
   linux-package:
     needs: version
+    permissions:
+      contents: write
     outputs:
       digests: ${{ steps.linux.outputs.digests }}
       size: ${{ steps.linux.outputs.size }}
@@ -196,7 +200,7 @@ jobs:
       - name: Upload verified Linux assets to the draft
         working-directory: release/linux/assets
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.version.outputs.tag }}
           DIGESTS: ${{ steps.linux.outputs.digests }}
         run: |

@@ -195,7 +195,7 @@
     "url": "https://github.com/MaksimPeterburgskiy/sounddeck-studio.git"
   },
   "engines": {
-    "node": ">=24.0.0",
+    "node": ">=24.6.0",
     "pnpm": ">=12.26.0"
   },
   "dependencies": {

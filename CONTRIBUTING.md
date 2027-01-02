@@ -17,7 +17,7 @@ A maintainer reviews each pull request before merging. Use a descriptive title b
 ## Development setup
 
 - Windows 10/11 (64-bit), macOS 13 Ventura or later, or [x86-64 Linux](docs/linux-packaging.md)
-- Node.js 24+
+- Node.js 24.6+
 - pnpm 12.26.0 (pinned in `package.json`)
 - On Linux, install FFmpeg, pactl and the [Electron libraries](packaging/linux/control). Use `pnpm install --frozen-lockfile --ignore-scripts` in place of `pnpm install` below to skip building the unused Corsair SDK.
 - For Windows packaging, CMake 3.15+ and a Windows x64 toolchain with C and C++17 support. For local development, CMake and C++17 are optional and enable cable detection.
